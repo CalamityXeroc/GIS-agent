@@ -22,13 +22,13 @@ import {
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 
 import localStyle from '@/components/layers/map-style.json'
-import type { LayerPreview } from '@/lib/api'
+import { rasterImageUrl, type LayerPreview } from '@/lib/api'
 import { toPaintColor } from '@/lib/paint-color'
 import { scaleDenominator } from '@/lib/scale'
 import { useThemeStore } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 
-import { describeEmptyView, describePreviewError } from './format'
+import { describeEmptyView, describePreviewError, describeRasterError } from './format'
 import {
   LAYER_PALETTE,
   isPreviewable,
@@ -37,6 +37,7 @@ import {
   type GisLayerStyle,
 } from './store'
 import type { LayerPreviewState } from './use-layer-previews'
+import { rasterRampOf, type RasterImageState } from './use-raster-image'
 import { bboxKey, quantizeViewport } from './viewport'
 
 export type CatalogStatus = 'loading' | 'error' | 'ready'
@@ -44,6 +45,8 @@ export type CatalogStatus = 'loading' | 'error' | 'ready'
 export interface MapStageProps {
   layers: GisLayer[]
   previews: Record<string, LayerPreviewState>
+  /** 栅格出图状态（按图层 path），由 `use-raster-image` 提供。 */
+  rasterImages: Record<string, RasterImageState>
   selectedUid: number | null
   catalogStatus: CatalogStatus
   catalogCount: number
@@ -83,6 +86,28 @@ const selFillId = (uid: number) => `gis-sel-fill-${uid}`
 const selLineId = (uid: number) => `gis-sel-line-${uid}`
 const selPointId = (uid: number) => `gis-sel-point-${uid}`
 
+/** 栅格影像：image source + raster layer；出图期间额外挂一个虚线范围框。 */
+const rasterSourceId = (uid: number) => `gis-raster-src-${uid}`
+const rasterLayerId = (uid: number) => `gis-raster-${uid}`
+const frameSourceId = (uid: number) => `gis-raster-frame-src-${uid}`
+const frameLayerId = (uid: number) => `gis-raster-frame-${uid}`
+
+type ImageCoordinates = [[number, number], [number, number], [number, number], [number, number]]
+
+/** 服务端 `bbox=[w,s,e,n]` → MapLibre image source 的 `coordinates`（左上起顺时针）。 */
+function imageCoordinates(
+  bbox: [number, number, number, number] | null
+): ImageCoordinates | null {
+  if (!isLngLatBbox(bbox)) return null
+  const [w, s, e, n] = bbox
+  return [
+    [w, n],
+    [e, n],
+    [e, s],
+    [w, s],
+  ]
+}
+
 /** 要素图层 id → uid：只有这 4 种是数据图层，高亮层与浮层不算。 */
 const BASE_LAYER_RE = /^gis-(?:fill|outline|line|point)-(\d+)$/
 
@@ -102,6 +127,12 @@ function highlightColor(): string {
     window.getComputedStyle(document.documentElement).getPropertyValue('--primary').trim(),
     '#f59e0b'
   )
+}
+
+/** 图例里的栅格色块：用当前色带做一个渐变块，跟出图用同一套颜色。 */
+function rasterSwatch(style: GisLayerStyle): string {
+  const colors = rasterRampOf(style.ramp).colors
+  return `linear-gradient(135deg, ${colors.join(', ')})`
 }
 
 const countFormat = new Intl.NumberFormat('zh-CN')
@@ -256,18 +287,38 @@ function isLngLatBbox(bbox: [number, number, number, number] | null): bbox is [n
   )
 }
 
-function bboxOf(previews: LayerPreview[]): [number, number, number, number] | null {
+/**
+ * 图层的 4326 四至：矢量看预览返回的 bbox，栅格看出图接口返回的 bbox。
+ * 两者都没有（未归一 / 未出图）就是 null：不猜坐标，也不拿米制 bbox 当经纬度。
+ */
+function layerBboxOf(
+  layer: GisLayer,
+  previews: Record<string, LayerPreviewState>,
+  rasterImages: Record<string, RasterImageState>
+): [number, number, number, number] | null {
+  const preview = previews[layer.path]?.preview
+  if (preview && isLngLatBbox(preview.bbox)) return preview.bbox
+  const raster = rasterImages[layer.path]?.raster
+  if (raster && isLngLatBbox(raster.bbox)) return raster.bbox
+  return null
+}
+
+function bboxOfLayers(
+  layers: GisLayer[],
+  previews: Record<string, LayerPreviewState>,
+  rasterImages: Record<string, RasterImageState>
+): [number, number, number, number] | null {
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
-  for (const preview of previews) {
-    const [x1, y1, x2, y2] = preview.bbox
-    if (!isLngLatBbox([x1, y1, x2, y2])) continue
-    minX = Math.min(minX, x1)
-    minY = Math.min(minY, y1)
-    maxX = Math.max(maxX, x2)
-    maxY = Math.max(maxY, y2)
+  for (const layer of layers) {
+    const bbox = layerBboxOf(layer, previews, rasterImages)
+    if (!bbox) continue
+    minX = Math.min(minX, bbox[0])
+    minY = Math.min(minY, bbox[1])
+    maxX = Math.max(maxX, bbox[2])
+    maxY = Math.max(maxY, bbox[3])
   }
   return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : null
 }
@@ -283,6 +334,7 @@ function bboxOf(previews: LayerPreview[]): [number, number, number, number] | nu
 export function MapStage({
   layers,
   previews,
+  rasterImages,
   selectedUid,
   catalogStatus,
   catalogCount,
@@ -296,6 +348,11 @@ export function MapStage({
   const mapRef = useRef<maplibregl.Map | null>(null)
   const mounted = useRef(new Set<number>())
   const dataCache = useRef(new Map<number, unknown>())
+  /** 已建好的栅格 source/layer + 当前贴的是哪张 PNG（换图走 updateImage）。 */
+  const rasterMounted = useRef(new Set<number>())
+  const appliedRaster = useRef(new Map<number, string>())
+  /** 每个栅格图层最后一次成功出图的 bbox：出图期间用它画范围框。 */
+  const lastRasterBbox = useRef(new Map<number, [number, number, number, number]>())
   const fitted = useRef(new Set<number>())
   const [ready, setReady] = useState(false)
   const [mapError, setMapError] = useState<string | null>(null)
@@ -423,6 +480,9 @@ export function MapStage({
       map.remove()
       mapRef.current = null
       setReady(false)
+      rasterMounted.current.clear()
+      appliedRaster.current.clear()
+      lastRasterBbox.current.clear()
       useGisStore.getState().setView({ ready: false })
       useGisStore.getState().setViewport({ bbox: null, zoom: 0 })
     }
@@ -468,11 +528,102 @@ export function MapStage({
     }
   }, [layers, previews, ready, theme])
 
-  // 新图层第一次拿到预览时取景：首层取全部，后续只取新加的那层。
+  /**
+   * 栅格影像贴图（DAIR-423）：一层一个 `image` source + `raster` layer。
+   *
+   * - `coordinates` 直接用出图接口返回的 4326 `bbox`（`[[w,n],[e,n],[e,s],[w,s]]`）；
+   * - 样式变了只改图：`ImageSource.updateImage`（不重建 source/layer，图层不会闪成空白）；
+   * - 图层移除时 `removeLayer` + `removeSource`，source 数不随增删增长；
+   * - 出图/换样式期间有 bbox 就挂一个虚线范围框，首次出图（还没有 bbox）只挂底部进度条。
+   */
   useEffect(() => {
     const map = mapRef.current
     if (!map || !ready) return
-    const readyLayers = layers.filter((layer) => previews[layer.path]?.preview)
+    const wanted = new Set(
+      layers.filter((layer) => layer.kind === 'raster').map((layer) => layer.uid)
+    )
+    for (const uid of [...rasterMounted.current]) {
+      if (wanted.has(uid)) continue
+      removeRasterSet(map, uid)
+      rasterMounted.current.delete(uid)
+      appliedRaster.current.delete(uid)
+      lastRasterBbox.current.delete(uid)
+    }
+
+    const frameColor = highlightColor()
+    for (const layer of layers) {
+      if (layer.kind !== 'raster') continue
+      const uid = layer.uid
+      const state = rasterImages[layer.path]
+      const raster = state?.raster
+      const coordinates = raster ? imageCoordinates(raster.bbox) : null
+      if (raster && coordinates) {
+        lastRasterBbox.current.set(uid, raster.bbox as [number, number, number, number])
+      }
+
+      if (!map.getSource(rasterSourceId(uid))) {
+        if (raster && coordinates) {
+          map.addSource(rasterSourceId(uid), {
+            type: 'image',
+            url: rasterImageUrl(raster.png_url),
+            coordinates,
+          })
+          map.addLayer({
+            id: rasterLayerId(uid),
+            type: 'raster',
+            source: rasterSourceId(uid),
+            paint: {
+              'raster-opacity': layer.style.opacity,
+              // 换图时不要淡入淡出，否则 updateImage 后有一瞬间半透明。
+              'raster-fade-duration': 0,
+            },
+          })
+          map.setLayoutProperty(rasterLayerId(uid), 'visibility', layer.visible ? 'visible' : 'none')
+          rasterMounted.current.add(uid)
+          appliedRaster.current.set(uid, raster.png_url)
+        }
+      } else {
+        const applied = appliedRaster.current.get(uid)
+        if (raster && coordinates && applied !== raster.png_url) {
+          const source = map.getSource(rasterSourceId(uid)) as maplibregl.ImageSource
+          source.updateImage({ url: rasterImageUrl(raster.png_url), coordinates })
+          appliedRaster.current.set(uid, raster.png_url)
+        }
+        if (map.getLayer(rasterLayerId(uid))) {
+          map.setPaintProperty(rasterLayerId(uid), 'raster-opacity', layer.style.opacity)
+          map.setLayoutProperty(
+            rasterLayerId(uid),
+            'visibility',
+            layer.visible ? 'visible' : 'none'
+          )
+        }
+      }
+
+      const busy = Boolean(state && (state.loading || state.refreshing))
+      syncRasterFrame(
+        map,
+        uid,
+        busy ? (lastRasterBbox.current.get(uid) ?? null) : null,
+        frameColor
+      )
+    }
+
+    // 栈序：栅格影像按图层栈排（范围框压在影像与矢量之上，只在出图期间出现）。
+    for (const layer of [...layers].reverse()) {
+      if (!rasterMounted.current.has(layer.uid)) continue
+      if (map.getLayer(rasterLayerId(layer.uid))) map.moveLayer(rasterLayerId(layer.uid))
+    }
+    for (const layer of layers) {
+      if (map.getLayer(frameLayerId(layer.uid))) map.moveLayer(frameLayerId(layer.uid))
+    }
+  }, [layers, rasterImages, ready])
+  // 新图层第一次拿到四至时取景：首层取全部，后续只取新加的那层。
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !ready) return
+    const readyLayers = layers.filter((layer) =>
+      Boolean(layerBboxOf(layer, previews, rasterImages))
+    )
     const fresh = readyLayers.filter((layer) => !fitted.current.has(layer.uid))
     if (fresh.length === 0) return
     const hadAny = fitted.current.size > 0
@@ -480,14 +631,7 @@ export function MapStage({
     const chosen = hadAny
       ? [fresh[0]]
       : readyLayers
-    const didFit = fitBbox(
-      map,
-      bboxOf(
-        chosen
-          .map((layer) => previews[layer.path]?.preview)
-          .filter((preview): preview is LayerPreview => Boolean(preview))
-      )
-    )
+    const didFit = fitBbox(map, bboxOfLayers(chosen, previews, rasterImages))
     // 首次取景就是「1.00×」：状态栏的缩放倍率以用户实际看到的第一帧为基准，
     // 而不是建图时的 zoom 4（那会让倍率显示成 30× 这种无意义数字）。
     // 取景被跳过（bbox 不是经纬度）时不能写基线：否则基线停在建图 zoom，
@@ -495,7 +639,7 @@ export function MapStage({
     if (!hadAny && didFit) {
       useGisStore.getState().setView({ baseZoom: Number(map.getZoom().toFixed(2)) })
     }
-  }, [layers, previews, ready])
+  }, [layers, previews, rasterImages, ready])
 
   // 命令栏/图层行内按钮 → 地图动作（store 里只发命令，地图自己执行）。
   useEffect(() => {
@@ -505,21 +649,14 @@ export function MapStage({
     if (command.kind === 'zoom-in') map.zoomIn({ duration: 160 })
     if (command.kind === 'zoom-out') map.zoomOut({ duration: 160 })
     if (command.kind === 'fit-all') {
-      fitBbox(
-        map,
-        bboxOf(
-          layers
-            .map((layer) => previews[layer.path]?.preview)
-            .filter((preview): preview is LayerPreview => Boolean(preview))
-        )
-      )
+      fitBbox(map, bboxOfLayers(layers, previews, rasterImages))
     }
     if (command.kind === 'fit-layer') {
       const layer = layers.find((item) => item.uid === command.uid)
-      const preview = layer ? previews[layer.path]?.preview : undefined
-      if (preview) fitBbox(map, preview.bbox)
+      const bbox = layer ? layerBboxOf(layer, previews, rasterImages) : null
+      if (bbox) fitBbox(map, bbox)
     }
-  }, [command, ready, layers, previews])
+  }, [command, ready, layers, previews, rasterImages])
 
   // 工具态：框选时关掉拖拽平移（否则 MapLibre 会把拖动吃掉），游标跟着变。
   useEffect(() => {
@@ -688,6 +825,32 @@ export function MapStage({
   const loadingPreviews = layers.filter((layer) => previews[layer.path]?.loading).length
   const selectionCount = Object.values(selection).reduce((sum, ids) => sum + ids.length, 0)
   const rasterLayers = layers.filter((layer) => layer.kind === 'raster')
+  // 栅格出图状态（DAIR-423）：失败走信息/错误横幅，出图中的进度单独计。
+  const rasterIssues = rasterLayers
+    .map((layer) => ({ layer, state: rasterImages[layer.path] }))
+    .filter(
+      (entry): entry is { layer: GisLayer; state: RasterImageState } =>
+        Boolean(entry.state?.error)
+    )
+    .map(({ layer, state }) => ({ layer, issue: describeRasterError(state.error as Error) }))
+  const rasterBusy = rasterLayers.filter((layer) => {
+    const state = rasterImages[layer.path]
+    // 还没有 state = 波段数还没读到（debounce/画像未回），也算在出图中。
+    return !state || state.loading || state.refreshing
+  }).length
+  // 只转了四至、没转像素：非 4326/3857 的源放大后会有偏移，挂一条灰色小提示。
+  const rasterShift = rasterLayers
+    .map((layer) => rasterImages[layer.path]?.raster)
+    .find(
+      (raster) =>
+        raster?.reproject === 'bbox-only' &&
+        Boolean(raster.crs) &&
+        !/(EPSG:4326|EPSG:3857)/i.test(raster.crs as string)
+    )
+  const rasterUnplaced = rasterLayers.filter((layer) => {
+    const raster = rasterImages[layer.path]?.raster
+    return Boolean(raster && !imageCoordinates(raster.bbox))
+  })
   // 有预览但没有可用经纬度坐标（后端未归一）：图上只能给提示，不画错位几何。
   const unmappable = layers.filter((layer) => {
     const preview = previews[layer.path]?.preview
@@ -908,10 +1071,51 @@ export function MapStage({
           </div>
         ) : null}
 
-        {rasterLayers.length > 0 ? (
+        {rasterIssues.slice(0, 2).map(({ layer, issue }) => (
+          <div
+            key={layer.uid}
+            role={issue.info ? 'status' : 'alert'}
+            className={cn(
+              'pointer-events-auto flex items-start gap-1.5 rounded-[var(--gis-radius)] border px-2 py-1.5 text-[11px] leading-relaxed shadow-[var(--gis-shadow-float)]',
+              issue.info
+                ? 'border-warning/40 bg-warning/10'
+                : 'border-destructive/45 bg-destructive/10'
+            )}
+          >
+            {issue.info ? (
+              <Info className="mt-px size-3.5 shrink-0 text-warning" />
+            ) : (
+              <AlertTriangle className="mt-px size-3.5 shrink-0 text-destructive" />
+            )}
+            <div className="min-w-0 flex-1">
+              <b className={issue.info ? 'text-warning' : 'text-destructive'}>
+                {layer.name}：{issue.title}
+              </b>
+              <span className="text-foreground/80"> {issue.reason}</span>
+            </div>
+            {issue.info ? null : (
+              <button
+                type="button"
+                onClick={() => rasterImages[layer.path]?.refetch()}
+                className="shrink-0 rounded-[var(--gis-radius)] border border-border bg-card px-1.5 py-0.5 text-[10.5px] hover:bg-accent"
+              >
+                重试
+              </button>
+            )}
+          </div>
+        ))}
+
+        {rasterUnplaced.length > 0 ? (
           <div className="pointer-events-auto rounded-[var(--gis-radius)] border border-warning/40 bg-warning/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-foreground/80">
-            <b className="text-warning">栅格预览待后端补</b>：{rasterLayers.length} 个栅格图层
-            只能看元数据（波段/像元），地图上暂不画影像，也不画米制范围框（会被误当成经纬度）。
+            <b className="text-warning">认不出坐标系，图上不画影像</b>：
+            {rasterUnplaced.map((layer) => layer.name).join('、')}
+            （服务端没有返回 4326 四至）；元数据与符号化仍可用。
+          </div>
+        ) : null}
+
+        {rasterShift ? (
+          <div className="pointer-events-auto rounded-[var(--gis-radius)] border border-border bg-muted/70 px-2 py-1 text-[10.5px] leading-relaxed text-muted-foreground">
+            影像按范围贴图（{rasterShift.crs}），放大可能有偏移
           </div>
         ) : null}
 
@@ -944,6 +1148,10 @@ export function MapStage({
             <ul className="flex flex-col gap-1 px-2 py-1.5">
               {visibleLayers.map((layer) => {
                 const state = previews[layer.path]
+                const rasterState = layer.kind === 'raster' ? rasterImages[layer.path] : undefined
+                const rasterBusy =
+                  layer.kind === 'raster' &&
+                  (!rasterState || rasterState.loading || rasterState.refreshing)
                 // 视口里零要素是信息态，不是「失败」：图例不挂红色角标（DAIR-391）。
                 const emptyView = state?.preview ? describeEmptyView(state.preview) : null
                 const categories =
@@ -958,7 +1166,10 @@ export function MapStage({
                         className="size-[11px] shrink-0 rounded-[2px] border border-foreground/20"
                         style={{
                           background:
-                            layer.style.fillColor ?? `var(${LAYER_PALETTE[layer.style.colorIndex]})`,
+                            layer.kind === 'raster'
+                              ? rasterSwatch(layer.style)
+                              : (layer.style.fillColor ??
+                                `var(${LAYER_PALETTE[layer.style.colorIndex]})`),
                         }}
                       />
                       <span
@@ -969,7 +1180,33 @@ export function MapStage({
                       >
                         {layer.name}
                       </span>
-                      {state?.loading ? (
+                      {layer.kind === 'raster' ? (
+                        rasterState?.error ? (
+                          <span
+                            className="text-[9.5px] text-warning"
+                            title={describeRasterError(rasterState.error).reason}
+                          >
+                            未出图
+                          </span>
+                        ) : rasterState?.raster ? (
+                          <span
+                            className="flex items-center gap-1 tabular-nums text-muted-foreground"
+                            title={`${rasterState.raster.stretch} · ${rasterState.raster.ramp} · ${rasterState.raster.cached ? '命中缓存' : '新出图'} ${Math.round(rasterState.raster.elapsed_ms)} ms`}
+                          >
+                            {rasterBusy ? <Loader2 className="size-2.5 animate-spin" /> : null}
+                            <span className="text-[9.5px]">
+                              {rasterBusy
+                                ? '出图中'
+                                : `${rasterState.raster.width}×${rasterState.raster.height}`}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-1 text-muted-foreground">
+                            <Loader2 className="size-2.5 animate-spin" />
+                            <span className="text-[9.5px]">出图中</span>
+                          </span>
+                        )
+                      ) : state?.loading ? (
                         <Loader2 className="size-3 animate-spin text-muted-foreground" />
                       ) : state?.refreshing ? (
                         // 已经有几何在图上，只是在换新视口的数据：数字不动，标一下
@@ -1003,6 +1240,12 @@ export function MapStage({
                         <span className="text-[9.5px] text-muted-foreground">待补</span>
                       )}
                     </div>
+                    {/* 栅格出图中的细进度条：影像还在、样式在换，不空屏也不假进度。 */}
+                    {rasterBusy ? (
+                      <div className="ml-[17px] h-[2px] overflow-hidden rounded-full bg-border">
+                        <div className="h-full w-1/2 animate-pulse rounded-full bg-primary/70" />
+                      </div>
+                    ) : null}
                     {/* 诚实口径（DAIR-386）：视口内真实要素数 / 全量，覆盖率不足时补百分比。 */}
                     {state?.preview && viewportNote(state.preview) ? (
                       <div
@@ -1086,10 +1329,12 @@ export function MapStage({
         </div>
       ) : null}
 
-      {layers.length > 0 && loadingPreviews > 0 ? (
+      {layers.length > 0 && (loadingPreviews > 0 || rasterBusy > 0) ? (
         <div className="pointer-events-none absolute bottom-8 left-1/2 z-10 -translate-x-1/2 rounded-full border border-border bg-card/95 px-2.5 py-1 text-[10.5px] text-muted-foreground shadow-[var(--gis-shadow-float)]">
           <Loader2 className="mr-1 inline size-3 animate-spin" />
-          正在读取 {loadingPreviews} 个图层的几何…
+          {loadingPreviews > 0 ? `正在读取 ${loadingPreviews} 个图层的几何` : ''}
+          {loadingPreviews > 0 && rasterBusy > 0 ? ' · ' : ''}
+          {rasterBusy > 0 ? `正在出图 ${rasterBusy} 个栅格` : ''}…
         </div>
       ) : null}
     </div>
@@ -1255,4 +1500,53 @@ function removeLayerSet(map: maplibregl.Map, uid: number) {
     if (map.getLayer(id)) map.removeLayer(id)
   }
   if (map.getSource(sourceId(uid))) map.removeSource(sourceId(uid))
+}
+
+/** 栅格出图期间的范围框（虚线矩形）：没有 bbox 就不画，不猜坐标。 */
+function syncRasterFrame(
+  map: maplibregl.Map,
+  uid: number,
+  bbox: [number, number, number, number] | null,
+  color: string
+) {
+  const coordinates = imageCoordinates(bbox)
+  if (!coordinates) {
+    removeRasterFrame(map, uid)
+    return
+  }
+  const ring = [...coordinates, coordinates[0]]
+  const data = {
+    type: 'Feature',
+    properties: {},
+    geometry: { type: 'Polygon', coordinates: [ring] },
+  } as unknown as GeoJSONSourceSpecification['data']
+  const source = map.getSource(frameSourceId(uid)) as maplibregl.GeoJSONSource | undefined
+  if (!source) {
+    map.addSource(frameSourceId(uid), { type: 'geojson', data })
+    map.addLayer({
+      id: frameLayerId(uid),
+      type: 'line',
+      source: frameSourceId(uid),
+      paint: {
+        'line-color': color,
+        'line-width': 1.4,
+        'line-opacity': 0.8,
+        'line-dasharray': [3, 2],
+      },
+    })
+  } else {
+    source.setData(data)
+  }
+}
+
+function removeRasterFrame(map: maplibregl.Map, uid: number) {
+  if (map.getLayer(frameLayerId(uid))) map.removeLayer(frameLayerId(uid))
+  if (map.getSource(frameSourceId(uid))) map.removeSource(frameSourceId(uid))
+}
+
+/** 移除一个栅格图层的全部东西：范围框 → 影像层 → 影像 source（顺序不能反）。 */
+function removeRasterSet(map: maplibregl.Map, uid: number) {
+  removeRasterFrame(map, uid)
+  if (map.getLayer(rasterLayerId(uid))) map.removeLayer(rasterLayerId(uid))
+  if (map.getSource(rasterSourceId(uid))) map.removeSource(rasterSourceId(uid))
 }

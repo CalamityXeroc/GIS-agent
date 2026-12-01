@@ -31,6 +31,9 @@ REPO = Path(__file__).resolve().parent
 #: shim 落地目录名（Windows 下在 ``%LOCALAPPDATA%\\Programs\\`` 里）。
 SHIM_DIRNAME = "giscli"
 
+#: README 声明的前置：只用来跑 install.py，不必是 ArcGIS Pro 的环境。
+MIN_PYTHON = (3, 10)
+
 VENV_TIMEOUT = 300
 PIP_TIMEOUT = 300
 ARCPY_TIMEOUT = 180
@@ -139,10 +142,10 @@ def probe_pip_install(python_exe: str | None = None) -> tuple:
     用户环境。真装依赖要几分钟，而 shim 模式根本不需要装——所以这里只验"能不能"。
     """
     python_exe = python_exe or sys.executable
-    if sys.version_info < (3, 10):
+    if sys.version_info < MIN_PYTHON:
         return False, (
-            f"当前 python {sys.version.split()[0]} < 3.10（pyproject 要求 >=3.10），"
-            "pip 模式跳过；shim 模式不受影响"
+            f"当前 python {sys.version.split()[0]} < {MIN_PYTHON[0]}.{MIN_PYTHON[1]}"
+            "（README 前置 + pyproject 要求），pip 模式跳过"
         )
     tmp = Path(tempfile.mkdtemp(prefix="giscli_pip_probe_"))
     try:
@@ -243,7 +246,15 @@ def main(argv=None) -> int:
     say("  giscli 安装（一条命令；不需要管理员权限）")
     say("=" * 62)
     say(f"仓库：{REPO}")
-    say(f"当前 python：{sys.executable}（{sys.version.split()[0]}）")
+    version = sys.version.split()[0]
+    say(f"当前 python：{sys.executable}（{version}）")
+    low_python = sys.version_info < MIN_PYTHON
+    if low_python:
+        say(
+            f"[warn] 低于 README 前置 Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}："
+            "这个解释器会被写进 shim 的 BOOT_PY。"
+        )
+        say("       换满足前置的解释器重跑：py -3.12 install.py")
 
     if not (REPO / "src" / "gis_cli" / "boot.py").is_file():
         say(f"[ERROR] 这里不是仓库根目录或缺文件：{REPO / 'src' / 'gis_cli' / 'boot.py'}")
@@ -256,7 +267,11 @@ def main(argv=None) -> int:
         say(f"  [warn] 没找到：{detail}")
         say("         装在别处就设 ARCGIS_PRO_PYTHON 后重跑：")
         say(r"         set ARCGIS_PRO_PYTHON=<ProDir>\bin\Python\envs\arcgispro-py3\python.exe")
-        say("         现在照样装 shim：装完 giscli doctor 会告诉你缺什么。")
+        if low_python:
+            say(f"         当前 python {version} 也低于 README 前置：没有 Pro python 可改投，")
+            say("         这样装出的 shim 起不来，3/4 会拒绝写。")
+        else:
+            say("         现在照样装 shim：装完 giscli doctor 会告诉你缺什么。")
     else:
         say(f"  [ok] {pro_python}")
         say(f"       {detail}")
@@ -271,14 +286,30 @@ def main(argv=None) -> int:
         else:
             say(f"       [info] Pro env 的 pip 不可用：{facts['pip']}")
             say("              → 走 shim 模式（这是本项目的默认路径，不是错误）")
+        if low_python:
+            say(
+                f"       [warn] shim 的 BOOT_PY 是 {version}（低于 README 前置），"
+                "运行时靠 gis_cli.boot 改投上面这份 Pro python"
+            )
 
     section("2/4 校验 pip 模式是否可行（临时 venv，装不上也不影响安装）")
     pip_ok, pip_note = probe_pip_install()
-    say(f"  [{'ok' if pip_ok else 'info'}] {pip_note}")
-    if not pip_ok:
+    say(f"  [{'ok' if pip_ok else ('warn' if low_python else 'info')}] {pip_note}")
+    if not pip_ok and not (low_python and pro_python is None):
         say("         → 本机只用 shim 模式（shim 找 Pro python + PYTHONPATH=src）")
 
     section("3/4 写 shim 并加入用户级 PATH")
+    if low_python and pro_python is None:
+        say()
+        say(
+            f"[ERROR] 不写 shim：当前 python {version} 低于 README 前置 "
+            f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}，本机也没有 ArcGIS Pro 的 python 可改投。"
+        )
+        say("        这样的 shim 只绑得到不满足前置的解释器，giscli 起不来。")
+        say("        换满足前置的解释器重跑：py -3.12 install.py")
+        say("        （或先装 ArcGIS Pro / 用 ARCGIS_PRO_PYTHON 指向它的 python.exe）")
+        return 1
+
     shim_dir = target_dir()
     say(f"  shim 目录：{shim_dir}")
     from gis_cli import shims as shim_module

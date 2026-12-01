@@ -23,11 +23,11 @@ import json
 import math
 import re
 import unicodedata
-import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
-from xml.etree import ElementTree
+
+from .. import xlsx_lite
 
 #: 经度列别名（按可信度排序：``x`` 垫底 —— 投影坐标冒充经纬度的重灾区）。
 LON_ALIASES: tuple[str, ...] = ("lon", "lng", "long", "longitude", "东经", "经度", "x")
@@ -190,100 +190,21 @@ def _read_csv(path: Path) -> Table:
     return Table(header=header, rows=[[str(c) for c in row] for row in raw_rows[1:]])
 
 
-_XLSX_MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-_XLSX_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-_PKG_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
-
-
-def _col_index(ref: str) -> int:
-    """``B12`` → 1（0 基列号）。"""
-    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
-    index = 0
-    for ch in letters:
-        index = index * 26 + (ord(ch) - ord("A") + 1)
-    return max(index - 1, 0)
-
-
-def _shared_strings(archive: zipfile.ZipFile) -> list[str]:
-    try:
-        root = ElementTree.fromstring(archive.read("xl/sharedStrings.xml"))
-    except (KeyError, ElementTree.ParseError):
-        return []
-    out: list[str] = []
-    for si in root.findall(f"{_XLSX_MAIN}si"):
-        out.append("".join(node.text or "" for node in si.iter(f"{_XLSX_MAIN}t")))
-    return out
-
-
-def _sheet_target(archive: zipfile.ZipFile, sheet: str | int | None) -> str:
-    try:
-        workbook = ElementTree.fromstring(archive.read("xl/workbook.xml"))
-        rels = ElementTree.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
-    except (KeyError, ElementTree.ParseError) as exc:
-        raise IngestError(f"不是有效的 .xlsx（缺少 workbook 部件）：{exc}") from exc
-    sheets = workbook.findall(f".//{_XLSX_MAIN}sheet")
-    if not sheets:
-        raise IngestError("这个 .xlsx 里一个工作表都没有。")
-    chosen = sheets[0]
-    if isinstance(sheet, int):
-        if not 1 <= sheet <= len(sheets):
-            raise IngestError(f"工作表序号 {sheet} 超出范围（共 {len(sheets)} 个）。")
-        chosen = sheets[sheet - 1]
-    elif isinstance(sheet, str) and sheet.strip():
-        matched = [s for s in sheets if (s.get("name") or "") == sheet.strip()]
-        if not matched:
-            names = "/".join(s.get("name") or "" for s in sheets)
-            raise IngestError(f"没找到工作表 {sheet}，现有：{names}")
-        chosen = matched[0]
-    rel_id = chosen.get(f"{_XLSX_REL}id") or ""
-    target = ""
-    for rel in rels.findall(f"{_PKG_REL}Relationship"):
-        if rel.get("Id") == rel_id:
-            target = rel.get("Target") or ""
-            break
-    if not target:
-        raise IngestError(f"工作表 {chosen.get('name')} 指向的部件找不到。")
-    target = target.lstrip("/")
-    return target if target.startswith("xl/") else f"xl/{target}"
-
-
 def _read_xlsx(path: Path, sheet: str | int | None = None) -> Table:
-    """标准库读 .xlsx（不引 openpyxl / pandas）。"""
+    """标准库读 .xlsx（不引 openpyxl / pandas）；OOXML 细节见 :mod:`gis_cli.xlsx_lite`。
+
+    这里只要文本：日期/数字都保持原始字面量，直接换行是 ``str()``，与改造前一致。
+    """
     try:
-        archive = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as exc:
-        raise IngestError(f"打不开 .xlsx（{exc}）。老式 .xls 请先另存为 .xlsx 或 .csv。") from exc
-    with archive:
-        shared = _shared_strings(archive)
-        target = _sheet_target(archive, sheet)
-        try:
-            root = ElementTree.fromstring(archive.read(target))
-        except KeyError as exc:
-            raise IngestError(f"工作表部件缺失：{target}") from exc
-    raw_rows: list[list[str]] = []
-    for row in root.iter(f"{_XLSX_MAIN}row"):
-        values: dict[int, str] = {}
-        for cell in row.iter(f"{_XLSX_MAIN}c"):
-            index = _col_index(cell.get("r") or "")
-            ctype = cell.get("t") or ""
-            if ctype == "inlineStr":
-                node = cell.find(f"{_XLSX_MAIN}is")
-                text = "".join(t.text or "" for t in node.iter(f"{_XLSX_MAIN}t")) if node is not None else ""
-            else:
-                node = cell.find(f"{_XLSX_MAIN}v")
-                raw = node.text if node is not None and node.text is not None else ""
-                if ctype == "s":
-                    try:
-                        text = shared[int(raw)]
-                    except (ValueError, IndexError):
-                        text = ""
-                else:
-                    text = raw
-            values[index] = text
-        if values:
-            width = max(values) + 1
-            raw_rows.append([values.get(i, "") for i in range(width)])
-    raw_rows = [row for row in raw_rows if any(str(cell).strip() for cell in row)]
+        with xlsx_lite.open_archive(path) as archive:
+            shared = xlsx_lite.shared_strings(archive)
+            target = xlsx_lite.sheet_target(archive, sheet)
+            raw_rows = [
+                [cells.get(i).text if i in cells else "" for i in range(max(cells) + 1)]
+                for cells in xlsx_lite.iter_rows(archive, target, shared)
+            ]
+    except xlsx_lite.XlsxError as exc:
+        raise IngestError(str(exc)) from exc
     if not raw_rows:
         raise IngestError(f"工作表是空的：{path}")
     header = [str(cell).lstrip("\ufeff").strip() for cell in raw_rows[0]]

@@ -30,7 +30,7 @@ _SKIP_DIRS = {
 }
 _VECTOR_EXT = {".shp", ".geojson", ".gpkg", ".kml"}
 _RASTER_EXT = {".tif", ".tiff", ".img", ".dem", ".asc"}
-_TABLE_EXT = {".csv", ".xlsx", ".dbf"}
+_TABLE_EXT = {".csv", ".xlsx", ".xlsm", ".xls", ".dbf"}
 _PROJECT_EXT = {".aprx", ".lyrx", ".mxd", ".mapx"}
 
 #: 不靠 arcpy 也能读的矢量格式（在 agent 进程里读，毫秒级）。

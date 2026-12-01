@@ -40,6 +40,7 @@ import { DOCK_LIMITS, isNonSpatialTable, isPreviewable, useGisStore } from './st
 import { buildCatalogTree } from './tree'
 import { useCatalog } from './use-catalog'
 import { useLayerPreviews } from './use-layer-previews'
+import { useRasterImages } from './use-raster-image'
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max)
@@ -190,6 +191,7 @@ export function GisWorkbench() {
   const leftDockRef = useRef<HTMLElement | null>(null)
   const dragStart = useRef(0)
   const previews = useLayerPreviews(layers)
+  const rasterImages = useRasterImages(layers)
 
   const items = catalog.data?.items ?? []
   const catalogStatus: CatalogStatus = catalog.isError
@@ -624,6 +626,7 @@ export function GisWorkbench() {
           <MapStage
             layers={layers}
             previews={previews}
+            rasterImages={rasterImages}
             selectedUid={selectedLayerId}
             catalogStatus={catalogStatus}
             catalogCount={catalogCount}
@@ -656,6 +659,7 @@ export function GisWorkbench() {
           <RightDock
             selected={selectedItem}
             layer={selectedLayer}
+            rasterImages={rasterImages}
             inLayerStack={Boolean(selectedLayer)}
             geometryType={selectedGeometry}
             width={docks.right}

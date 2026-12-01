@@ -27,7 +27,7 @@ src/gis_cli/
 │   └── hygiene.py       # 交付卫生（过程文件 / 重做残留）
 ├── cartography/         # 制图：facts → design → render → qc
 ├── datacatalog/         # SQLite 数据目录（字段名 / 坐标系 / 范围）
-├── web/                 # 本地 Web 服务（FastAPI）：datasets / profile / rows / distinct / raster bands / preview
+├── web/                 # 本地 Web 服务（FastAPI）：datasets / profile / rows / distinct / raster bands / raster image / preview
 ├── recipes/             # 47 个 GIS 方法论配方（自带验证断言）
 ├── ui/                  # 终端界面（转录 / 状态行 / 输入框 / 命令）
 ├── trace/               # 每次 run 的 JSONL + Markdown 报告
@@ -94,6 +94,11 @@ web/
 
 **数据与方法论**
 - SQLite 数据目录：真实字段名 / 坐标系 / 范围 / 要素数（懒扫描，启动不阻塞）
+- 属性表直读 `.dbf` / `.xlsx`：纯标准库（ZIP + XML / 二进制头），不装内核也能看表——
+  `.dbf` 编码按 `.cpg` → 头部 LDID → `gbk`/`utf-8` 兜底，用了兜底会在 `notes` 里写明；
+  `.xlsx` 按 `numFmt` 把日期还原成 `YYYY-MM-DD`（处理 1900 闰年，不会读成 45000），
+  非日期数字保持数值类型（排序不按字符串）；单表 5 万行上限、超出置 `truncated` 并如实标记，
+  其余工作表名写进 `notes`；老式 `.xls` 明确提示另存 `.xlsx` 或 `.csv`
 - 47 个配方：投影 / 缓冲 / 空间连接 / 核密度 / 局部莫兰 / 可达性 / 栅格运算…
   每个配方自带 validation 断言
 - 配方沉淀：`giscli distill` 把一次成功运行泛化成候选配方（静态门禁 → 回放验证 → 采纳入库），
@@ -111,6 +116,7 @@ web/
 - 目录树按 文件夹 → `.gdb` → 要素类 逐级展开，行尾带 EPSG 徽标与要素数，双击上图；`.gdb` 内的非空间表标「仅属性表」，双击只开属性表、不进图层栈
 - 图层栈：显隐、拖拽排序、逐层缩放到范围、移除
 - 地图：仓库内离线底图（零外部请求）、CRS 警告条、图例、比例尺、指北；非 4326 图层经 pyproj 重投影到 4326 再上图
+- 栅格上图：服务端 `/api/catalog/raster/image` 现出 PNG 再按范围贴图——`minmax` / `percent`（默认 2–98）/ `stddev`（均值 ±2σ）三档拉伸，单波段走灰度 / `terrain` / `viridis` 色带，`bands=1,2,3` 逐波段拉伸后合成 RGB；NoData 透明；非 4326/3857 的栅格先 `gdal.Warp` 到 4326 再出图（像素级重投影，不再有 350m–1.6km 偏移），源图层样式参数一变就换图；PNG 按「路径 + 修改时间 + 波段 + 拉伸 + 色带 + 尺寸」落缓存，同参数重开命中缓存
 - 右 dock 四 tab：常规（名称 / 类型 / 几何类型 / 要素数 / 可见性 / 源路径）、符号化（单色、唯一值逐类改色、描边 / 线宽 / 透明度；栅格 R/G/B 合成 + 拉伸 + 色带）、字段、元数据（空间参考 WKID·投影·基准面·单位·轴序、范围、要素、数据属性）
 - 底部属性表：一图层一 tab，分页 / 排序 / 筛选全走服务端，footer 只写服务端给的数字（行缓存截断时明写「仅前 N 行」）
 - 状态栏：光标坐标 / 比例尺 / 显示坐标系 / 可见图层数 / 缩放
@@ -350,6 +356,10 @@ py -3.12 -m venv .venv-gdal
 - venv 不在默认位置就设 `GIS_GDAL_PYTHON=<解释器路径>`；查找顺序是 `GIS_GDAL_PYTHON` → 项目根 `.venv-gdal` → 当前目录 `.venv-gdal`。
 - 系统里若挂着指向 PostgreSQL 的 `PROJ_LIB` / `PROJ_DATA` / `GDAL_DATA`（那套 `proj.db` 版本过旧，会以 "EPSG 4326 unknown" 炸出来），GDAL 执行器会自动丢掉指向 venv 之外的这几个变量。
 - 缺解释器时配方报错会指到本节。
+- 这一节说的是**配方**那套 GDAL。栅格影像上图（`/api/catalog/raster/image`）另走一条：
+  由跑 `giscli web` 的解释器直接 `import osgeo.gdal` 读窗口——ArcGIS Pro 自带的 Python 里就有，
+  不用装本节这套；没有 `osgeo` 时退回 arcpy（此时只做 bbox 级重投影，非 4326 栅格有偏移），
+  两者都没有则接口返回 503 并提示换 `giscli web` 启动。
 
 ## 运行产物
 
@@ -360,4 +370,5 @@ py -3.12 -m venv .venv-gdal
 - `workspace/.gis_agent/traces/<run_id>.md`：人读的 Markdown 报告
 - `workspace/.gis_agent/runs/<run_id>.json`：任务状态快照
 - `workspace/.gis_agent/backups/<时间戳>/`：覆盖写入前的自动备份
+- `workspace/.gis_agent/raster_cache/<hash>.png`：栅格出图缓存（按样式参数分键，可随时删）
 - `workspace/.gis_agent/project_log.md`：跨任务的项目日志（注入下次提示词）

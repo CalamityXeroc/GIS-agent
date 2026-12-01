@@ -300,7 +300,11 @@ export const useGisStore = create<GisState>((set, get) => {
         kind: item.kind,
         item,
         visible: true,
-        style: defaultLayerStyle(get().layers.length),
+        // 32% 半透明是给矢量叠色用的；栅格影像按像素出图，默认不透明，
+        // 否则色带/拉伸差别被底色洗掉、看着像没生效。
+        style: item.kind === 'raster'
+          ? { ...defaultLayerStyle(get().layers.length), opacity: 1 }
+          : defaultLayerStyle(get().layers.length),
       }
       set((state) => ({
         // 栈顶 = 最后绘制：新图层插到列表最上面。

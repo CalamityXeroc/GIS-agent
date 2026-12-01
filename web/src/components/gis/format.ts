@@ -124,8 +124,7 @@ export function describeEmptyView(
   }
 }
 
-/** 把服务端的结构化 detail（preview_timeout / kernel_unavailable / no_geometry …）解成给人看的一句话。 */
-export function describePreviewError(error: Error): PreviewIssue {
+/** 把服务端的结构化 detail（preview_timeout / kernel_unavailable / no_geometry …）解成给人看的一句话。 */export function describePreviewError(error: Error): PreviewIssue {
   const detail = error instanceof ApiError ? error.detail : undefined
   if (detail && typeof detail === 'object') {
     const record = detail as Record<string, unknown>
@@ -148,4 +147,39 @@ export function describePreviewError(error: Error): PreviewIssue {
     return { title: '预览失败', reason, suggestion, elapsedMs }
   }
   return { title: '预览失败', reason: error.message }
+}
+
+/**
+ * 栅格出图失败 → 人话（DAIR-423）。
+ *
+ * `raster_backend_unavailable` 是**信息态**不是崩溃：当前解释器不是 `giscli web`
+ * 那套（没有 GDAL 也没有 arcpy），换启动方式就能出图，所以走黄色提示、不标红。
+ * 其余是 `not_raster` / `raster_unreadable` / `bad_bands` / 404：真失败，带重试。
+ */
+export function describeRasterError(error: Error): PreviewIssue {
+  const detail = error instanceof ApiError ? error.detail : undefined
+  if (detail && typeof detail === 'object') {
+    const record = detail as Record<string, unknown>
+    const code = typeof record.code === 'string' ? record.code : ''
+    const reason = typeof record.reason === 'string' ? record.reason : error.message
+    const suggestion = typeof record.suggestion === 'string' ? record.suggestion : undefined
+    if (code === 'raster_backend_unavailable') {
+      return {
+        title: '栅格出图缺 GDAL 后端',
+        reason: suggestion ? `${reason}（${suggestion}）` : reason,
+        info: true,
+      }
+    }
+    if (code === 'not_raster') return { title: '不是栅格数据集', reason }
+    if (code === 'raster_unreadable') return { title: '栅格读不出来', reason }
+    if (code === 'not_found') return { title: '数据文件不存在', reason }
+    if (code.startsWith('bad_')) return { title: '出图参数不合法', reason }
+    return { title: '出图失败', reason }
+  }
+  const status = error instanceof ApiError ? error.status : 0
+  if (status === 404) return { title: '数据文件不存在', reason: error.message }
+  if (status === 503) {
+    return { title: '当前解释器没有 GDAL', reason: error.message, info: true }
+  }
+  return { title: '出图失败', reason: error.message }
 }

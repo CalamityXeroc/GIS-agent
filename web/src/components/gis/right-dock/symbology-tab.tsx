@@ -3,13 +3,14 @@ import { useEffect } from 'react'
 
 import type { DatasetItem, DatasetProfile, DistinctResult } from '@/lib/api'
 
-import { formatNumber } from '../format'
+import { describeRasterError, formatNumber } from '../format'
 import {
   useGisStore,
   type GisLayer,
   type RasterStretch,
   type RendererMode,
 } from '../store'
+import { RASTER_RAMPS, rasterRampOf, rasterRequest, type RasterImageState } from '../use-raster-image'
 import { describeApiError } from './errors'
 import { categoryColor, fillCategoryColors, RAMPS, rampOf, sampleRamp } from './palette'
 import {
@@ -21,7 +22,6 @@ import {
   Row,
   Section,
   SelectRow,
-  Todo,
   Unavailable,
 } from './parts'
 import { useDistinct } from './use-distinct'
@@ -32,10 +32,12 @@ export interface SymbologyTabProps {
   profile?: DatasetProfile
   /** 预览首要素的几何类型（catalog 的 geom_type 对 geojson 是空的）。 */
   geometryType: string | null
+  /** 栅格出图状态；矢量图层不用。 */
+  raster?: RasterImageState
 }
 
 /** 「符号化」tab（spec §4 ⑤）：改的是图层样式，地图侧 setPaintProperty 即时生效。 */
-export function SymbologyTab({ item, layer, profile, geometryType }: SymbologyTabProps) {
+export function SymbologyTab({ item, layer, profile, geometryType, raster }: SymbologyTabProps) {
   if (!layer) {
     return (
       <EmptyState title="该数据集还没加进地图">
@@ -44,7 +46,7 @@ export function SymbologyTab({ item, layer, profile, geometryType }: SymbologyTa
     )
   }
   return item.kind === 'raster' ? (
-    <RasterSymbology layer={layer} profile={profile} />
+    <RasterSymbology layer={layer} profile={profile} raster={raster} />
   ) : (
     <VectorSymbology layer={layer} profile={profile} geometryType={geometryType} />
   )
@@ -474,33 +476,66 @@ function formatBreak(value: number | undefined): string {
 }
 
 // ------------------------------------------------------------------ 栅格
-function RasterSymbology({ layer, profile }: { layer: GisLayer; profile?: DatasetProfile }) {
+function RasterSymbology({
+  layer,
+  profile,
+  raster,
+}: {
+  layer: GisLayer
+  profile?: DatasetProfile
+  raster?: RasterImageState
+}) {
   const setLayerStyle = useGisStore((state) => state.setLayerStyle)
   const style = layer.style
-  const bandCount =
-    profile?.bands_info?.band_count ??
-    (profile?.raster as { band_count?: number } | undefined)?.band_count ??
-    1
-  const bands = Array.from({ length: Math.max(1, Number(bandCount) || 1) }, (_, i) => i + 1)
-  const ramp = rampOf(style.ramp)
-  const hasRgb = bands.length >= 3
+  const bandCount = Math.max(
+    1,
+    Number(
+      profile?.bands_info?.band_count ??
+        (profile?.raster as { band_count?: number } | undefined)?.band_count
+    ) || 1
+  )
+  const bands = Array.from({ length: bandCount }, (_, index) => index + 1)
+  const composite = bandCount >= 3
+  const request = rasterRequest(style, bandCount)
+  const meta = raster?.raster
+  const issue = raster?.error ? describeRasterError(raster.error) : null
+  const ramp = rasterRampOf(request.ramp)
+  const rampOptions = RASTER_RAMPS.map((item) => ({ value: item.key, label: item.label }))
+  if (!RASTER_RAMPS.some((item) => item.key === style.ramp)) {
+    // 矢量那边的 veg/blue/warm 服务端出图不支持：照实标出来，不偷偷换掉用户的选择。
+    rampOptions.unshift({
+      value: style.ramp,
+      label: `${rampOf(style.ramp).label}（服务端不支持，按灰度出图）`,
+    })
+  }
 
   return (
     <>
-      <Section title="波段合成" badge={<Todo />}>
-        {(['bandR', 'bandG', 'bandB'] as const).map((key, index) => (
-          <Row key={key} label={['红 (R)', '绿 (G)', '蓝 (B)'][index]}>
+      <Section title="波段合成">
+        {composite ? (
+          (['bandR', 'bandG', 'bandB'] as const).map((key, index) => (
+            <Row key={key} label={['红 (R)', '绿 (G)', '蓝 (B)'][index]}>
+              <SelectRow
+                value={String(style[key])}
+                onChange={(value) => setLayerStyle(layer.uid, { [key]: Number(value) })}
+                options={bands.map((band) => ({ value: String(band), label: `Band ${band}` }))}
+              />
+            </Row>
+          ))
+        ) : (
+          <Row label="波段">
             <SelectRow
-              value={String(style[key])}
-              title={hasRgb ? undefined : '该栅格不足 3 段，合成只能重复波段'}
-              onChange={(value) => setLayerStyle(layer.uid, { [key]: Number(value) })}
+              value={String(Math.min(style.bandR, bandCount))}
+              onChange={(value) => setLayerStyle(layer.uid, { bandR: Number(value) })}
               options={bands.map((band) => ({ value: String(band), label: `Band ${band}` }))}
             />
           </Row>
-        ))}
+        )}
         <Hint>
-          波段数 {bandCount}（catalog 扫描值）。波段名 / 波长 / 数据类型看「元数据」的波段明细；
-          缺字段的地方标「待补 + 原因」，不编数值。
+          波段数 {bandCount}（catalog 扫描值）。
+          {composite
+            ? `当前请求 bands=${request.bands}：逐波段拉伸后合成 RGB，色带不参与。`
+            : '只有一段，只取 Ramp 波段号上色，色带可选。'}
         </Hint>
       </Section>
 
@@ -512,18 +547,19 @@ function RasterSymbology({ layer, profile }: { layer: GisLayer; profile?: Datase
             options={[
               { value: 'minmax', label: '最小–最大' },
               { value: 'std', label: '标准差 (2σ)' },
-              { value: 'pct', label: '百分比裁剪 (2%)' },
+              { value: 'pct', label: '百分比裁剪 (2–98%)' },
             ]}
           />
         </Row>
-        <RangeRow
-          label="伽马"
-          min={0.5}
-          max={2}
-          step={0.1}
-          value={style.gamma}
-          onChange={(value) => setLayerStyle(layer.uid, { gamma: value })}
-        />
+        {meta?.stats.per_band[0] ? (
+          <Row label="实际上下界">
+            <span className="text-[11px] tabular-nums text-foreground">
+              {formatBreak(meta.stats.per_band[0].lo ?? undefined)} –{' '}
+              {formatBreak(meta.stats.per_band[0].hi ?? undefined)}
+            </span>
+          </Row>
+        ) : null}
+        <Hint>伽马 / 亮度本期不做：出图接口没有对应参数，放个拖不动的滑块只会骗人。</Hint>
       </Section>
 
       <Section title="色带">
@@ -531,11 +567,15 @@ function RasterSymbology({ layer, profile }: { layer: GisLayer; profile?: Datase
           <SelectRow
             value={style.ramp}
             onChange={(value) => setLayerStyle(layer.uid, { ramp: value })}
-            options={RAMPS.map((item) => ({ value: item.key, label: item.label }))}
+            disabled={composite}
+            title={composite ? '多波段合成时不使用色带' : undefined}
+            options={rampOptions}
           />
         </Row>
         <RampBar colors={ramp.colors} />
-        <Hint>色带只作用于显示，不改数据。</Hint>
+        <Hint>
+          {composite ? '当前是多波段 RGB 合成，色带不参与出图。' : '色带只作用于显示，不改数据。'}
+        </Hint>
       </Section>
 
       <Section title="显示">
@@ -550,10 +590,46 @@ function RasterSymbology({ layer, profile }: { layer: GisLayer; profile?: Datase
         <Hint>栅格不能改单色填充：像素颜色由波段 + 拉伸 + 色带决定。</Hint>
       </Section>
 
-      <Unavailable
-        title="栅格影像渲染待后端补"
-        reason="/api/catalog/preview 对栅格明确 422（仅支持矢量），没有瓦片或降采样 PNG 接口，所以地图上画不出影像。上面这些选择已记进图层样式，等渲染接口到位就能直接生效；当前改动不会在图上产生可见变化，也不拿假地形冒充。"
-      />
+      <Section title="本次出图">
+        {meta ? (
+          <>
+            <Row label="输出">
+              <span className="text-[11px] tabular-nums text-foreground">
+                {meta.width} × {meta.height}
+              </span>
+            </Row>
+            <Row label="请求">
+              <span className="text-[11px] text-foreground">
+                bands={meta.bands.join(',')} · {meta.stretch}
+                {meta.ramp === 'rgb' ? '' : ` · ${meta.ramp}`}
+              </span>
+            </Row>
+            <Hint>
+              {meta.cached ? '命中服务端 PNG 缓存' : '本次新出图'} ·{' '}
+              {Math.round(meta.elapsed_ms)} ms
+              {raster?.refreshing ? ' · 正在按新样式重出' : ''}
+              {meta.reproject === 'bbox-only' ? ' · 影像按范围贴图（像素未重投影）' : ''}
+            </Hint>
+          </>
+        ) : !issue ? (
+          <Hint>正在出图…</Hint>
+        ) : null}
+        {issue ? (
+          <>
+            <Unavailable title={issue.title} reason={issue.reason} />
+            {issue.info ? null : (
+              <button
+                type="button"
+                onClick={() => raster?.refetch()}
+                className="mt-1 h-[22px] w-full rounded-[var(--gis-radius)] border border-border bg-card text-[10.5px] text-foreground/80 hover:bg-accent"
+              >
+                重新出图
+              </button>
+            )}
+          </>
+        ) : null}
+        <Hint>本期不做瓦片/金字塔：整幅降采样成一张 PNG 按四至贴图，放大超过原生分辨率会糊。</Hint>
+      </Section>
     </>
   )
 }

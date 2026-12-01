@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils'
 
 import { crsBadge, kindLabel } from '../format'
 import { useGisStore, type GisLayer, type RightTab } from '../store'
+import type { RasterImageState } from '../use-raster-image'
 import { FieldsTab } from './fields-tab'
 import { GeneralTab } from './general-tab'
 import { MetadataTab } from './metadata-tab'
@@ -15,6 +16,8 @@ import { useDatasetProfile } from './use-profile'
 export interface RightDockProps {
   selected: DatasetItem | null
   layer: GisLayer | null
+  /** 栅格出图状态（按 path）：符号化 tab 直接显示这次出图的真实结果。 */
+  rasterImages: Record<string, RasterImageState>
   inLayerStack: boolean
   /** 预览首要素的几何类型：catalog 的 geom_type 对 geojson 是空的。 */
   geometryType: string | null
@@ -40,6 +43,7 @@ interface TabDef {
 export function RightDock({
   selected,
   layer,
+  rasterImages,
   inLayerStack,
   geometryType,
   width,
@@ -143,6 +147,7 @@ export function RightDock({
             layer={layer}
             profile={profile.data}
             geometryType={geometryType}
+            raster={selected ? rasterImages[selected.path] : undefined}
           />
         ) : active.key === 'fields' ? (
           <FieldsTab

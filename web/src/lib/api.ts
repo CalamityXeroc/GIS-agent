@@ -785,6 +785,74 @@ export function getLayerPreview(
   return request<LayerPreview>(`/api/catalog/preview?${params.toString()}`)
 }
 
+// ------------------------------------------------- 栅格出图（DAIR-422 / DAIR-423）
+
+/** 服务端接受的拉伸方式（前端 store 里的 `std`/`pct` 在请求前映射过来）。 */
+export type RasterStretchName = 'minmax' | 'percent' | 'stddev'
+
+export interface RasterImageQuery {
+  /** `1`（单波段按色带上色）或 `1,2,3`（R,G,B 逐波段拉伸后合成）。 */
+  bands: string
+  stretch: RasterStretchName
+  ramp: string
+  /** 长边像素上限，默认 1024（图例/全图够用，本期不做瓦片）。 */
+  size?: number
+}
+
+export interface RasterImageBandStats {
+  band: number
+  dtype: string
+  min: number | null
+  max: number | null
+  /** 实际参与拉伸的上下界（`minmax` 时等于 min/max）。 */
+  lo: number | null
+  hi: number | null
+  nodata: number | null
+}
+
+/** `GET /api/catalog/raster/image` 的返回体。 */
+export interface RasterImage {
+  /** `/api/catalog/raster/image.png?id=<hash>`，图片走文件流不塞 base64。 */
+  png_url: string
+  width: number
+  height: number
+  /** `[w, s, e, n]`，EPSG:4326；服务端认不出坐标系时为 null。 */
+  bbox: [number, number, number, number] | null
+  bands: number[]
+  band_count: number
+  stretch: string
+  /** 单波段是色带名；多波段合成时固定 `"rgb"`。 */
+  ramp: string
+  stats: { per_band: RasterImageBandStats[]; nodata: number | null }
+  crs: string | null
+  /**
+   * `pixel`（已 warp 到 4326，像素级重投影）/ `none`（源就是 4326/3857）/`bbox-only`（只转了四至，如没 GDAL 的兜底）/ null（认不出坐标系）。
+   */
+  reproject: string | null
+  source_size: [number, number] | null
+  cached: boolean
+  elapsed_ms: number
+}
+
+export function getRasterImage(path: string, query: RasterImageQuery): Promise<RasterImage> {
+  const params = new URLSearchParams({
+    path,
+    bands: query.bands,
+    stretch: query.stretch,
+    ramp: query.ramp,
+    size: String(query.size ?? 1024),
+  })
+  return request<RasterImage>(`/api/catalog/raster/image?${params.toString()}`)
+}
+
+/** PNG 用 `<image>` / MapLibre 的 image source 取，token 照现有约定拼查询参数。 */
+export function rasterImageUrl(pngUrl: string): string {
+  const url = new URL(pngUrl, window.location.origin)
+  const token = readToken()
+  if (token && !url.searchParams.has('token')) url.searchParams.set('token', token)
+  return url.toString()
+}
+
 // ------------------------------------------------- 唯一值 / 分级断点（DAIR-328）
 
 export interface DistinctValue {

@@ -11,6 +11,8 @@
 
 - ``.geojson/.json``：标准库直读；
 - ``.csv``：标准库直读（UTF-8 / GBK 自动回退）；
+- ``.dbf``：标准库直读（编码按 ``.cpg`` → 头部 LDID → 试探兜底）；
+- ``.xlsx/.xlsm``：标准库直读（ZIP + XML，日期按数字格式还原）；
 - ``.gpkg`` 内的图层：SQLite 只读连接；
 - ``.shp`` / ``.gdb`` 要素类：ArcPy 内核（一次 ``SearchCursor``）；无 arcpy 时
   抛 :class:`TableReadError`（503 + 原因），而不是崩。
@@ -21,12 +23,17 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import json
+import math
 import sqlite3
+import struct
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .. import xlsx_lite
 from .store import MAX_CACHE_ROWS, MAX_CELL_CHARS
 from .scanner import gdb_content_mtime
 
@@ -341,6 +348,419 @@ def _read_gpkg(path: Path) -> dict[str, Any]:
     }
 
 
+# ----------------------------------------------------------------- 独立表格文件
+#: DBF 头部的语言驱动 ID（LDID，第 29 字节）→ Python 编码。只列能确定的老代码页，
+#: 其余（含 0x00「未声明」）落到兜底链去试。
+_DBF_LDID = {
+    0x00: "ascii",
+    0x01: "cp437",
+    0x02: "cp850",
+    0x03: "cp1252",  # Windows ANSI
+    0x4D: "gbk",  # 936，简体中文
+    0x4E: "cp949",
+    0x4F: "cp950",
+    0x57: "cp1252",
+    0x58: "cp1252",
+    0x59: "cp1252",
+    0x64: "cp852",
+    0x65: "cp866",
+    0x66: "cp865",
+    0xC8: "cp1250",
+    0xC9: "cp1251",
+    0xCA: "cp1254",
+    0xCB: "cp1253",
+}
+
+#: ``.cpg`` 里常见的写法 → Python 编码（OGR / ArcGIS 写出来的几种）。
+_CPG_ALIASES = {
+    "utf8": "utf-8",
+    "utf-8": "utf-8",
+    "65001": "utf-8",
+    "gbk": "gbk",
+    "gb2312": "gbk",
+    "gb18030": "gb18030",
+    "936": "gbk",
+    "cp936": "gbk",
+    "ansi 936": "gbk",
+    "big5": "cp950",
+    "950": "cp950",
+    "cp950": "cp950",
+    "ascii": "ascii",
+    "us-ascii": "ascii",
+}
+
+_DBF_HEADER = 32
+_DBF_DESCRIPTOR = 32
+_DBF_DELETED = 0x2A
+
+
+class _DbfText:
+    """按选定编码解 DBF 文本；个别字节解不开就替换并记账，不让整张表失败。"""
+
+    def __init__(self, encoding: str) -> None:
+        self.encoding = encoding
+        self.bad = 0
+
+    def __call__(self, raw: bytes) -> str:
+        try:
+            return raw.decode(self.encoding)
+        except UnicodeDecodeError:
+            self.bad += 1
+            return raw.decode(self.encoding, errors="replace")
+
+
+def _lookup_encoding(name: str) -> str | None:
+    """``.cpg`` 里的编码名 → Python 编码；认不出返回 None（不猜）。"""
+    text = name.strip().lower()
+    if not text:
+        return None
+    text = _CPG_ALIASES.get(text, text)
+    if text.isdigit():  # 直接写代码页号，例如 1252
+        text = "cp" + text
+    try:
+        codecs.lookup(text)
+    except LookupError:
+        return None
+    return text
+
+
+def _dbf_cpg_encoding(path: Path) -> str | None:
+    """读同名 ``.cpg``（大小写两种写法都看）。"""
+    stem = path.with_suffix("")
+    for candidate in (stem.with_suffix(".cpg"), stem.with_suffix(".CPG")):
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        return _lookup_encoding(raw.decode("ascii", "ignore"))
+    return None
+
+
+def _dbf_encoding(path: Path, ldid: int, sample: bytes) -> tuple[str, str | None]:
+    """``(编码, 兜底说明)``：``.cpg`` → 头部 LDID → gbk / utf-8 / latin-1 试解。"""
+    declared = _dbf_cpg_encoding(path) or _DBF_LDID.get(ldid)
+    if declared:
+        try:
+            sample.decode(declared)
+            return declared, None
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("gbk", "utf-8", "latin-1"):
+        if encoding == declared:
+            continue
+        try:
+            sample.decode(encoding)
+            return encoding, f"按 {encoding} 解码（DBF 头没声明可用编码）"
+        except UnicodeDecodeError:
+            continue
+    return "latin-1", "按 latin-1 解码（无法判定编码）"
+
+
+def _dbf_field_type(kind: str, decimals: int) -> str:
+    if kind == "N":
+        return "Integer" if decimals == 0 else "Double"
+    if kind == "F":
+        return "Double"
+    if kind == "D":
+        return "Date"
+    if kind == "L":
+        return "Boolean"
+    return "String"
+
+
+def _dbf_number(raw: bytes, decimals: int) -> int | float | None:
+    text = raw.decode("ascii", "ignore").strip().strip("\x00")
+    if not text or not text.strip("*"):  # 空值 / 溢出时 DBF 用 '*' 填满
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(number):
+        return None
+    if decimals == 0 and number.is_integer() and abs(number) < 2**53:
+        return int(number)
+    return number
+
+
+def _dbf_date(raw: bytes) -> str | None:
+    text = raw.decode("ascii", "ignore").strip()
+    if len(text) != 8 or not text.isdigit() or text.startswith("0000"):
+        return None
+    try:
+        moment = datetime.strptime(text, "%Y%m%d")
+    except ValueError:  # 20240231 这类无效日期
+        return None
+    return moment.strftime("%Y-%m-%d")
+
+
+def _dbf_logical(raw: bytes) -> bool | None:
+    mark = raw[:1].decode("ascii", "ignore").upper()
+    if mark in ("T", "Y", "1"):
+        return True
+    if mark in ("F", "N", "0"):
+        return False
+    return None
+
+
+def _dbf_value(raw: bytes, kind: str, decimals: int, decode: _DbfText) -> Any:
+    if kind == "C":
+        return decode(raw).rstrip(" \x00")
+    if kind in ("N", "F"):
+        return _dbf_number(raw, decimals)
+    if kind == "D":
+        return _dbf_date(raw)
+    if kind == "L":
+        return _dbf_logical(raw)
+    if kind == "M":  # 备注在 .dbt 里，本期不读
+        return "<memo>"
+    return decode(raw).rstrip(" \x00")
+
+
+def _read_dbf(path: Path, *, max_rows: int = MAX_CACHE_ROWS) -> dict[str, Any]:
+    """读独立 ``.dbf``（dBASE III/IV 表）：纯标准库，不需要 ArcGIS 内核。
+
+    只读“表”本身（不读 ``.dbt`` 备注、不关联 ``.shp``）；跳过删除标记记录。
+    """
+    try:
+        handle = open(path, "rb")
+    except OSError as exc:
+        raise TableReadError("unreadable", f"DBF 读取失败：{exc}") from exc
+
+    with handle:
+        header = handle.read(_DBF_HEADER)
+        if len(header) < _DBF_HEADER:
+            raise TableReadError(
+                "unreadable", "DBF 读取失败：文件头不足 32 字节，不是有效的 .dbf"
+            )
+        records, header_len, record_len = struct.unpack("<IHH", header[4:12])
+        ldid = header[29]
+        if header_len < _DBF_HEADER + _DBF_DESCRIPTOR or record_len < 1:
+            raise TableReadError(
+                "unreadable",
+                f"DBF 读取失败：头长度 {header_len} / 记录长度 {record_len} 不合法",
+            )
+
+        descriptors: list[bytes] = []
+        position = _DBF_HEADER
+        while position + _DBF_DESCRIPTOR <= header_len:
+            raw = handle.read(_DBF_DESCRIPTOR)
+            if len(raw) < _DBF_DESCRIPTOR:
+                raise TableReadError("unreadable", "DBF 读取失败：字段描述符被截断")
+            if raw[0] == 0x0D:
+                break
+            descriptors.append(raw)
+            position += _DBF_DESCRIPTOR
+
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise TableReadError("unreadable", f"DBF 读取失败：{exc}") from exc
+        available = (size - header_len) // record_len
+        if available < records:
+            raise TableReadError(
+                "unreadable",
+                f"DBF 读取失败：头部声明 {records} 行，文件只装得下 {available} 行（文件被截断？）",
+            )
+
+        handle.seek(header_len)
+        sample = handle.read(min(max(record_len * 8, 4096), 65536))
+        encoding, encoding_note = _dbf_encoding(path, ldid, sample)
+        decode = _DbfText(encoding)
+
+        layout: list[tuple[str, str, int, int, int]] = []
+        fields: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        offset = 1  # 记录首字节是删除标记
+        for index, raw in enumerate(descriptors[:MAX_FIELDS]):
+            name = decode(raw[:11]).rstrip("\x00 \t").strip() or f"列{index + 1}"
+            base, suffix = name, 2
+            while name in seen:  # 极少数 DBF 会有重名字段，SQL 层要求字段名唯一
+                name, suffix = f"{base}_{suffix}", suffix + 1
+            kind = (raw[11:12].decode("ascii", "ignore") or "C").upper()
+            length, decimals = raw[16], raw[17]
+            if length <= 0:
+                continue
+            seen.add(name)
+            layout.append((name, kind, length, decimals, offset))
+            offset += length
+            fields.append(
+                {
+                    "name": name,
+                    "alias": "",
+                    "type": _dbf_field_type(kind, decimals),
+                    "length": length,
+                }
+            )
+        if offset > record_len:
+            raise TableReadError(
+                "unreadable",
+                f"DBF 读取失败：字段总长 {offset} 超过记录长度 {record_len}（头部损坏）",
+            )
+
+        rows: list[dict[str, Any]] = []
+        skipped = 0
+        truncated = False
+        handle.seek(header_len)
+        for index in range(records):
+            if len(rows) >= max_rows:
+                truncated = True
+                break
+            record = handle.read(record_len)
+            if len(record) < record_len:
+                raise TableReadError(
+                    "unreadable", f"DBF 读取失败：第 {index + 1} 行不完整"
+                )
+            if record[0] == _DBF_DELETED:
+                skipped += 1
+                continue
+            rows.append(
+                {
+                    name: _cell(_dbf_value(record[start : start + length], kind, decimals, decode))
+                    for name, kind, length, decimals, start in layout
+                }
+            )
+
+    notes: list[str] = []
+    if encoding_note:
+        notes.append(encoding_note)
+    if decode.bad:
+        notes.append(f"有 {decode.bad} 个单元格按 {encoding} 解码失败，已用 ? 代替")
+    if skipped:
+        notes.append(f"跳过 {skipped:,} 行已删除记录")
+    if truncated:
+        notes.append(f"表共 {records:,} 行记录，已缓存前 {len(rows):,} 行")
+    return {
+        "fields": fields,
+        "rows": rows,
+        "truncated": truncated,
+        "source": "dbf",
+        "notes": notes,
+    }
+
+
+def _xlsx_header_names(cells: dict[int, xlsx_lite.Cell]) -> list[str]:
+    """表头行 → 字段名（空表头给 ``列N``，重名加后缀，保持 SQL 层的字段唯一性）。"""
+    names: list[str] = []
+    for index in range(max(cells) + 1):
+        cell = cells.get(index)
+        text = (cell.text if cell is not None else "").strip().lstrip("\ufeff")
+        name = text or f"列{index + 1}"
+        base, suffix = name, 2
+        while name in names:
+            name, suffix = f"{base}_{suffix}", suffix + 1
+        names.append(name)
+    return names
+
+
+def _xlsx_value(cell: xlsx_lite.Cell, date_styles: set[int]) -> tuple[Any, str]:
+    """单元格 → ``(值, 类型记号)``；日期按样式还原，数字保持数值类型。"""
+    kind, text = cell.kind, cell.text
+    if kind in {"s", "inlineStr", "str"}:
+        return (text, "text") if text != "" else (None, "null")
+    if kind == "b":
+        return text.strip() == "1", "bool"
+    if kind == "e":  # #N/A 之类的错误值按原文显示
+        return text, "text"
+    raw = text.strip()
+    if not raw:
+        return None, "null"
+    try:
+        number = float(raw)
+    except ValueError:
+        return text, "text"
+    if not math.isfinite(number):
+        return text, "text"
+    if cell.style in date_styles:
+        moment = xlsx_lite.excel_datetime(number)
+        if moment is not None:
+            return xlsx_lite.format_excel_datetime(moment), "date"
+    if number.is_integer() and abs(number) < 2**53:
+        return int(number), "int"
+    return number, "float"
+
+
+def _xlsx_field_type(marks: set[str]) -> str:
+    """按列内出现过的类型记号定字段类型（全空列按 String，与 CSV 一致）。"""
+    marks = marks - {"null"}
+    if not marks:
+        return "String"
+    if marks == {"date"}:
+        return "Date"
+    if marks <= {"int"}:
+        return "Integer"
+    if marks <= {"int", "float"}:
+        return "Double"
+    if marks == {"bool"}:
+        return "Boolean"
+    return "String"
+
+
+def _read_xlsx_table(path: Path, *, max_rows: int = MAX_CACHE_ROWS) -> dict[str, Any]:
+    """读 ``.xlsx/.xlsm``：默认第一个工作表，其余表名写进 ``notes``。
+
+    日期（内置 14–22/45–47、自定义里带 y/m/d/h:s 的格式）按序列号还原成
+    ``YYYY-MM-DD``（带时间就加 ``HH:MM``）；非日期数字保持 int/float，否则排序
+    会按字符串比（实测 ``"100" < "8.0"``）。
+    """
+    try:
+        archive = xlsx_lite.open_archive(path)
+    except xlsx_lite.XlsxError as exc:
+        raise TableReadError("unreadable", str(exc)) from exc
+
+    with archive:
+        try:
+            workbook = xlsx_lite.sheets(archive)
+            shared = xlsx_lite.shared_strings(archive)
+            date_styles = xlsx_lite.date_style_indexes(archive)
+            names: list[str] = []
+            rows: list[dict[str, Any]] = []
+            marks: dict[str, set[str]] = {}
+            truncated = False
+            # 表头占一行；多读一行才知道是否超过 max_rows。
+            stream = xlsx_lite.iter_rows(
+                archive, workbook[0].target, shared, limit=max_rows + 2
+            )
+            for cells in stream:
+                if not names:
+                    names = _xlsx_header_names(cells)[:MAX_FIELDS]
+                    marks = {name: set() for name in names}
+                    continue
+                if len(rows) >= max_rows:
+                    truncated = True
+                    break
+                row: dict[str, Any] = {}
+                for index, name in enumerate(names):
+                    cell = cells.get(index)
+                    if cell is None:
+                        row[name] = None
+                        continue
+                    value, mark = _xlsx_value(cell, date_styles)
+                    row[name] = _cell(value)
+                    marks[name].add(mark)
+                rows.append(row)
+        except xlsx_lite.XlsxError as exc:
+            raise TableReadError("unreadable", str(exc)) from exc
+
+    fields = [
+        {"name": name, "alias": "", "type": _xlsx_field_type(marks.get(name, set())), "length": 0}
+        for name in names
+    ]
+    notes: list[str] = []
+    others = [sheet.name for sheet in workbook[1:]]
+    if others:
+        notes.append("另有工作表：" + ", ".join(others))
+    if truncated:
+        notes.append(f"已缓存前 {len(rows):,} 行")
+    return {
+        "fields": fields,
+        "rows": rows,
+        "truncated": truncated,
+        "source": "xlsx",
+        "notes": notes,
+    }
+
+
 # --------------------------------------------------------------------- 内核
 #: 内核取行模板。``__PATH__`` 等占位符一律用 ``json.dumps`` 注入，用户文本
 #: 只能成为字符串字面量，进不了代码语法（这里也没有 where_clause）。
@@ -480,12 +900,19 @@ def load_table(
         result = _read_csv(path)
     elif suffix == ".gpkg" or split_gpkg(path) is not None:
         result = _read_gpkg(path)
+    elif suffix == ".dbf":
+        result = _read_dbf(path, max_rows=max_rows)
+    elif suffix in {".xlsx", ".xlsm"}:
+        result = _read_xlsx_table(path, max_rows=max_rows)
+    elif suffix == ".xls":
+        raise TableReadError(
+            "unsupported",
+            "老式 .xls（二进制格式）读不了属性表；请用 Excel 另存为 .xlsx 或 .csv 后再打开",
+        )
     elif suffix == ".kml":
         raise TableReadError(
             "unsupported", "KML 是 XML 结构，属性表暂不支持直读；请先转为 GeoJSON 或 GeoPackage"
         )
-    elif suffix in {".xlsx", ".xls", ".dbf"}:
-        raise TableReadError("unsupported", f"{suffix} 表格暂不支持服务端分页")
     elif suffix == ".shp" or ".gdb" in str(path).lower():
         result = _read_kernel(path, code_runner=code_runner, timeout=timeout)
     else:

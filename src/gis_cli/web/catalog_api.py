@@ -28,11 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 
 from ..datacatalog import bands as bands_meta
 from ..datacatalog import tables
 from ..datacatalog.store import Catalog, DatasetRecord, normalize_catalog_path, sanitize_data
 from ..datacatalog.tables import NUMERIC_TYPES, TableReadError
+from . import raster_render
 from .catalog_scan import CatalogScanService
 from .security import safe_path
 
@@ -734,6 +736,85 @@ def build_router(
             refresh=refresh,
             code_runner=runner(),
             budget_s=None,
+        )
+
+    @router.get("/api/catalog/raster/image")
+    def get_raster_image(
+        path: str = Query(..., description="栅格路径（必须在 workspace 内）"),
+        bands: str = Query("1", description="波段：1（单波段）或 1,2,3（R,G,B 合成）"),
+        stretch: str = Query(
+            "minmax", pattern="^(minmax|percent|stddev)$", description="拉伸方式"
+        ),
+        percent: str = Query("2,98", description="percent 拉伸的百分位：低,高（0–100）"),
+        ramp: str = Query(
+            "gray", pattern="^(gray|terrain|viridis)$", description="单波段色带（多波段走 RGB）"
+        ),
+        size: int = Query(
+            raster_render.DEFAULT_SIZE,
+            ge=raster_render.MIN_SIZE,
+            le=raster_render.MAX_SIZE,
+            description="出图长边像素上限（≤2048）",
+        ),
+        refresh: bool = Query(False, description="忽略 PNG 缓存，重新出图"),
+    ) -> dict[str, Any]:
+        """栅格出图：读窗口 → 拉伸 → 色带/RGB 合成 → PNG（DAIR-422）。
+
+        - 单波段按 ``ramp``（gray/terrain/viridis）上色；``bands=1,2,3`` 逐波段
+          拉伸后合成 RGB（此时 ``ramp`` 不参与，响应里给 ``"rgb"``）；
+        - ``stretch``：``minmax``（默认）/ ``percent``（默认 2–98，可传 ``percent=5,95``）
+          / ``stddev``（均值 ± 2σ）；NoData 与掩膜为 0 的像素 alpha=0（透明）；
+        - ``bbox`` 是 EPSG:4326 的四至（pyproj 转，只做 bbox 级重投影：
+          ``reproject="bbox-only"``，源本身是 4326 时 ``"none"``）；
+        - PNG 落 ``.gis_agent/raster_cache/<hash>.png``，同参数再次请求命中缓存，
+          ``elapsed_ms`` 是个位数毫秒；图片用 ``png_url``（``/api/catalog/raster/image.png?id=…``）
+          单独取，不塞 base64；
+        - 失败语义：404 文件不存在 / 422 ``not_raster`` / 422 ``raster_unreadable`` /
+          422 ``bad_bands`` / 422 ``bad_percent`` / 503 ``raster_backend_unavailable``
+          （当前解释器既没有 GDAL 也没有 arcpy）。
+        """
+        resolved = _resolve(workspace, path)
+        if not resolved.is_file():
+            raise HTTPException(status_code=404, detail="数据文件不存在")
+        catalog = _open_catalog(workspace)
+        record = None
+        if catalog is not None:
+            try:
+                record = _find_record(catalog, workspace, resolved, path)
+            finally:
+                catalog.close()
+        if record is not None and record.kind and record.kind != "raster":
+            raise _bad_request("not_raster", "该数据集不是栅格", kind=record.kind)
+        try:
+            return raster_render.render_raster_image(
+                resolved,
+                Path(workspace) / raster_render.CACHE_SUBDIR,
+                bands=bands,
+                stretch=stretch,
+                percent=percent,
+                ramp=ramp,
+                size=size,
+                refresh=refresh,
+            )
+        except raster_render.RasterRenderError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail()) from exc
+
+    @router.get("/api/catalog/raster/image.png")
+    def get_raster_image_png(
+        id: str = Query(..., description="出图接口返回的哈希 id"),
+    ) -> FileResponse:
+        """直接回 PNG 文件（不 base64 塞 JSON）。id 只认 32 位十六进制。"""
+        try:
+            target = raster_render.cache_path(
+                Path(workspace) / raster_render.CACHE_SUBDIR, id
+            )
+        except raster_render.RasterRenderError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail()) from exc
+        if not target.is_file():
+            raise HTTPException(
+                status_code=404, detail="图片缓存不存在，请重新请求 /api/catalog/raster/image"
+            )
+        return FileResponse(
+            target, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"}
         )
 
     return router

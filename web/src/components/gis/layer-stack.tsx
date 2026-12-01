@@ -5,6 +5,7 @@ import { cn } from '@/lib/utils'
 
 import { formatNumber, kindLabel } from './format'
 import { isNonSpatialTable, isPreviewable, LAYER_PALETTE, useGisStore } from './store'
+import { rasterRampOf } from './use-raster-image'
 
 /**
  * 图层栈（spec §4 ②）：栈顶 = 最后绘制。
@@ -90,7 +91,10 @@ export function LayerStack() {
           const previewable = isPreviewable(layer.item)
           // 非空间表（旧 catalog 里还挂着 feature_class）：只有属性表，不上图。
           const tableOnly = isNonSpatialTable(layer.item)
-          const swatch = `var(${LAYER_PALETTE[layer.style.colorIndex]})`
+          const swatch =
+            layer.kind === 'raster'
+              ? `linear-gradient(135deg, ${rasterRampOf(layer.style.ramp).colors.join(', ')})`
+              : `var(${LAYER_PALETTE[layer.style.colorIndex]})`
           return (
             <div
               key={layer.uid}
