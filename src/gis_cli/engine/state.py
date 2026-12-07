@@ -25,6 +25,9 @@ class TaskItem:
     status: str = "pending"
     evidence: str = ""
     detail: str = ""
+    #: 绑定的需求 id（S4-B）：节点是否完成由这些需求的 ``checks`` 判定；
+    #: 模型没给就留空，**不猜**（旧 state / 旧 trace 同样回落空列表）。
+    requirement_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -33,17 +36,25 @@ class TaskItem:
             "status": self.status,
             "evidence": self.evidence,
             "detail": self.detail,
+            "requirement_ids": list(self.requirement_ids),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TaskItem":
         status = str(data.get("status", "pending")).lower()
+        raw_ids = data.get("requirement_ids")
+        requirement_ids = (
+            [str(item).strip() for item in raw_ids if str(item).strip()]
+            if isinstance(raw_ids, (list, tuple))
+            else []
+        )
         return cls(
             id=str(data.get("id", "") or f"t{id(data) % 10000}"),
             title=str(data.get("title", "") or ""),
             status=status if status in VALID_STATUS else "pending",
             evidence=str(data.get("evidence", "") or ""),
             detail=str(data.get("detail", "") or ""),
+            requirement_ids=requirement_ids,
         )
 
 
@@ -56,6 +67,12 @@ class Requirement:
     acceptance: str = ""
     source: str = ""
     status: str = "unknown"
+    #: 可机检断言（S3-A）：每条形如 ``{"type": <review.assertions.ASSERTIONS 的键>,
+    #: "path": "output/...", ...参数}``。过滤（类型必须在 registry 里、path 必须在
+    #: ``output/`` 下）在 extractor 侧做，这里只负责存取。
+    checks: list[dict[str, Any]] = field(default_factory=list)
+    #: 软需求：无法机器化验收（``checks`` 为空时 extractor 也会标上）。
+    soft: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,16 +81,27 @@ class Requirement:
             "acceptance": self.acceptance,
             "source": self.source,
             "status": self.status,
+            "checks": [dict(check) for check in self.checks if isinstance(check, dict)],
+            "soft": bool(self.soft),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Requirement":
+        # 历史 run 的 state 里没有 checks/soft：必须回落默认值，否则续跑直接炸。
+        raw_checks = data.get("checks")
+        checks = (
+            [dict(item) for item in raw_checks if isinstance(item, dict)]
+            if isinstance(raw_checks, (list, tuple))
+            else []
+        )
         return cls(
             id=str(data.get("id", "") or ""),
             text=str(data.get("text", "") or ""),
             acceptance=str(data.get("acceptance", "") or ""),
             source=str(data.get("source", "") or ""),
             status=str(data.get("status", "unknown") or "unknown"),
+            checks=checks,
+            soft=bool(data.get("soft", False)),
         )
 
 
@@ -159,6 +187,10 @@ class TaskState:
                     existing.evidence = item.evidence
                 if item.detail:
                     existing.detail = item.detail
+                # 绑定只在模型**显式给出**时覆盖：后续只更新 status 的条目
+                # 不该把已有绑定清掉（``from_dict`` 缺字段得到的是空列表）。
+                if "requirement_ids" in raw:
+                    existing.requirement_ids = list(item.requirement_ids)
             else:
                 by_id[item.id] = item
                 order.append(item.id)
@@ -207,6 +239,10 @@ class TaskState:
             if req.acceptance:
                 line += f"  [验收: {req.acceptance}]"
             lines.append(line)
+        # 分类按「有没有可机检的 checks」算（不是按 soft 字段）：模型标了 soft 却
+        # 给了 checks，或没标 soft 但 checks 被过滤光，都能保证 N + M = 需求总数。
+        machine = sum(1 for req in self.requirements if req.checks)
+        lines.append(f"可机检 {machine} 条 / 软需求 {len(self.requirements) - machine} 条")
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:

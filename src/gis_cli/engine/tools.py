@@ -243,6 +243,113 @@ def _fake_gdb_in_code(code: str, workspace: Path | None) -> str | None:
     return None
 
 
+def _contract_guard(code: str, ctx: EngineContext) -> Observation | None:
+    """写前参数契约守卫（DAIR-443）：5 类参数错误在执行前拦下。
+
+    形状与 :func:`_fake_gdb_in_code` 一致：纯静态判定、不碰磁盘、任何内部错误
+    都放行。契约来自 catalog 里**代码实际点到的那些数据集**（``wkid`` / 字段
+    宽度 / ``cell_size``）加上需求里点名的输入参数；没有契约 = 不拦，保持
+    首次任务（catalog 还没扫完）时的原行为。
+    """
+    try:
+        from ..datacatalog.contract import build_contract, check_code, lookup_records
+
+        requirements = list(getattr(getattr(ctx, "state", None), "requirements", []) or [])
+        records = lookup_records(getattr(ctx, "catalog", None), code, ctx.workspace)
+        contract = build_contract(records, ctx.workspace, requirements)
+        violations = check_code(code, contract, ctx.workspace)
+    except Exception:  # 守卫自己出错绝不能拦正常代码
+        logger.warning("contract guard failed; 放行本次 execute_code", exc_info=True)
+        return None
+    if not violations:
+        return None
+    first = violations[0]
+    more = f"（另有 {len(violations) - 1} 条）" if len(violations) > 1 else ""
+    return Observation(
+        ok=False,
+        summary=f"参数契约不满足，未执行：{first.message}{more}",
+        error={
+            "type": "ContractViolation",
+            "rule": first.rule,
+            "message": first.message,
+            "violations": [item.to_dict() for item in violations],
+        },
+        hint=first.hint,
+    )
+
+
+def effective_exec_timeout(args: Mapping[str, Any], ctx: Any, default: float = 600.0) -> float:
+    """本次 ``execute_code`` 的墙钟预算（秒）：``timeout_seconds`` 按 ``max_exec_timeout`` 封顶。
+
+    这个预算是**整个工具调用**的上限（首次执行 + 修复重跑共用），不只是单次执行
+    的上限：否则 ``timeout_seconds=400`` 会被修复循环重跑 3 次、变成 1019s（DAIR-470）。
+    超时与修复两边都用这一个口径，避免各自算一套。
+    """
+    base = float(getattr(ctx, "exec_timeout", 0.0) or default)
+    timeout = float(args.get("timeout_seconds", base) or base)
+    cap = float(getattr(ctx, "max_exec_timeout", 0.0) or 0.0)
+    if cap > 0:
+        timeout = min(timeout, cap)
+    return timeout
+
+
+#: 内核里**禁止**调用的工程打开 API（名字级判定，见 :func:`aprx_open_violation`）。
+_APRX_OPEN_NAME = "ArcGISProject"
+
+
+def _aprx_open_in_code(code: str) -> str | None:
+    """代码里是否用 ``arcpy.mp.ArcGISProject`` 打开 .aprx；命中返回片段，否则 None。
+
+    只认真正的调用/属性引用：注释、字符串里提到它不算（``ast`` 解析；语法错的
+    半截代码退回整段扫描，宁可多拦一次）。
+    """
+    text = code or ""
+    try:
+        tree: Any = ast.parse(text)
+    except SyntaxError:
+        tree = None
+    if tree is None:
+        match = re.search(rf"\b{_APRX_OPEN_NAME}\s*[\(.]", text)
+        return match.group(0) if match else None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == _APRX_OPEN_NAME:
+                return f"{_APRX_OPEN_NAME}(...)"
+            if isinstance(func, ast.Name) and func.id == _APRX_OPEN_NAME:
+                return f"{_APRX_OPEN_NAME}(...)"
+        elif isinstance(node, ast.Attribute) and node.attr == _APRX_OPEN_NAME:
+            return _APRX_OPEN_NAME
+    return None
+
+
+def aprx_open_violation(code: str) -> Observation | None:
+    """内核里打开 .aprx 的拒绝观察（**不进内核**，0.1s 返回）。
+
+    实测（DAIR-469 真 run，`79612dc4`）：持久内核里第二次
+    ``mp.ArcGISProject(...)`` 会卡在原生调用里，软中断无效，只能硬杀内核进程；
+    一次调用就吃掉 400s 预算（3 次 = 1019s），整跑 37 轮 / 断言 7-12。
+    error_memory 早就写了结论，但只是一条 hint，模型照旧接着用 —— 所以在跑之前拦。
+    """
+    hit = _aprx_open_in_code(code)
+    if not hit:
+        return None
+    return Observation(
+        ok=False,
+        summary=(
+            f"拒绝执行：持久内核里不允许用 arcpy.mp.ArcGISProject 打开 .aprx（命中 {hit}）。"
+            "实测第二次打开会卡死且软中断无效，只能硬杀内核，单次调用能吃掉 400s+ 预算。"
+        ),
+        error={"type": "ApRxOpenInKernel", "message": hit},
+        hint=(
+            "改用现成通道：① 核验工程 → `check_map_project(aprx_path, renderer=..., colors=..., elements=...)`；"
+            "② 出图/改版面 → `create_map(..., aprx_path=...)`（它自己管工程生命周期）；"
+            "③ 确需独立进程核验 → 跑 `scripts/verify_map_aprx.py <工程.aprx>`。"
+            "不要在 execute_code 里打开工程。"
+        ),
+    )
+
+
 #: 自写代码标志 → 可闭环该操作的已验证配方（代码反复失败时的引导）
 _CODE_MARKER_RECIPES = (
     ("exporttojpeg", "graduated_colors_map"),
@@ -503,6 +610,9 @@ class EngineContext:
     #: 单次执行的**硬上限**（0 = 不额外限制）。子代理用它兜住模型自己传的
     #: ``timeout_seconds``——实测模型会直接写 900，把子代理那档 300s 顶掉。
     max_exec_timeout: float = 0.0
+    #: ``run_recipe`` 缺的必填参数按数据契约自动绑定（S5-B）。
+    #: **唯一定位才填**；关掉即退回旧行为：params 原样传给配方。
+    recipe_autobind: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -560,6 +670,224 @@ def _missing_path_message(raw: str, tried: list[Path]) -> str:
     head = unique[0] if unique else str(raw)
     rest = "；".join(unique[1:4])
     return f"路径不存在: {head}" + (f"（也已尝试: {rest}）" if rest else "")
+
+
+# ------------------------------------------------------- run_recipe 自动绑定
+#: 自动绑定只认三类能从契约唯一定位的值：路径（要素类 / 栅格 / 表）、CRS、字段名。
+#: 参数名怎么归类直接复用 ``recipes.planner`` 的那一套判定：推荐卡上说
+#: 「params: in_path」、run_recipe 执行时补的就必须是同一个键，两处各写一套
+#: 迟早会漂。
+def _recipe_contract(ctx: Any) -> Any | None:
+    """run_recipe 用的数据契约：catalog 记录 + 需求里的输入声明（拿不到就 None）。"""
+    try:
+        from ..datacatalog.contract import build_contract
+
+        catalog = getattr(ctx, "catalog", None)
+        records = list(catalog.list_datasets(limit=200) or []) if catalog is not None else []
+        requirements = list(getattr(getattr(ctx, "state", None), "requirements", []) or [])
+        return build_contract(records, getattr(ctx, "workspace", None), requirements)
+    except Exception:  # 自动绑定自己出错绝不能拦住 run_recipe
+        logger.debug("recipe contract failed", exc_info=True)
+        return None
+
+
+def _dataset_paths(datasets: list[Any], kinds: tuple[str, ...]) -> list[str]:
+    """契约里某几类数据集的路径（保持契约顺序、去重）。"""
+    out: list[str] = []
+    for item in datasets:
+        path = str(getattr(item, "path", "") or "")
+        kind = str(getattr(item, "kind", "") or "").strip().lower()
+        if path and kind in kinds and path not in out:
+            out.append(path)
+    return out
+
+
+def _candidate_values(
+    key: str,
+    primary: str,
+    pools: dict[str, list[str]],
+    crs: list[str],
+    fields: list[str],
+) -> list[str]:
+    """某个参数在契约里的全部候选值（0 个 = 填不了；≥2 个 = 有歧义）。"""
+    from ..recipes.planner import (
+        _CRS_PARAMS,
+        _DIR_PARAMS,
+        _RASTER_HINTS,
+        _TABLE_HINTS,
+        _VECTOR_HINTS,
+        _VECTOR_NAMES,
+        _is_output_param,
+        _is_pathish,
+    )
+
+    if key in _CRS_PARAMS:
+        return crs
+    if key.endswith("_field") or key in ("field", "fields"):
+        return fields
+    # 目录 / 产出参数：契约里没有「还没建的库」和「要写到哪」，不猜。
+    if not _is_pathish(key) or key in _DIR_PARAMS or _is_output_param(key):
+        return []
+    if any(hint in key for hint in _RASTER_HINTS):
+        return pools["raster"]
+    if any(hint in key for hint in _TABLE_HINTS):
+        return pools["table"]
+    if key in _VECTOR_NAMES or any(hint in key for hint in _VECTOR_HINTS):
+        return pools["vector"]
+    # 通用路径参数按配方的主数据种类取（project_raster 的 input_path 不能填矢量）
+    return pools["raster" if primary == "raster" else "vector"]
+
+
+def _autobind_recipe_params(
+    recipe: Any,
+    params: dict[str, Any],
+    contract: Any,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """按契约补齐 ``run_recipe`` 缺的**必填**参数，只填能唯一定位的。
+
+    返回 ``(bound, ambiguous)``：
+
+    - ``bound``：``{参数名: 值}``，本次自动填的（只含调用方没给的键）；
+    - ``ambiguous``：``{参数名: [候选, ...]}``，同一参数有两个以上候选时**不填**，
+      把候选列给模型自己决定——S2 的教训：猜错的守卫要 4 轮返工。
+
+    任何内部错误都退回「不绑定」：自动绑定是帮忙，不许让调用失败。
+    """
+    try:
+        from ..recipes.planner import (
+            _RASTER_KINDS,
+            _TABLE_KINDS,
+            _VECTOR_KINDS,
+            _coerce,
+            _datasets,
+            _primary_kind,
+        )
+
+        datasets = _datasets(contract)
+        if not datasets:
+            return {}, {}
+        pools = {
+            "vector": _dataset_paths(datasets, _VECTOR_KINDS),
+            "raster": _dataset_paths(datasets, _RASTER_KINDS),
+            "table": _dataset_paths(datasets, _TABLE_KINDS),
+        }
+        crs = sorted(
+            {
+                str(getattr(item, "wkid"))
+                for item in datasets
+                if getattr(item, "wkid", None) not in (None, "")
+            }
+        )
+        fields = sorted(
+            {
+                str((info or {}).get("name") or key)
+                for item in datasets
+                for key, info in (getattr(item, "fields", None) or {}).items()
+            }
+        )
+        primary = _primary_kind(recipe)
+        bound: dict[str, Any] = {}
+        ambiguous: dict[str, list[str]] = {}
+        used: set[str] = set()
+        for name, spec in (recipe.params or {}).items():
+            key = str(name).lower()
+            if name in params or key in params:
+                continue
+            if not bool(getattr(spec, "required", False)):
+                continue
+            if getattr(spec, "default", None) is not None:
+                continue
+            # 同一个值不能同时当两个参数（clip 的 input_path 与 clip_path 会被填成同一条）
+            candidates = [
+                value
+                for value in _candidate_values(key, primary, pools, crs, fields)
+                if value not in used
+            ]
+            if len(candidates) == 1:
+                bound[str(name)] = _coerce(candidates[0], spec)
+                used.add(candidates[0])
+            elif len(candidates) > 1:
+                ambiguous[str(name)] = candidates
+        return bound, ambiguous
+    except Exception:
+        logger.debug("recipe autobind failed; 不绑定", exc_info=True)
+        return {}, {}
+
+
+def _annotate_recipe_binding(
+    observation: Observation,
+    bound: dict[str, Any],
+    ambiguous: dict[str, list[str]],
+    *,
+    enabled: bool,
+) -> None:
+    """把自动绑定结果挂进 ``data``（关闭开关时是两个空值，与旧版行为一致）。"""
+    data = observation.data
+    if isinstance(data, dict):
+        data = dict(data)
+    elif data is None:
+        data = {}
+    else:
+        data = {"result": data}
+    data["bound_params"] = list(bound) if enabled else []
+    data["ambiguous"] = dict(ambiguous) if enabled else {}
+    observation.data = data
+    notes: list[str] = []
+    if bound:
+        notes.append(
+            "已按数据契约自动填参数："
+            + "、".join(f"{name}={value}" for name, value in bound.items())
+        )
+    if ambiguous:
+        notes.append(
+            "以下参数在契约里有多个候选、未自动填，请在 params 里显式指定："
+            + "；".join(
+                f"{name}（{' / '.join(values[:4])}）" for name, values in ambiguous.items()
+            )
+        )
+    if notes:
+        observation.hint = "\n".join([observation.hint, *notes]) if observation.hint else "\n".join(notes)
+
+
+def _recipe_alternatives(ctx: Any, recipe_id: str, limit: int = 2) -> list[str]:
+    """最接近的替代配方，一行一条（命中理由 + 还缺哪些参数）。
+
+    候选来自 ``recipes.planner.plan_recipes``（与计划卡 / 系统提示同一份口径），
+    排除刚失败的那条，最多 ``limit`` 条。只用于 ``hint``，不改 ``ok``。
+    """
+    goal = str(getattr(getattr(ctx, "state", None), "goal", "") or "").strip()
+    library = getattr(ctx, "recipes", None)
+    if not goal or library is None:
+        return []
+    try:
+        from ..recipes.planner import plan_recipes
+
+        plans = plan_recipes(goal, _recipe_contract(ctx), library, limit=limit + 1)
+    except Exception:  # 规划器不能拦住失败反馈
+        logger.debug("recipe alternatives failed", exc_info=True)
+        return []
+    lines: list[str] = []
+    for plan in plans:
+        rid = str(plan.get("recipe_id") or "")
+        if not rid or rid == recipe_id:
+            continue
+        line = f"- {rid}（{plan.get('title') or rid}）：{plan.get('why') or '相似配方'}"
+        missing = [str(item) for item in (plan.get("missing_params") or [])]
+        if missing:
+            line += "；还需 " + "、".join(missing[:4])
+        lines.append(line)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _append_recipe_alternatives(observation: Observation, ctx: Any, recipe_id: str) -> None:
+    """失败时把替代配方追加进 ``hint``（不改 ``ok``、不改 error）。"""
+    lines = _recipe_alternatives(ctx, recipe_id)
+    if not lines:
+        return
+    block = "可考虑改用以下替代配方（都不合适再用 execute_code 手工实现）：\n" + "\n".join(lines)
+    observation.hint = f"{observation.hint}\n{block}" if observation.hint else block
 
 
 def build_default_registry() -> EngineToolRegistry:
@@ -633,11 +961,16 @@ def build_default_registry() -> EngineToolRegistry:
                     "改成先 NumPyArrayToRaster(...).save(临时 .tif)，再 arcpy.management.CopyRaster 拷进库。"
                 ),
             )
+        violation = _contract_guard(code, ctx)
+        if violation is not None:
+            # 与假 .gdb 同一条防线：写之前拦，不靠「先跑了再回滚」
+            return violation
+        aprx_violation = aprx_open_violation(code)
+        if aprx_violation is not None:
+            # 内核里开 .aprx 会挂死且中断无效（DAIR-470）：不靠 hint，直接拒绝。
+            return aprx_violation
         description = str(args.get("description", "") or "")
-        timeout = float(args.get("timeout_seconds", ctx.exec_timeout) or ctx.exec_timeout)
-        cap = float(getattr(ctx, "max_exec_timeout", 0.0) or 0.0)
-        if cap > 0:
-            timeout = min(timeout, cap)
+        timeout = effective_exec_timeout(args, ctx)
 
         # 备份判据分两类（详见 backup_targets）：
         # 1) 显式删除（Delete/rmtree/remove）；
@@ -719,7 +1052,10 @@ def build_default_registry() -> EngineToolRegistry:
                 "properties": {
                     "code": {"type": "string", "description": "要执行的完整 Python/ArcPy 代码"},
                     "description": {"type": "string", "description": "这一步做什么（用于日志与报告）"},
-                    "timeout_seconds": {"type": "integer", "description": "超时秒数，默认 600"},
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "本步总预算（秒，含自动修复重跑），默认 600；超时会硬杀内核进程",
+                    },
                 },
                 "required": ["code"],
             },
@@ -895,7 +1231,23 @@ def build_default_registry() -> EngineToolRegistry:
             timeout = float(raw_timeout) if raw_timeout else None
         except (TypeError, ValueError):
             timeout = None
-        return ctx.recipes.run(recipe_id, params, ctx, timeout=timeout)
+        params = dict(params)
+        # S5-B：缺的必填参数按契约自动绑定（唯一定位才填；有歧义就留空并报候选）。
+        autobind = bool(getattr(ctx, "recipe_autobind", True))
+        bound: dict[str, Any] = {}
+        ambiguous: dict[str, list[str]] = {}
+        if autobind:
+            getter = getattr(ctx.recipes, "get", None)
+            recipe = getter(recipe_id) if callable(getter) else None
+            if recipe is not None:
+                bound, ambiguous = _autobind_recipe_params(
+                    recipe, params, _recipe_contract(ctx)
+                )
+        observation = ctx.recipes.run(recipe_id, {**bound, **params}, ctx, timeout=timeout)
+        _annotate_recipe_binding(observation, bound, ambiguous, enabled=autobind)
+        if not observation.ok:
+            _append_recipe_alternatives(observation, ctx, recipe_id)
+        return observation
 
     registry.register(
         EngineTool(
@@ -903,12 +1255,17 @@ def build_default_registry() -> EngineToolRegistry:
             description=(
                 "执行已验证的 GIS 方法论配方（如投影、分级设色、缓冲区、2SFCA 可达性）。"
                 "先用 list_recipes 查看可用配方与参数；配方执行后会自动跑其自带的验证断言。"
+                "缺的必填参数会按数据契约自动绑定（只填能唯一定位的；有歧义时不填，"
+                "结果里的 bound_params / ambiguous 会说明）。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "recipe_id": {"type": "string", "description": "配方 id"},
-                    "params": {"type": "object", "description": "配方参数键值对"},
+                    "params": {
+                        "type": "object",
+                        "description": "配方参数键值对（缺的必填项会按契约自动绑定）",
+                    },
                     "timeout_seconds": {
                         "type": "number",
                         "description": "可选：覆盖执行超时秒数（缓冲区分区统计等重活建议 1800 以上）",
@@ -1048,7 +1405,8 @@ def build_default_registry() -> EngineToolRegistry:
                     f"版面无问题前不要交付。体检问题：{qc_detail}\n"
                     "按提示改参数重出：图例类名带原始浮点 → unique 模式改用 mode=graduated + "
                     "explicit_bounds 显式分级（或用 category_names 给可读类名）；分界值不整齐 → "
-                    "explicit_bounds 传整齐的上界；元素越界/压盖 → 用 overrides 调位置或换 style_profile。"
+                    "explicit_bounds 传整齐的上界；元素越界/压盖/压数据 → 用 overrides 调位置或换 style_profile；"
+                    "比例尺刻度不整齐 → 按体检给出的「每格值 + 段数 + 元素宽」改（条长=元素宽×比例尺分母÷1000）。"
                 ),
             )
         if compliance.get("blocked"):
@@ -1085,28 +1443,15 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="create_map",
+            # 长规则（分级渲染 / 叠加层 / 版式微调 / 比例尺刻度 / 合规闸门）搬进
+            # 技能 workspace/skills/create-map/SKILL.md：工具描述每轮都进上下文，
+            # 原来 1180 字里大半只有真出图时才用得上。这里只留做什么 + 4 个最常用
+            # 参数 + 指针，完整规则按需 run_skill 读（DAIR-495）。
             description=(
-                "出地图（含版面自修复）：直接传图层与设计意图，就能得到 JPG + 同名可编辑 .aprx。"
-                "版面（图名/图例/比例尺/指北针）由规则引擎自动决定，不传也能出图。\n"
-                "**这些参数就是全部接口，不要去读 cartography 源码找别的开关。**\n"
-                "【分级渲染】用 field 指定字段；mode 强制渲染器（graduated 分级 / unique 分类 / "
-                "raster_stretch 栅格拉伸 / single 单色）；explicit_bounds 或 class_bounds 给**显式分级上界**"
-                '（如 "0,2,4,6,8"），多张图传同一串就能共用一套图例；classification 选分级方法'
-                "（quantile/natural/interval）；color_ramp 指定色带名（如 Purples/Reds/Greens）。\n"
-                "【叠加层】迁移图这类需要“方向箭头/年份标注”的用 overlay 参数，"
-                "**不要**自己用 PIL 画（坐标系易错）。坐标用**图层的数据坐标系**（不是像素）：\n"
-                '{"arrows": [{"from": [起点X, 起点Y], "to": [终点X, 终点Y], "label": "1982→1983"}], '
-                '"labels": [{"at": [X, Y], "text": "1982"}]}\n'
-                "（from/to 也可写成 x0/y0/x1/y1，两种写法都认）\n"
-                "arrows 画带箭头的迁移线，labels 在点位旁标文字；两者不要重复标同一信息。\n"
-                "【版式微调】要覆盖自动设计（如比例尺长度）用 overrides，点路径写法："
-                '{"scale_bar.element_width_mm": 55}；出图后看 qc_summary 的提示即可。\n'
-                "【硬约束】版面体检不通过时本工具返回失败（ok=false）并列出要改的参数，"
-                "必须改完重出，不要带着未通过的版面去 finish。\n"
-                "【合规闸门（只做提示 + 阻断，不做合规判定）】国界/敏感要素图层缺审图号又不标「未送审」时"
-                "本工具返回失败（阻断）；边界数据来源未登记、内部图缺未送审水印只提醒、不拦。"
-                "图面审图号请写进 approval_number（或用 overlay.labels 落在图上），未送审水印写进 watermark，"
-                "内部/送审前用途传 audience=internal。"
+                "出地图（含版面自修复）：传图层与设计意图 → JPG + 可编辑 .aprx，版面自动设计并体检。"
+                "最常用参数：layers、output_path、title、field。"
+                "完整参数（分级渲染/叠加层/版式覆盖/比例尺刻度/合规闸门）"
+                "见技能 create-map（run_skill create-map）。"
             ),
             parameters={
                 "type": "object",
@@ -1344,14 +1689,59 @@ def build_default_registry() -> EngineToolRegistry:
     )
 
     # --------------------------------------------------------- verify_outputs
+    def _persist_verdict(workspace: Path, verdict: dict[str, Any]) -> str:
+        """完整 verdict 落盘到 ``<workspace>/.gis_agent/verdicts/``，返回相对路径。
+
+        返回给模型的是瘦身版（summary + missing/problems 各前 5 条），
+        ``structural`` 全量记录与 ``semantic`` 逐条结论留在文件里按需再读。
+        落盘失败不影响验收本身，只是没有完整件可查（回空路径）。
+        """
+        try:
+            directory = Path(workspace) / ".gis_agent" / "verdicts"
+            directory.mkdir(parents=True, exist_ok=True)
+            seq = 0
+            for path in directory.glob("verdict_*.json"):
+                try:
+                    seq = max(seq, int(path.stem.split("_", 1)[1]))
+                except (IndexError, ValueError):
+                    continue
+            target = directory / f"verdict_{seq + 1:04d}.json"
+            target.write_text(
+                json.dumps(verdict, ensure_ascii=False, indent=2, default=str),
+                encoding="utf-8",
+            )
+            return str(target.relative_to(Path(workspace))).replace("\\", "/")
+        except Exception as exc:  # pragma: no cover - 落盘失败不许把验收带崩
+            logger.warning("完整 verdict 落盘失败: %s", exc)
+            return ""
+
+    def _slim_verdict(verdict: dict[str, Any], verdict_path: str) -> dict[str, Any]:
+        """给模型看的验收摘要：只留可操作字段，全量记录已落盘。"""
+        missing = [str(item) for item in (verdict.get("missing") or [])]
+        problems = [str(item) for item in (verdict.get("problems") or [])]
+        return {
+            "pass": bool(verdict.get("pass")),
+            "summary": str(verdict.get("summary", "")),
+            "missing": missing[:5],
+            "missing_total": len(missing),
+            "problems": problems[:5],
+            "problems_total": len(problems),
+            "repair_hint": str(verdict.get("repair_hint", "")),
+            "verdict_path": verdict_path,
+        }
+
     def _verify_outputs(args: dict[str, Any], ctx: EngineContext) -> Observation:
         if ctx.verifier is None:
             return Observation(ok=False, summary="验证器不可用", error={"type": "NoVerifier"})
         verdict = ctx.verifier.verify(ctx.state)
+        # 完整 verdict 里有 ``structural`` 全量记录与 ``semantic`` 逐条结论，
+        # 直接塞回上下文是几千字（模型每轮都要重读）。瘦身版够它决定下一步，
+        # 细节落盘按需再读。``finish`` 不走这里，返回结构不受影响。
+        slim = _slim_verdict(verdict, _persist_verdict(ctx.workspace, verdict))
         return Observation(
             ok=bool(verdict.get("pass")),
             summary=verdict.get("summary", ""),
-            data=verdict,
+            data=slim,
             hint=verdict.get("repair_hint", ""),
         )
 
@@ -1792,7 +2182,8 @@ def build_default_registry() -> EngineToolRegistry:
             name="map_design",
             description=(
                 "制图设计（不渲染）：根据数据事实与主题，给出纸张朝向、图名格式与字号、图例内容与位置、"
-                "比例尺刻度与单位、指北针样式，并附每个决定的理由。出图前先调用它，可先向用户说明版式选择。"
+                "比例尺刻度与单位（条长=元素宽×比例尺分母÷1000，每格按显示单位取整）、指北针样式，"
+                "并附每个决定的理由。出图前先调用它，可先向用户说明版式选择。"
             ),
             parameters={
                 "type": "object",
@@ -1940,6 +2331,8 @@ def build_default_registry() -> EngineToolRegistry:
             description=(
                 "建立/更新可见任务清单。开始任务时先列出计划，之后每完成一步就更新状态。"
                 "status 取值：pending/running/done/failed/blocked/skipped。"
+                "可选用 requirement_ids 绑定需求 id：绑定后节点是否完成由该需求的"
+                "证据/断言判定，status=done 必须同时给出 evidence。"
             ),
             parameters={
                 "type": "object",
@@ -1954,6 +2347,11 @@ def build_default_registry() -> EngineToolRegistry:
                                 "status": {"type": "string"},
                                 "evidence": {"type": "string"},
                                 "detail": {"type": "string"},
+                                "requirement_ids": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "可选：这项对应的需求 id（如 r1）",
+                                },
                             },
                             "required": ["id", "title"],
                         },

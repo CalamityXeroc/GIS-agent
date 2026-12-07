@@ -311,6 +311,8 @@ def build_engine(
         backup_dir=Path(engine_cfg.get("backup_dir", ws / ".gis_agent" / "backups")),
         auto_backup=bool(engine_cfg.get("auto_backup_destructive", True)),
         exec_timeout=float(engine_cfg.get("kernel_exec_timeout_seconds", 600)),
+        # S5-B：run_recipe 缺的必填参数按契约自动绑定（唯一定位才填）。
+        recipe_autobind=bool(engine_cfg.get("recipe_autobind", True)),
     )
 
     loop_config = LoopConfig(
@@ -331,6 +333,13 @@ def build_engine(
         review_enabled=review_enabled,
         review_block_on_fail=bool(engine_cfg.get("review_block_on_fail", False)),
         review_require_before_finish=bool(engine_cfg.get("review_require_before_finish", True)),
+        # 每步断言（S3-B）：只建议不拦截；置 false 即零开销。
+        step_verdict_enabled=bool(engine_cfg.get("step_verdict_enabled", True)),
+        # 账本的「不算新证据」规则（DAIR-467）：默认规则之外再追加配置里的正则。
+        progress_ignore_patterns=tuple(
+            str(item) for item in (engine_cfg.get("progress_ignore_patterns") or ())
+        ),
+        progress_ignore_defaults=bool(engine_cfg.get("progress_ignore_defaults", True)),
         verbose=verbose,
     )
 

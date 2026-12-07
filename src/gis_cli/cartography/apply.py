@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -56,6 +57,77 @@ def _set(obj: Any, **props: Any) -> dict[str, str]:
         except Exception as exc:  # pragma: no cover - 依赖 ArcGIS 版本
             result[key] = f"fail:{type(exc).__name__}"
     return result
+
+
+def _anchor_key(anchor: Any) -> str:
+    """锚点归一化：``TOP_LEFT_CORNER`` / ``TopLeftCorner`` → ``TOPLEFTCORNER``。"""
+    return re.sub(r"[^A-Z]", "", str(anchor or "").upper())
+
+
+def _element_anchor(element: Any, definition: Any = None) -> str:
+    for source in (element, definition):
+        if source is None:
+            continue
+        value = getattr(source, "anchor", None)
+        if value:
+            return str(value)
+    return ""
+
+
+def _anchor_offset(anchor: Any, w: float, h: float) -> tuple[float, float]:
+    """锚点相对设计框（左下角）的偏移；arcpy 的取值见 ``Anchor`` 枚举。
+
+    ``BOTTOM_LEFT_CORNER`` / ``CENTER_POINT`` / ``TOP_LEFT_CORNER`` / ``TOP_MID_POINT`` …
+    """
+    key = _anchor_key(anchor)
+    if key in ("CENTERPOINT", "CENTER"):
+        return w / 2.0, h / 2.0
+    dx = 0.0
+    if "RIGHT" in key:
+        dx = w
+    elif "MID" in key and "LEFT" not in key:
+        dx = w / 2.0
+    dy = 0.0
+    if "TOP" in key:
+        dy = h
+    elif "MID" in key and "BOTTOM" not in key:
+        dy = h / 2.0
+    return dx, dy
+
+
+def _place_box(element: Any, box: tuple[float, float, float, float], *, definition: Any = None) -> dict[str, str]:
+    """按「设计框（左下角 + 宽高）」设置 ``elementPosition``，自动换算元素实际锚点。
+
+    设计侧（``design._solve_geometry``）给的 x/y 一律是**左下角**；而 ArcGIS 的
+    图例锚在左上、指北针锚在中心。以前直接把左下角写进 ``elementPosition``，
+    图例就整体下移一个高度，4a2/4a 实测被排到页面外（y=-40mm，DAIR-481）。
+    """
+    x, y, w, h = box
+    dx, dy = _anchor_offset(_element_anchor(element, definition), w, h)
+    return _set(element, elementPositionX=x + dx, elementPositionY=y + dy)
+
+
+def _clamp_box(
+    box: tuple[float, float, float, float], bounds: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
+    """把框整体平移进 ``bounds``（只平移不改尺寸；装不下时对齐 bounds 左上角）。"""
+    x, y, w, h = box
+    bx, by, bw, bh = bounds
+    x = bx + min(max(x - bx, 0.0), bw - w) if w <= bw else bx
+    y = by + min(max(y - by, 0.0), bh - h) if h <= bh else by
+    return x, y, w, h
+
+
+def _page_bounds(spec: dict[str, Any]) -> tuple[float, float, float, float]:
+    """图廓内可用区域：元素落位的最后一道边界（任何元素都不许越出页面）。"""
+    neat = spec.get("neatline") or {}
+    if float(neat.get("w") or 0.0) > 0 and float(neat.get("h") or 0.0) > 0:
+        return (float(neat["x"]), float(neat["y"]), float(neat["w"]), float(neat["h"]))
+    page = spec.get("page") or {}
+    width = float(page.get("width_mm") or 210.0)
+    height = float(page.get("height_mm") or 297.0)
+    inset = 2.0
+    return (inset, inset, width - 2 * inset, height - 2 * inset)
 
 
 #: 常见色带的 5 级配色（ArcGIS 的 classBreak 符号颜色有时读不到，用于图例色块兜底）
@@ -172,6 +244,74 @@ def _ensure_project(aprx_path: str, *, append: bool = False) -> tuple[Any, str, 
     project = mp.ArcGISProject(str(target))
     notes.append(f"从空白模板重新出图: {target}")
     return project, str(target), notes
+
+
+def _align_map_spatial_reference(map_obj: Any, layer: Any, notes: list[str]) -> Any:
+    """把地图坐标系对齐到主图层，返回图层坐标系（供 ``setExtent`` 带上）。
+
+    ``Blank.aprx`` 的空白地图是 WGS84(4326)。图层是投影坐标时，相机里的米值会被当成度，
+    实测 4a2 分母 1:29,603,621,777、4a 1:2,150,089,200,608（DAIR-481）。
+    """
+    arcpy = _arcpy()
+    try:
+        layer_sr = arcpy.Describe(layer).spatialReference
+    except Exception as exc:  # pragma: no cover - 依赖 ArcGIS 版本
+        notes.append(f"map_sr: 读不到图层坐标系（{str(exc)[:60]}）")
+        return None
+    if layer_sr is None or not getattr(layer_sr, "factoryCode", None):
+        return None
+    try:
+        map_sr = map_obj.spatialReference
+    except Exception:  # pragma: no cover - 依赖 ArcGIS 版本
+        map_sr = None
+    if getattr(map_sr, "factoryCode", None) == getattr(layer_sr, "factoryCode", None):
+        return layer_sr
+    try:
+        map_obj.spatialReference = layer_sr
+        notes.append(
+            f"map_sr: 地图坐标系 {getattr(map_sr, 'name', '未知')}"
+            f"({getattr(map_sr, 'factoryCode', '')}) → 主图层 {getattr(layer_sr, 'name', '')}"
+            f"({getattr(layer_sr, 'factoryCode', '')})"
+        )
+    except Exception as exc:  # pragma: no cover - 依赖 ArcGIS 版本
+        notes.append(f"map_sr: 设置地图坐标系失败（{str(exc)[:60]}），改为把 extent 投影到地图坐标系")
+    return layer_sr
+
+
+def _extent_with_sr(arcpy: Any, coords: tuple[float, float, float, float], sr: Any) -> Any:
+    """造一个**带坐标系**的 Extent：即使地图坐标系没改成功，相机也会按 SR 投影米值。"""
+    if sr is not None:
+        try:
+            return arcpy.Extent(*coords, spatial_reference=sr)
+        except Exception:  # pragma: no cover - 依赖 ArcGIS 版本
+            pass
+    return arcpy.Extent(*coords)
+
+
+def _guard_scale_bar(spec: dict[str, Any], map_obj: Any, map_frame: Any, notes: list[str]) -> None:
+    """比例尺与地图坐标系自洽性闸门：不自洽就把 ``visible`` 改 False（不出错值）。"""
+    cfg = spec.get("scale_bar") or {}
+    if not cfg.get("visible", True):
+        return
+    try:
+        map_sr = map_obj.spatialReference
+    except Exception:  # pragma: no cover - 依赖 ArcGIS 版本
+        map_sr = None
+    if str(getattr(map_sr, "type", "") or "") == "Geographic":
+        cfg["visible"] = False
+        notes.append("scale_bar: 地图坐标系为地理坐标系（度），米制比例尺无意义 → 不放比例尺（DAIR-479 口径）")
+        return
+    try:
+        actual_scale = float(map_frame.camera.scale)
+    except Exception:  # pragma: no cover - 依赖 ArcGIS 版本
+        return
+    planned = float(cfg.get("map_scale") or 0.0)
+    if actual_scale > 0 and planned > 0 and actual_scale > planned * 20.0:
+        cfg["visible"] = False
+        notes.append(
+            f"scale_bar: 实际比例尺 1:{actual_scale:,.0f} 与设计 1:{planned:,.0f} 相差 "
+            f"{actual_scale / planned:,.0f} 倍（extent 与地图坐标系不一致）→ 不放比例尺"
+        )
 
 
 def _hide_frame_border(map_frame: Any, notes: list[str]) -> None:
@@ -636,6 +776,78 @@ def _apply_raster_stretch(layer: Any, spec: dict[str, Any], project: Any, notes:
         notes.append("raster_ramp: 栅格 symbology 不支持直接改渲染器，沿用 ArcGIS 默认渲染")
 
 
+def _should_hide_project_legend(spec: dict[str, Any]) -> tuple[bool, str]:
+    """是否需要把工程内图例隐藏（改由叠加层按我们的标签格式出图例）。
+
+    隐藏的前提是叠加层**真的有东西可画**（``renderer.legend_entries`` 非空）。
+    以前只宓条件隐藏：multi_layer 的 spec 里没有 legend_entries，叠加层什么都不画，
+    交付图就直接没图例（DAIR-479 的 4a2 实测）。没条目时必须保留工程内图例。
+    """
+    entries = (spec.get("renderer") or {}).get("legend_entries") or []
+    if entries:
+        return True, f"工程内图例已隐藏（避免 ArcGIS 重绘残留），导出图由叠加层绘制 {len(entries)} 条"
+    return False, ("叠加层没有图例条目 → 保留工程内图例（visible=true）"
+                   "（两边都空就是交付图无图例）")
+
+
+def _layer_symbol_entries(layer: Any) -> list[dict[str, str]]:
+    """从图层符号体系取 (标签, 颜色) 条目：单符号 1 条，分类/分级按级展开。"""
+    try:
+        renderer = layer.symbology.renderer
+    except Exception:  # pragma: no cover - 图层符号读不到
+        return []
+    entries: list[dict[str, str]] = []
+    symbol = getattr(renderer, "symbol", None)
+    color = _symbol_hex(symbol) if symbol is not None else ""
+    if color:
+        entries.append({"label": "", "color": color})
+    for group in getattr(renderer, "groups", None) or []:
+        for item in getattr(group, "items", None) or []:
+            hex_color = _symbol_hex(getattr(item, "symbol", None))
+            if hex_color:
+                entries.append({"label": str(getattr(item, "label", "") or ""), "color": hex_color})
+    for brk in getattr(renderer, "classBreaks", None) or []:
+        hex_color = _symbol_hex(getattr(brk, "symbol", None))
+        if hex_color:
+            entries.append({"label": str(getattr(brk, "label", "") or ""), "color": hex_color})
+    unique: list[dict[str, str]] = []
+    for entry in entries:
+        if entry not in unique:
+            unique.append(entry)
+    return unique
+
+
+def _apply_multi_layer_legend(layers: list[Any], spec: dict[str, Any], notes: list[str]) -> None:
+    """多图层叠加：按各图层符号生成图例条目（叠加层据此出图例）。
+
+    multi_layer 不走任何 renderer 写入分支，所以以前 ``legend_entries`` 恒为空：
+    叠加层没条目 + 工程内图例被隐藏 = 交付图无图例（DAIR-479）。
+    条目名 = 图层名（可用 ``renderer.layer_labels`` 覆盖），颜色 = 该图层符号颜色。
+    """
+    labels = [str(item or "") for item in (spec["renderer"].get("layer_labels") or [])]
+    entries: list[dict[str, str]] = []
+    for index, layer in enumerate(layers):
+        name = labels[index] if index < len(labels) else ""
+        if not name:
+            name = str(getattr(layer, "name", "") or "")
+        pairs = _layer_symbol_entries(layer)
+        if not pairs:
+            notes.append(f"multi_layer_legend: 图层 {name or index} 读不到符号颜色，跳过")
+            continue
+        for pair in pairs:
+            label = pair["label"] or name
+            if pair["label"] and name and pair["label"] != name:
+                label = f"{name}：{pair['label']}"
+            entry = {"label": label, "color": pair["color"]}
+            if entry not in entries:
+                entries.append(entry)
+    if entries:
+        spec["renderer"]["legend_entries"] = entries
+        notes.append("multi_layer_legend: " + "、".join(item["label"] for item in entries))
+    else:
+        notes.append("multi_layer_legend: 各图层都取不到符号颜色，未生成图例条目")
+
+
 def _apply_single(layer: Any, spec: dict[str, Any], notes: list[str]) -> None:
     color_map = _parse_color_map(spec["renderer"].get("category_colors") or "")
     hex_color = next(iter(color_map.values()), "") if color_map else ""
@@ -656,11 +868,16 @@ def _configure_legend(legend: Any, spec: dict[str, Any], notes: list[str]) -> No
         legend,
         title=legend_spec.get("title") or "",
         autoAdd=False,
-        elementPositionX=legend_spec["x"],
-        elementPositionY=legend_spec["y"],
         elementWidth=max(15.0, float(legend_spec.get("w") or 40.0)),
         elementHeight=max(10.0, float(legend_spec.get("h") or 20.0)),
     )
+    # 先定尺寸再落位：设计框是左下角，而图例元素锚在左上（TopLeftCorner）——
+    # 直接写 elementPosition 会把图例整体下移一个高度，实测被排到页面外（DAIR-481）。
+    applied.update(_place_box(
+        legend,
+        (float(legend_spec["x"]), float(legend_spec["y"]),
+         float(legend.elementWidth), float(legend.elementHeight)),
+    ))
     notes.append("legend: " + str(applied))
     try:
         definition = legend.getDefinition("V3")
@@ -717,33 +934,40 @@ def _configure_legend(legend: Any, spec: dict[str, Any], notes: list[str]) -> No
                 notes.append("legend: 内容未溢出")
         except Exception:
             pass
-        # 回读实际框：ArcGIS 会按内容自动放大图例 → ①必须按实际框覆盖 ②越出图框就拉回内部
+        # 回读实际框：ArcGIS 会按内容自动放大图例 → ①按实际尺寸重算锚点位置
+        # ②越出图框/页面就平移回来（只平移不改尺寸，避免又触发溢出）
         try:
-            actual_x = float(legend.elementPositionX)
-            actual_y = float(legend.elementPositionY)
             actual_w = float(legend.elementWidth)
             actual_h = float(legend.elementHeight)
             frame_box = spec.get("map_frame") or {}
             margin = float((spec.get("legend") or {}).get("frame_margin_mm") or 4.0)
+            design_w = float(legend_spec.get("w") or actual_w)
+            design_h = float(legend_spec.get("h") or actual_h)
+            box = (float(legend_spec["x"]), float(legend_spec["y"]), actual_w, actual_h)
+            bounds = _page_bounds(spec)
             if frame_box and not spec["legend"].get("outside"):
-                fx, fy, fw, fh = (float(frame_box["x"]), float(frame_box["y"]),
-                                  float(frame_box["w"]), float(frame_box["h"]))
-                clamped_x = min(max(actual_x, fx + margin), fx + fw - margin - actual_w)
-                clamped_y = min(max(actual_y, fy + margin), fy + fh - margin - actual_h)
-                if abs(clamped_x - actual_x) > 0.01 or abs(clamped_y - actual_y) > 0.01:
-                    _set(legend, elementPositionX=clamped_x, elementPositionY=clamped_y)
-                    actual_x, actual_y = clamped_x, clamped_y
-                    notes.append("legend: 实际框越出图框，已拉回图框内（留 %.1fmm 边距）" % margin)
+                fx, fy = float(frame_box["x"]), float(frame_box["y"])
+                fw, fh = float(frame_box["w"]), float(frame_box["h"])
+                bounds = (fx + margin, fy + margin, fw - 2 * margin, fh - 2 * margin)
+            placed = _clamp_box(box, bounds)
+            _place_box(legend, placed)
+            if (abs(placed[0] - box[0]) > 0.01 or abs(placed[1] - box[1]) > 0.01
+                    or abs(actual_w - design_w) > 0.01 or abs(actual_h - design_h) > 0.01):
+                notes.append(
+                    f"legend: 实际框 {actual_w:.1f}×{actual_h:.1f}mm @({placed[0]:.1f},{placed[1]:.1f})"
+                    f"（设计 {design_w:.1f}×{design_h:.1f}mm @({float(legend_spec['x']):.1f},"
+                    f"{float(legend_spec['y']):.1f})；已按锚点换算并夹进页面/图框）"
+                )
             # 叠加层按**设计框**绘制（ArcGIS 图例随后隐藏，不参与成像）
-            design_x = float((spec.get("legend") or {}).get("x") or actual_x)
-            design_y = float((spec.get("legend") or {}).get("y") or actual_y)
-            design_w = float((spec.get("legend") or {}).get("w") or actual_w)
-            design_h = float((spec.get("legend") or {}).get("h") or actual_h)
-            spec["legend"]["overlay_box"] = [design_x, design_y, design_w, design_h]
+            spec["legend"]["overlay_box"] = [
+                float(legend_spec["x"]), float(legend_spec["y"]), design_w, design_h,
+            ]
             # ArcGIS 图例的实际绘制位置不受元素坐标可靠控制（锚点行为），会留下框外残留；
             # 因此把它隐藏，由叠加层出图例（工程里仍保留该元素，可一键显示后自行调整）
-            _set(legend, visible=False)
-            notes.append("legend: 工程内图例已隐藏（避免 ArcGIS 重绘残留），导出图由叠加层绘制")
+            hide, why = _should_hide_project_legend(spec)
+            if hide:
+                _set(legend, visible=False)
+            notes.append("legend: " + why)
         except Exception:
             pass
     except Exception as exc:  # pragma: no cover
@@ -830,6 +1054,19 @@ def _configure_scale_bar(scale_bar: Any, spec: dict[str, Any], notes: list[str])
             cfg["unit_label"] = "千米"
         elif isinstance(units_obj, dict) and int(units_obj.get("uwkid") or 0) == 9001:
             cfg["unit_label"] = "米"
+        # 回写**实际生效**的元素宽与条长：叠加层画单位标签必须用回读值，
+        # 用请求值会与原生标签错位（DAIR-479：把 Kilometers 切成 Kilom）。
+        try:
+            cfg["applied_width_mm"] = round(float(getattr(scale_bar, "elementWidth", width) or width), 2)
+            _divisions = int(getattr(back, "divisions", 0) or 0)
+            _division_raw = float(getattr(back, "division", 0.0) or 0.0)
+            _uwkid = int(units_obj.get("uwkid") or 0) if isinstance(units_obj, dict) else 0
+            _division_m = _division_raw * (1000.0 if _uwkid == 9036 else 1.0) if _uwkid in (9001, 9036) else 0.0
+            _scale = float(spec["scale_bar"].get("map_scale") or 0.0)
+            if _scale > 0 and _division_m > 0 and _divisions > 0:
+                cfg["applied_bar_mm"] = round(_division_m * _divisions * 1000.0 / _scale, 2)
+        except Exception:  # pragma: no cover - 回读失败不影响出图
+            pass
         notes.append(
             "scale_bar: " + str(applied)
             + f"；回读 division={getattr(back, 'division', None)} divisions={getattr(back, 'divisions', None)} "
@@ -909,6 +1146,9 @@ def render(
     if not layers:
         raise RuntimeError("spec 里没有图层路径，无法出图")
     primary = layers[0]
+    # 地图坐标系必须与图层一致：Blank.aprx 的空白地图是 4326，图层是 UTM 时
+    # camera.setExtent(米值) 会被当成度，比例尺分母直接炸到 1:29,603,621,777（DAIR-481）。
+    layer_sr = _align_map_spatial_reference(map_obj, primary, notes)
     mode = spec["renderer"].get("mode")
     if mode == "graduated":
         _apply_graduated(primary, spec, project, notes)
@@ -924,6 +1164,9 @@ def render(
                 notes.append("栅格显式分级未生效，已退拉伸渲染（统一图例可能不成立）")
     elif mode == "single":
         _apply_single(primary, spec, notes)
+    elif mode == "multi_layer":
+        # 多图层没有单一渲染器可写，图例条目要按各图层符号单独采集（否则叠加层没东西可画）
+        _apply_multi_layer_legend(layers, spec, notes)
 
     frame = spec["map_frame"]
     map_frame = layout.createMapFrame(
@@ -943,9 +1186,11 @@ def render(
         pad_x = float(extent["width"]) * padding
         pad_y = float(extent["height"]) * padding
         map_frame.camera.setExtent(
-            arcpy.Extent(
-                float(extent["xmin"]) - pad_x, float(extent["ymin"]) - pad_y,
-                float(extent["xmax"]) + pad_x, float(extent["ymax"]) + pad_y,
+            _extent_with_sr(
+                arcpy,
+                (float(extent["xmin"]) - pad_x, float(extent["ymin"]) - pad_y,
+                 float(extent["xmax"]) + pad_x, float(extent["ymax"]) + pad_y),
+                layer_sr,
             )
         )
     else:
@@ -990,6 +1235,9 @@ def render(
     else:
         notes.append("legend: 按设计不放图例（单一符号）")
 
+    # 比例尺必须与地图坐标系自洽（DAIR-481）：地理坐标系不放米制比例尺；
+    # 相机比例尺与设计值差 20 倍以上说明 extent 单位/坐标系不一致，宁可不放也不出错值。
+    _guard_scale_bar(spec, map_obj, map_frame, notes)
     if spec["scale_bar"].get("visible", True):
         # 实测：元素宽度决定条长，而实际地图比例尺要等相机设定后才能读到——
         # 所以先读相机比例尺，再按“计划条长”反算元素宽度，这样刻度才能落到整数。
@@ -1020,12 +1268,11 @@ def render(
             arcpy.Point(spec["north_arrow"]["x"], spec["north_arrow"]["y"]), "NORTH_ARROW", map_frame, na_style,
         )
         size = float(spec["north_arrow"].get("size_mm") or 16.0)
-        _set(
+        # 指北针锚在中心（CenterPoint）：按设计框中心落位，否则整块偏右上半个尺寸
+        _set(north, elementWidth=size, elementHeight=size)
+        _place_box(
             north,
-            elementPositionX=spec["north_arrow"]["x"],
-            elementPositionY=spec["north_arrow"]["y"],
-            elementWidth=size,
-            elementHeight=size,
+            (float(spec["north_arrow"]["x"]), float(spec["north_arrow"]["y"]), size, size),
         )
         notes.append(f"north_arrow: size={size}mm")
 
@@ -1095,17 +1342,24 @@ def render(
             from .image_overlay import stamp_unit_label
 
             sb_box = spec["scale_bar"]
+            # 必须用**回读的**元素宽：ArcGIS 会把过宽的请求夹到上限，拿请求值算清除区
+            # 会与原生单位标签错位（DAIR-479）。
+            overlay_w = float(sb_box.get("applied_width_mm")
+                              or sb_box.get("element_width_mm")
+                              or sb_box.get("bar_mm") or sb_box.get("w") or 40.0)
             unit_result = stamp_unit_label(
                 produced, unit_text,
                 box_mm=(float(sb_box["x"]), float(sb_box["y"]),
-                        float(sb_box.get("element_width_mm") or sb_box.get("bar_mm") or sb_box.get("w") or 40.0),
-                        float(sb_box["h"])),
+                        overlay_w, float(sb_box["h"])),
                 page_height_mm=float(spec["page"]["height_mm"]),
+                page_width_mm=float(spec["page"]["width_mm"]),
                 dpi=float(spec.get("dpi") or 250),
                 font_name="宋体",
                 size_pt=float(sb_box.get("font_pt") or 8.0),
             )
-            notes.append("scale_bar(单位叠加): " + ("已换为「" + unit_text + "」" if unit_result.get("ok")
+            notes.append("scale_bar(单位叠加): " + ("已换为「" + unit_text + "」（清除/绘制区 "
+                                                   + str(unit_result.get("cleared_mm")) + "，标签行 "
+                                                   + str(unit_result.get("band_mm")) + "）" if unit_result.get("ok")
                                                    else f"失败（{unit_result.get('detail')}）"))
 
         # 叠加层箭头与年份标注（迁移图）：数据坐标 → 像素用**实测**地图框范围换算

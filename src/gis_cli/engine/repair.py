@@ -63,6 +63,7 @@ class CodeRepairer:
         max_attempts: int = 4,
         llm_budget_seconds: float = 150.0,
         max_repair_seconds: float = 600.0,
+        min_attempt_seconds: float = 5.0,
     ):
         self.llm_client = llm_client
         self.code_runner = code_runner
@@ -72,6 +73,9 @@ class CodeRepairer:
         #: 而不是把整跑预算耗在同一个错上。实测 14 届任务二a：3000s 里 2700s
         #: 花在同一个 CSV 解析失败的反复修复上，最后撞时限。
         self.max_repair_seconds = float(max_repair_seconds or 0)
+        #: 剩余预算少于这么多秒就不再开新一轮：开了也跑不完，只会把调用方
+        #: 给的超时又撑破一次（DAIR-470：400s 的 execute_code 被修复循环重跑成 1019s）。
+        self.min_attempt_seconds = float(min_attempt_seconds or 0)
         #: 单次修复调用的 LLM 预算上限（含重试/退避）。
         #: 修复只是加速手段：修不好就退回主循环让模型看错误，不值得等满
         #: 420s + 8 次退避（实测一次能烧 950s，14 届任务四a 第 7 轮）。
@@ -89,8 +93,14 @@ class CodeRepairer:
         timeout: float = 600.0,
         workspace: str | None = None,
         on_attempt: Any = None,
+        deadline: float | None = None,
     ) -> tuple[Observation, str, list[RepairAttempt]]:
-        """Repair failed code until it works or attempts are exhausted."""
+        """Repair failed code until it works or attempts are exhausted.
+
+        ``deadline`` 是 ``time.monotonic()`` 口径的绝对截止时刻：本次 execute_code
+        调用（首次执行 + 所有修复重跑）共用一个墙钟预算。每次重跑只拿“剩下的时间”，
+        预算不够就不再开新一轮 —— 超时是**这一步**的上限，不是每次执行的上限。
+        """
         attempts: list[RepairAttempt] = []
         current_code = code
         current_obs = observation
@@ -102,6 +112,9 @@ class CodeRepairer:
                 return current_obs, current_code, attempts
             if self.max_repair_seconds and time.monotonic() - started > self.max_repair_seconds:
                 logger.info("repair stopped: exceeded %.0fs wall clock", self.max_repair_seconds)
+                break
+            if not self._has_budget(deadline):
+                logger.info("repair stopped: execute_code budget exhausted")
                 break
             fingerprint = self._fingerprint(current_obs)
             if fingerprint in seen_fingerprints:
@@ -116,7 +129,12 @@ class CodeRepairer:
                 catalog_digest=catalog_digest,
                 recipes_digest=recipes_digest,
                 history=attempts,
+                budget_seconds=self._llm_budget(deadline),
             )
+            # 问模型也可能吃掉大半预算：拿到修复代码后再看一眼，跑不动就不跑了。
+            if not self._has_budget(deadline):
+                logger.info("repair stopped: budget exhausted while asking for a fix")
+                break
             record = RepairAttempt(
                 attempt=attempt,
                 error=current_obs.summary,
@@ -137,7 +155,24 @@ class CodeRepairer:
                 )
                 break
 
-            result = self.code_runner.run(record.code, timeout=timeout, workspace=workspace)
+            rejected = self._rejected_before_kernel(record.code)
+            if rejected is not None:
+                # 禁止路径（内核里开 .aprx）在 _execute_code 就拦过一次；修复重跑
+                # 走的是 code_runner，绕开了那道门 —— 这里再拦一次，别让“换个写法
+                # 再来一遍”把同一个死法重演 4 次。
+                record.ok = False
+                record.observation = {"error": rejected.error}
+                attempts.append(record)
+                if on_attempt:
+                    on_attempt(record)
+                current_obs = rejected
+                current_code = record.code
+                continue
+
+            attempt_timeout = timeout
+            if deadline is not None:
+                attempt_timeout = min(float(timeout), deadline - time.monotonic())
+            result = self.code_runner.run(record.code, timeout=attempt_timeout, workspace=workspace)
             record.ok = bool(result.ok)
             record.observation = {
                 "stdout": (result.stdout or "")[-2000:],
@@ -173,6 +208,28 @@ class CodeRepairer:
         return current_obs, current_code, attempts
 
     # ------------------------------------------------------------------ prompt
+    def _has_budget(self, deadline: float | None) -> bool:
+        """截止时刻前还够开一轮吗（``deadline=None`` 表示调用方没给预算）。"""
+        if deadline is None:
+            return True
+        return (deadline - time.monotonic()) > self.min_attempt_seconds
+
+    def _llm_budget(self, deadline: float | None) -> float | None:
+        """单次修复的 LLM 预算，再按剩余墙钟封顶（别让问模型吃掉全部预算）。"""
+        if deadline is None:
+            return self.llm_budget_seconds
+        left = max(0.0, deadline - time.monotonic())
+        if self.llm_budget_seconds is None:
+            return left
+        return min(float(self.llm_budget_seconds), left)
+
+    @staticmethod
+    def _rejected_before_kernel(code: str) -> Observation | None:
+        """静态禁止路径的拒绝观察（与 execute_code 同一套判定）。"""
+        from .tools import aprx_open_violation
+
+        return aprx_open_violation(code)
+
     def _ask_for_fix(
         self,
         *,
@@ -182,6 +239,7 @@ class CodeRepairer:
         catalog_digest: str,
         recipes_digest: str,
         history: list[RepairAttempt],
+        budget_seconds: float | None = None,
     ) -> dict[str, Any]:
         error = observation.error or {}
         history_text = "\n".join(
@@ -213,7 +271,7 @@ class CodeRepairer:
             ],
             task_type="code_repair",
             temperature=0.1,
-            budget_seconds=self.llm_budget_seconds,
+            budget_seconds=budget_seconds,
         )
         payload = extract_json_object(response.content)
         if isinstance(payload, dict):
@@ -232,7 +290,7 @@ class CodeRepairer:
                     task_type="code_repair",
                     temperature=0.1,
                     max_tokens=32000,
-                    budget_seconds=self.llm_budget_seconds,
+                    budget_seconds=budget_seconds,
                 )
                 payload = extract_json_object(retry.content)
                 if isinstance(payload, dict):

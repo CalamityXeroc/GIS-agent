@@ -247,8 +247,12 @@ def describe_spec(spec: dict[str, Any]) -> str:
             + (f"，标题「{legend.get('title')}」" if legend.get('title') else "，无标题")
             + f"，标签模式 {renderer.get('labels_mode')}"
         ),
-        f"比例尺：{scale_bar.get('length_m'):g} m / {scale_bar.get('divisions')} 段，单位 {scale_bar.get('unit_label')}"
-        f"（地图比例尺约 1:{scale_bar.get('map_scale'):,.0f}）",
+        (
+            f"比例尺：{scale_bar.get('length_m'):g} m / {scale_bar.get('divisions')} 段，单位 {scale_bar.get('unit_label')}"
+            f"（地图比例尺约 1:{scale_bar.get('map_scale'):,.0f}）"
+            if scale_bar.get("visible", True)
+            else "比例尺：不放（数据为地理坐标系或无可用比例尺，见决策）"
+        ),
         f"指北针：{'罗盘玫瑰' if north.get('needed') else '不放'}，{north.get('size_mm'):g} mm 右上角",
         f"配色：{renderer.get('color_ramp') or renderer.get('category_colors') or '默认'}，"
         f"{renderer.get('class_count')} 类（{renderer.get('classification_method')}）",

@@ -18,9 +18,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..trace.recorder import RunRecorder, new_run_id
+from .cheap_facts import workspace_fact
 from .llm_client import LLMError
+from .progress import ProgressLedger
 from .repair import CodeRepairer
 from .state import Observation, Requirement, TaskState
+from .task_graph import TaskGraph
 from .tool_codec import Action, AutoCodec, Protocol
 
 logger = logging.getLogger(__name__)
@@ -83,10 +86,48 @@ class LoopConfig:
     #: 开启复核时，finish 前必须先调用 review_result（否则第 2 次 finish 波过）。
     review_require_before_finish: bool = True
 
+    #: 每步之后把「本步新增产物 vs 需求 checks」的结论塞进观察（S3-B）。
+    #: **只建议、不拦截**：不改 ``ok``、不中断循环、不触发 repair。
+    #: 关闭时 ``_step_verdict`` 直接返回，不读产物、不碰缓存（零开销）。
+    step_verdict_enabled: bool = True
+
+    #: 执行前的配方预检（S6-A2）：``execute_code`` 跑之前先看这步有没有高分配方，
+    #: 命中就**拦一次**（返回 ok=True 的观察、不执行代码），同一 recipe 每 run 只拦
+    #: 一次，第二次提交同一段代码直接执行。关掉即完全退回 S6 的事后提示。
+    #: 依据：DAIR-498 实测事后提示采纳 0/3——提示挂在「本步已跑完」的 tool_result
+    #: 上，要采纳得回头重做该步，模型都选择继续前进。
+    #: 默认关（DAIR-512 决策 B：累计 0/4 采纳，每次拦截只加 1 轮）。
+    recipe_preflight: bool = False
+
+    #: 追加到 ``progress.DEFAULT_IGNORE_PATTERNS`` 之后的「不算新证据」规则（正则）。
+    #: 默认只留内置规则：项目/任务想额外忽略哪些过程件，往这里加即可（DAIR-467）。
+    progress_ignore_patterns: tuple[str, ...] = ()
+    #: 是否启用内置忽略规则（默认开）；关掉即退回「路径集合差」的旧口径。
+    progress_ignore_defaults: bool = True
+
 
 _DIAGNOSIS_TOOLS = {"catalog_query", "read_document", "list_recipes"}
 
 _ALLOWED_ROOT = {"input", "output", ".gis_agent", "config", "logs", "README.md"}
+
+#: ``tool_result`` 透出的 ``observation.data`` 白名单键（DAIR-487）：``bound_params`` /
+#: ``ambiguous`` 以前只写在工具消息原文里，trace jsonl 里 grep 不到，基准侧算「自动绑定
+#: 命中率」得去翻 ``runs/run_*.messages.json``。只白名单这两个键：整个 ``data`` 倒进
+#: trace 既涨体积又混进大段结果，对指标没用。
+_TRACE_DATA_KEYS = ("bound_params", "ambiguous")
+
+
+def _is_wedged_kernel_timeout(observation: Any) -> bool:
+    """这次失败是不是「内核挂死、中断也没停」的 execute_code 超时（DAIR-473）。
+
+    ``code_runner.run`` 把 ``KernelTimeout`` 映射成 ``TimeoutExpired``，message 带
+    ``did not stop after interrupt``；那意味着代码卡在原生调用里、内核已被硬杀重启，
+    原样重跑不会变好。
+    """
+    error = getattr(observation, "error", None) or {}
+    if not isinstance(error, dict) or error.get("type") != "TimeoutExpired":
+        return False
+    return "did not stop" in str(error.get("message") or "")
 
 
 class AgentLoop:
@@ -140,6 +181,14 @@ class AgentLoop:
         self._design_notes: list[str] = []
         self._hygiene_warned: set[str] = set()
         self._finish_summary: str = ""
+        #: 推荐配方链缓存（S5-A）：计划卡、系统提示、recipe_miss 埋点共用一份，
+        #: 按（目标, 需求清单）缓存——每次 execute_code 成功都重算会白花 10~20ms。
+        self._recipe_plan_cache: tuple[tuple[str, str], list[dict[str, Any]]] | None = None
+        #: 配方规划用的数据契约缓存（同上一并缓存，口径同 ``build_contract``）。
+        self._recipe_contract_cache: tuple[str, Any] | None = None
+        #: 本 run 已经提示过的配方（S6-A）：同一 recipe 只提示 1 次，否则模型连续
+        #: 几步写代码就会连收同样的话，hint 变成噪音。
+        self._recipe_hinted: set[str] = set()
         self.codec = AutoCodec(llm_client, protocol=Protocol(self.config.tool_protocol))
         self.repairer = (
             CodeRepairer(
@@ -164,6 +213,39 @@ class AgentLoop:
         self._consecutive_failures = 0
         #: ``_run_actions`` 中“本动作导致应停止”的标记（ask_user / finish）
         self._stopped_on: Action | None = None
+        #: 上一步结束时的产物快照：用来算「本步新增产物」（step_verdict）。
+        #: 每个 action 结束都会刷新（含非 execute_code 的工具），否则 create_map
+        #: 之类产生的产物会被算到下一步头上。
+        self._last_step_artifacts: set[str] = set()
+        #: 命中 check、但当时还没有结构体检事实的检查项 ``(path, req, type)``。事实只在
+        #: ``verify_outputs`` 里由 ``structural_check`` 产生，产物刚写出的那一步必然
+        #: 查不到；留到下一次验收之后再判，否则真 run 恒 ``checked=0``（DAIR-458）。
+        #: 按检查项存而不是按 path：同一 path 上混合结局时，已判过的那条不再被兄弟
+        #: 拖着重判（DAIR-462）。
+        self._pending_step_checks: set[tuple[str, str, str]] = set()
+        #: 已判 false 的检查项路径（DAIR-473）：产物后来补上了要能翻案，否则
+        #: ``check_facts`` 里那条 false 永远留着，节点永远出不了 done。
+        self._failed_step_checks: set[str] = set()
+        #: 已上报过的 skipped ``(req, type, reason)``：事实永远不到的挂起项每轮验收
+        #: 都会被重新看一眼，但同一条只往 trace 记一次（DAIR-462）。
+        self._reported_step_skips: set[tuple[str, str, str]] = set()
+        #: 每轮「有没有新证据」的账本（S4-A）：连续 2 轮无新证据就提示模型
+        #: 二选一——调用 finish 收尾，或明确换方法重规划。只读事实，不改运行语义。
+        self._progress = ProgressLedger(
+            extra_ignore_patterns=self.config.progress_ignore_patterns,
+            use_default_patterns=self.config.progress_ignore_defaults,
+        )
+        #: 任务节点图（S4-B）：节点是否完成由证据/断言判定，不信模型自报。
+        self._task_graph = TaskGraph()
+        #: 上一次真正发出去的 digest（只在变化时发，轮次内不重复发）。
+        self._task_graph_digest: dict[str, Any] | None = None
+        #: 上一次发 task_graph 事件的轮次（同一轮第二次变化留到下一轮）。
+        self._task_graph_emitted_turn: int = -1
+        #: finish 前「还有节点没完成」的提示是否已发（整个 run 只发一次）。
+        self._task_graph_nudged: bool = False
+        #: finish 已经通过验收、但提示刚发出去：再放一轮让模型读到它（DAIR-473）。
+        #: 值为剩余轮数，0 = 没有待放的 grace 轮。
+        self._finish_grace: int = 0
 
     # ------------------------------------------------------------------ public
     def run(
@@ -185,6 +267,20 @@ class AgentLoop:
         run_id = new_run_id()
         self.recorder = self.recorder or RunRecorder(run_id, self.workspace / ".gis_agent" / "traces")
         self.state = TaskState(run_id=run_id, goal=goal, workspace=str(self.workspace))
+        self._last_step_artifacts = set()
+        self._pending_step_checks = set()
+        self._failed_step_checks = set()
+        self._reported_step_skips = set()
+        self._recipe_hinted = set()
+        self._progress = ProgressLedger(
+            extra_ignore_patterns=self.config.progress_ignore_patterns,
+            use_default_patterns=self.config.progress_ignore_defaults,
+        )
+        self._task_graph = TaskGraph()
+        self._task_graph_digest = None
+        self._task_graph_emitted_turn = -1
+        self._task_graph_nudged = False
+        self._finish_grace = 0
         self._review_missing_nudged = False
         self._deadline = None
         self.context.state = self.state
@@ -275,15 +371,22 @@ class AgentLoop:
             else None
         )
 
-        while self.state.turn < self.config.max_turns and self.state.status == "running":
-            if self.should_stop is not None and self.should_stop():
+        while self.state.turn < self.config.max_turns and (
+            self.state.status == "running" or self._finish_grace > 0
+        ):
+            grace_turn = self._finish_grace > 0
+            if grace_turn:
+                # finish 已通过验收、提示也发了：这一轮只让模型读到提示，
+                # 不再用 stop / deadline 改写一次已经通过验收的状态（DAIR-473）。
+                self._finish_grace = 0
+            if not grace_turn and self.should_stop is not None and self.should_stop():
                 # 父任务被中断（用户 Ctrl-C）：子代理不能继续跑——它会一直占着
                 # 内核与 LLM 配额，而父已经在等下一次输入了。
                 self.state.status = "stopped"
                 self.state.error = "父任务已停止"
                 self._emit("stop_requested", {"reason": self.state.error})
                 break
-            if self._deadline is not None and time.monotonic() > self._deadline:
+            if not grace_turn and self._deadline is not None and time.monotonic() > self._deadline:
                 self.state.status = "deadline_exceeded"
                 self.state.error = (
                     f"整跑截止时间已到（run_deadline_seconds={self.config.run_deadline_seconds:g}s，"
@@ -321,6 +424,12 @@ class AgentLoop:
                 )
             except Exception as exc:
                 # Gateway/network outage: stop gracefully instead of crashing.
+                if grace_turn:
+                    # grace 轮只是让模型读到 finish 后的提示：模型掉线不该把一次
+                    # 已经通过验收的 run 抹成 llm_unavailable（DAIR-473）。
+                    self.recorder.record("llm_error", {"error": str(exc)[:500]})
+                    self._emit("llm_error", {"error": str(exc)[:300]})
+                    break
                 self.state.status = "llm_unavailable"
                 self.state.error = f"LLM 不可用: {exc}"
                 self.recorder.record("llm_error", {"error": str(exc)[:500]})
@@ -364,9 +473,18 @@ class AgentLoop:
                     break
 
             self._append_turn_images(turn_observations)
+            # finish 时若还有节点没完成 / 检查没过：给一条提示，并再放一轮让它读到
+            # （只发一次，不阻断、不翻 ok）。放在观察落地之后：消息序列不能插在
+            # tool_call 与其结果之间。以前提示写完就 break，模型永远读不到（DAIR-473）。
+            if any(action.kind == "tool" and action.tool == "finish" for action in actions):
+                if self._nudge_unfinished_tasks() and self.state.turn < self.config.max_turns:
+                    stop = False
+                    self._finish_grace = 1
 
             # Speed guardrails: exploration budget + failure escalation.
             self._update_guards(actions, turn_observations)
+            # 账本放在守卫之后：守卫按轮次催收尾，账本记「这几轮到底有没有新东西」。
+            self._track_progress(turn_observations, actions)
             if stop:
                 break
 
@@ -465,6 +583,11 @@ class AgentLoop:
             "[系统提示] 上一次运行中断了（模型网关不可用或超时），已从断点恢复。"
             "已完成的产物与清单都在，请接着未完成的步骤继续，不要从头重做。"
         )
+        # 续跑也要重置「本步新增产物」快照：否则第一个 execute_code 会把断点前的
+        # 历史产物全当本步新增，命中过期 check，往 hint 里塞过期断言（DAIR-456）。
+        self._last_step_artifacts = set(state.artifacts)
+        # 节点图从恢复的 tasklist 重建（旧 state 没有 requirement_ids 也给默认值）。
+        self._task_graph = TaskGraph.from_state(state)
         return self._continue()
 
     # ------------------------------------------------------- speed guardrails
@@ -499,16 +622,213 @@ class AgentLoop:
         if limit <= 0 or self.state is None:
             return
         turn = int(self.state.turn or 0)
-        for threshold in (0.8, 0.95):
-            if turn < limit * threshold or threshold in self._finish_nudges:
-                continue
-            self._finish_nudges.add(threshold)
-            remaining = max(0, limit - turn)
+        # 70% 那一档是 S4-A 加的（DAIR-463）：光说「轮次不多了」模型不会动，
+        # 要把账本里的事实（最近两轮新增了什么）一起给它。
+        # 同一轮可能跨过多个阈值（续跑/跳轮）：只发最高那一档，免得一轮里连发
+        # 2~3 条；跨过的全部标成已发，避免下一轮又补发一条过期的 70% 提醒。
+        # 这样 0.8 / 0.95 在跳轮场景下的既有行为（一次一条）不变。
+        crossed = [
+            threshold
+            for threshold in (0.7, 0.8, 0.95)
+            if turn >= limit * threshold and threshold not in self._finish_nudges
+        ]
+        if not crossed:
+            return
+        self._finish_nudges.update(crossed)
+        threshold = max(crossed)
+        remaining = max(0, limit - turn)
+        if threshold == 0.7:
+            ledger = getattr(self, "_progress", None)
+            recent = (
+                ledger.recent()
+                if ledger is not None
+                else {"rounds": 0, "new_artifacts": 0, "checked_delta": 0}
+            )
+            if recent["rounds"]:
+                facts = (
+                    f"最近 {recent['rounds']} 轮：新产物 {recent['new_artifacts']} 个、"
+                    f"新增断言检查 {recent['checked_delta']} 条。"
+                )
+            else:
+                facts = "账本里还没有可用的轮次记录。"
             self._append_user(
                 f"[系统提示] 已用 {turn}/{limit} 轮（剩 {remaining} 轮）。"
+                f"{facts}"
                 "如果交付物已经齐备，请**立刻**调用 finish 说明成果与关键数值；"
-                "不要再重复出图/重算——继续打磨会直接撞轮次上限，反而交不出结论。"
+                "如果还在打磨，请明确换一种方法重规划，不要重复同样的调用。"
             )
+            return
+        self._append_user(
+            f"[系统提示] 已用 {turn}/{limit} 轮（剩 {remaining} 轮）。"
+            "如果交付物已经齐备，请**立刻**调用 finish 说明成果与关键数值；"
+            "不要再重复出图/重算——继续打磨会直接撞轮次上限，反而交不出结论。"
+        )
+
+    def _track_progress(
+        self, observations: list[Observation], actions: list[Action]
+    ) -> None:
+        """每轮记一次新证据并写 trace；连续 2 轮空转时提示模型二选一。
+
+        只加事实与一条提示：不改 ``Observation.ok``、不 break、不碰 ``state.status``。
+        同一次 stall 只提示一次，恢复后再 stall 可以再提示。
+        """
+        finish_called = any(a.kind == "tool" and a.tool == "finish" for a in actions)
+        self._progress.observe(
+            int(self.state.turn or 0),
+            observations,
+            self.state,
+            finish_called=finish_called,
+        )
+        # 被用户停止 / ask_user 暂停 / finish 已收尾的这一轮不算「完整的一轮」：
+        # 不再发账本事件（收尾顺序是 stop_requested → run_end，后面不该再插事件）。
+        if self.state.status != "running":
+            return
+        summary = self._progress.summary()
+        if self.recorder is not None:
+            self.recorder.record("progress_ledger", summary)
+        self._emit("progress_ledger", summary)
+        if not self._progress.needs_stall_prompt():
+            return
+        self._progress.mark_stall_prompted()
+        limit = int(getattr(self.config, "max_turns", 0) or 0)
+        used = f"已用 {self.state.turn}/{limit} 轮" if limit > 0 else f"已用 {self.state.turn} 轮"
+        self._append_user(
+            f"[系统提示] 最近 {self._progress.stalled_rounds} 轮没有新增产物、没有新增断言检查，"
+            f"任务清单也没有变化（{used}）。请二选一：\n"
+            "1）交付物已齐备 → **立刻**调用 finish 说明成果与关键数值；\n"
+            "2）还没做完 → 明确换一种方法重规划（换什么数据/工具/参数），"
+            "不要重复同样的调用。"
+        )
+
+    # ------------------------------------------------------------- task graph
+    def _track_task_graph(self, action: Action, observation: Observation) -> None:
+        """把这一步的产物/断言结论落到任务节点上（S4-B）。
+
+        只记账：不改 ``observation.ok``、不触发 repair、不碰 ``state.status``。
+        ``update_tasklist`` 重建节点结构；其它工具按「本步产物命中的 checks」
+        把节点置 ``doing`` 并写证据，``step_verdict`` 的 ``failed`` 记到节点上
+        （有失败检查的节点不能 ``done``）。
+        """
+        if self.state is None:
+            return
+        if action.tool == "update_tasklist":
+            self._task_graph = TaskGraph.from_state(self.state, previous=self._task_graph)
+            self._emit_task_graph_if_changed()
+            return
+        verdict = observation.data.get("step_verdict") if isinstance(observation.data, dict) else None
+        failed = [item for item in (verdict or {}).get("failed") or [] if isinstance(item, dict)]
+        judged = [item for item in (verdict or {}).get("judged") or [] if isinstance(item, dict)]
+        if judged:
+            # 检查事实（机器证据）记在图上：没有这条，未绑定需求的节点图在真 run 里
+            # 只在 update_tasklist 那一步变过，之后永远不动（DAIR-466：末次 digest 停在 t80）。
+            self._task_graph.record_checks(judged)
+            # 判过的检查翻成通过 → 把该需求留在节点上的旧失败一并清掉，否则
+            # "产物早就好了、节点却永远不许 done"（DAIR-472：t2 卡在 r1 的旧失败上）。
+            for item in judged:
+                if not item.get("ok"):
+                    continue
+                req_id = str(item.get("req") or "")
+                node = self._task_graph.node_for_requirements([req_id])
+                if node is not None:
+                    self._task_graph.mark(node.id, True, "", requirement_id=req_id)
+        failed_reqs = {str(item.get("req") or "") for item in failed}
+        evidence = self._task_evidence(action, observation)
+        # 产物命中了哪些需求的 checks → 这些节点算「动过」。没绑定需求的节点不猜。
+        hit_reqs = self._requirements_hit_by(observation.artifacts)
+        if hit_reqs:
+            self._task_graph.record_hits(hit_reqs)
+        for req_id in hit_reqs:
+            if req_id in failed_reqs:
+                continue
+            node = self._task_graph.node_for_requirements([req_id])
+            if node is not None:
+                self._task_graph.mark(node.id, True, evidence, requirement_id=req_id)
+        for item in failed:
+            req_id = str(item.get("req") or "")
+            node = self._task_graph.node_for_requirements([req_id])
+            if node is None:
+                continue
+            detail = f"{item.get('type') or 'check'} {item.get('detail') or ''}".strip()
+            self._task_graph.mark(node.id, False, detail, requirement_id=req_id)
+        self._emit_task_graph_if_changed()
+
+    def _requirements_hit_by(self, artifacts: list[str] | None) -> list[str]:
+        """本步产物命中了哪些需求的 check ``path``（只做字符串匹配，不碰文件系统）。"""
+        paths = {str(path) for path in (artifacts or []) if path}
+        if not paths or self.state is None:
+            return []
+        hit: list[str] = []
+        for requirement in self.state.requirements:
+            for check in requirement.checks or []:
+                if not isinstance(check, dict):
+                    continue
+                check_path = str(check.get("path") or "").strip()
+                if check_path and self._path_hits_any(check_path, paths):
+                    hit.append(requirement.id)
+                    break
+        return hit
+
+    @staticmethod
+    def _task_evidence(action: Action, observation: Observation) -> str:
+        """节点证据：工具名 + 观察摘要 + 本步产物（截短，进 digest/trace 不撑体积）。"""
+        parts = [str(action.tool or "")]
+        summary = str(observation.summary or "").strip()
+        if summary:
+            parts.append(summary[:80])
+        artifacts = [str(path) for path in (observation.artifacts or []) if path]
+        if artifacts:
+            more = "…" if len(artifacts) > 3 else ""
+            parts.append("产物 " + ", ".join(artifacts[:3]) + more)
+        return "｜".join(part for part in parts if part)
+
+    def _emit_task_graph_if_changed(self) -> None:
+        """节点图状态变化时发一次 ``task_graph`` 事件（同一轮不重复发）。"""
+        if not self._task_graph.nodes:
+            return
+        digest = self._task_graph.digest()
+        if digest == self._task_graph_digest:
+            return
+        turn = int(self.state.turn or 0) if self.state is not None else 0
+        # 同一轮里的第二次变化不发，留给下一轮（trace 体积要可控）；
+        # 不清 ``_task_graph_digest``，所以下一轮只要有变化就会带上最新状态发出。
+        if turn == self._task_graph_emitted_turn:
+            return
+        self._task_graph_digest = digest
+        self._task_graph_emitted_turn = turn
+        if self.recorder is not None:
+            self.recorder.record("task_graph", digest)
+        self._emit("task_graph", digest)
+
+    def _nudge_unfinished_tasks(self) -> bool:
+        """finish 时若还有未完成节点 / 判失败的检查，给模型一条提示。
+
+        返回 True = 确实发了一条提示，调用方据此再放一轮（``_finish_grace``）。
+        以前提示写进 messages 之后循环立刻 break，模型一次都读不到 —— 两轮真 run
+        实测（DAIR-472）：finish 之后没有任何 ``llm_request``，这段逻辑等于 dead code。
+        只发一次、不阻断 finish、不翻 ``Observation.ok``。
+        """
+        if self._task_graph_nudged:
+            return False
+        unfinished = self._task_graph.unfinished()
+        failed_checks = sum(1 for ok in self._task_graph.check_facts.values() if not ok)
+        if not unfinished and not failed_checks:
+            return False
+        self._task_graph_nudged = True
+        listed = "；".join(
+            f"{node.id} {node.title}（{node.status}）" for node in unfinished[:8]
+        )
+        more = f"（另有 {len(unfinished) - 8} 条）" if len(unfinished) > 8 else ""
+        blocked = len(self._task_graph.blocked_nodes())
+        blocked_note = f"另有 {blocked} 个节点标记为 blocked；" if blocked else ""
+        checks_note = (
+            f"另有 {failed_checks} 条检查项被判失败；" if failed_checks else ""
+        )
+        self._append_user(
+            f"[系统提示] 任务清单里还有 {len(unfinished)} 个节点没有完成：{listed}{more}。"
+            f"{blocked_note}{checks_note}本次 finish 仍会被受理；如果这些节点其实已经做完，"
+            "请补上证据/断言说明；如果没做完，请继续做完再交付。"
+        )
+        return True
 
     # ------------------------------------------------------------------ actions
     def _run_actions(
@@ -646,8 +966,18 @@ class AgentLoop:
             return observation, True
 
         if action.tool == "execute_code":
-            observation = self._run_code_with_repair(action)
+            # S6-A2：提示改到执行**前**（一次性软闸）。命中时不执行代码，返回
+            # ok=True 的观察；同一 recipe 每 run 只拦一次，第二次提交直接执行。
+            observation = self._preflight_recipe(action)
+            preflight = observation is not None
+            if not preflight:
+                observation = self._run_code_with_repair(action)
+                if observation.ok:
+                    # 埋点 + 提示：有高分配方候选却写了代码。每 recipe 每 run 只提示一次，
+                    # 不阻断、不改 ok、不触发 repair。
+                    self._note_recipe_miss(action, observation)
         else:
+            preflight = False
             observation = self.registry.execute(action.tool, action.args, self.context)
             observation = self._enrich_failure(observation)
 
@@ -663,6 +993,11 @@ class AgentLoop:
                 "summary": observation.summary,
                 "artifacts": observation.artifacts,
             }
+            # 自动绑定结果也要进 trace（DAIR-487）：否则 S5 的「绑定命中率」不可观测。
+            if isinstance(observation.data, dict):
+                for key in _TRACE_DATA_KEYS:
+                    if key in observation.data:
+                        payload[key] = observation.data[key]
             # 质量分也要进 trace：不然基准只能让模型把分数抄进 markdown，抄错/漏抄
             # 都查不出来（实测 DAIR-57 就是这么取数的）。只留 total + 三维度 +
             # 扣分项名字（详见 ``brief_quality``），detail 全文不进 trace。
@@ -674,8 +1009,389 @@ class AgentLoop:
             if quality is not None:
                 payload["quality"] = quality
             self.recorder.record("tool_result", payload)
+        # step 级断言放在 tool_result 之后：trace 里 ``tool_result → step_verdict``
+        # 的间隔就是这一步断言的真实耗时（DAIR-455 要按这个量）。
+        # 预检回合没有执行代码、也没有新产物：不能判 checks（S6-A2）。
+        if not preflight:
+            self._step_verdict(action, observation)
+        # 任务节点图（S4-B）：把本步产物/断言结论落到节点上（只记账）。
+        self._track_task_graph(action, observation)
         self._emit("tool_result", {"tool": action.tool, "ok": observation.ok, "summary": observation.summary})
         return observation, False
+
+    # ------------------------------------------------------------- step verdict
+    #: step 级断言只跑「结构体检已算过」的廉价类型（配方校验口径）。
+    #: 其余类型（review 的 ``topology.*`` / ``dimension.*`` / 其余 ``conservation.*``）
+    #: 需要新开内核量测，本步一律记 skipped —— 不许为此新开内核往返。
+    #: ``conservation.count_matches`` 必须在内：``extractor`` 只保留 registry 里的类型，
+    #: 模型给的就是这个名字，缺了它两侧词表零交集、真实 run 恒 ``checked=0``（DAIR-456）。
+    _CHEAP_CHECK_TYPES = frozenset(
+        {
+            "vector_exists",
+            "raster_exists",
+            "crs_wkid",
+            "feature_count_equal",
+            "fields_present",
+            "count_equal",
+            "conservation.count_matches",
+        }
+    )
+
+    def _step_verdict(self, action: Action, observation: Observation) -> None:
+        """把「本步新增产物」与需求 ``checks`` 对一遍，结论写进观察（**建议，不拦截**）。
+
+        硬规则（S3-B）：绝不改 ``observation.ok``、不中断循环、不触发 repair。
+        S2 的教训是守卫一旦能拦，一次误报就要 4 轮返工；这里只往观察里加
+        ``data["step_verdict"]`` 与一句 hint，让模型自己决定要不要修。
+
+        事实优先复用 ``Verifier.structural_check`` 已经算过并缓存的记录，缺的用
+        ``cheap_facts.workspace_fact`` 从工作区文件系统补（DAIR-471）；两条路都
+        **不新开内核往返**。都拿不到事实的检查项记 ``skipped``，并在下一次
+        ``verify_outputs`` 之后再判一次；已经判 false 的检查项在钩子步重判（DAIR-473）——
+        产物后来补上了要能翻案，否则那条 false 永远留在节点上。挂起队列按检查项
+        ``(path, req, type)`` 存，验收补判只判挂起的那几条，已判过的不跟着同一 path
+        的兄弟每轮重刷（DAIR-462）。
+        """
+        if not self.config.step_verdict_enabled:
+            return
+        if self.state is None:
+            return
+        current = set(self.state.artifacts)
+        fresh = current - self._last_step_artifacts
+        self._last_step_artifacts = current
+        # 钩子本来只挂在 execute_code / run_recipe 成功后。再加一条：上一次因「事实还没到」
+        # 而跳过的检查项，在 ``verify_outputs`` 这一步补判一次 —— 事实就是那一步产生的，
+        # 不补判的话基准路径上 ``checked`` 恒为 0（DAIR-458）。验收失败的那次也算：
+        # 事实已经算出来了，判不判与验收结论无关。
+        verify = action.tool == "verify_outputs"
+        retry = verify and bool(self._pending_step_checks)
+        hook = action.tool in ("execute_code", "run_recipe")
+        if not (observation.ok or retry):
+            # 失败的步骤不判定（不往失败上加断言噪声），但命中本步产物的廉价检查项要挂起：
+            # 产物确实被登记了，等下一次验收有事实了再判。既不判也不挂起，这些 checks
+            # 就永远判不到了（DAIR-458 实测：一次失败的 ``create_map`` 把已有的
+            # landcover_clip 登记成产物，r2 的 checks 就此丢掉）。
+            # 只挂 ``fresh``：已判 false 的那条已经在重判队列里，再挂进 pending 会让
+            # 验收补判把同一条失败每轮重刷一遍（DAIR-462）。
+            if fresh:
+                self._pending_step_checks |= self._cheap_check_keys_hitting(fresh)
+            return
+        if hook:
+            # 已判 false 的检查项每一步都重判一次（纯文件系统读取，0.1ms 级）：产物补上
+            # 之后要能翻案，否则那条 false 永远留在 check_facts 里，节点永远出不了 done
+            # （DAIR-472：dem_clip 在 seq 25 判 false，产物早已生成，finish 时仍是 1）。
+            scope = self._check_keys_hitting(fresh) | self._check_keys_hitting(self._failed_step_checks)
+        elif retry or (verify and fresh):
+            # 补判只判「挂起的那几条」+ 本步新增产物命中的检查项：挂起队列按检查项存，
+            # 同一 path 上已判过的那条不再被兄弟拖着重判（DAIR-462）。
+            scope = self._check_keys_hitting(fresh) | set(self._pending_step_checks)
+        else:
+            # 成功的非 hook 工具（create_map 等）也会登记产物：只挂起、不判定，
+            # 交给下一次验收补判；否则它永远不再算「本步新增」，那条 check 永久漏判
+            # （DAIR-462）。
+            self._pending_step_checks |= self._cheap_check_keys_hitting(fresh)
+            return
+        if not scope:
+            return
+
+        facts = self._cached_structural_facts()
+        checked = 0
+        passed = 0
+        matched = 0
+        # 之前挂着的先继承下来：本步若没轮到它们（scope 里没有），不能丢。
+        pending: set[tuple[str, str, str]] = set(self._pending_step_checks)
+        failed: list[dict[str, Any]] = []
+        #: 本步**新**判失败的检查（提示只给这些）：重判同一处失败不重复催模型。
+        newly_failed: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        #: 本步**真的判出结论**的检查（含通过），供 TaskGraph 记账（DAIR-467）。
+        judged: list[dict[str, Any]] = []
+        #: 重判了、结论还是 false 的检查。它们不算「新证据」，否则账本会把
+        #: 「一直没修好」误当成每轮都有进展，stall 永远不会报（DAIR-467 的效果会被抹掉）。
+        rejudged: list[str] = []
+        was_failed = set(self._failed_step_checks)
+        for requirement in self.state.requirements:
+            for check in requirement.checks or []:
+                if not isinstance(check, dict):
+                    continue
+                check_path = str(check.get("path") or "").strip()
+                if not check_path:
+                    continue
+                kind = str(check.get("type") or "")
+                key = (check_path, requirement.id, kind)
+                if key not in scope:
+                    continue
+                matched += 1
+                if kind not in self._CHEAP_CHECK_TYPES:
+                    self._note_skip(skipped, requirement.id, kind, "not cheap")
+                    continue
+                record = self._cheap_fact(check_path, facts)
+                verdict, detail = self._eval_cheap_check(kind, check, record) if record else (None, "")
+                if verdict is None:
+                    self._note_skip(skipped, requirement.id, kind, "no cheap facts")
+                    # 产物还在就留到下一次验收之后再判；产物已被删掉的不再挂着。
+                    if self._path_hits_any(check_path, current):
+                        pending.add(key)
+                    continue
+                pending.discard(key)
+                checked += 1
+                judged.append(
+                    {"req": requirement.id, "type": kind, "path": check_path, "ok": bool(verdict)}
+                )
+                if verdict:
+                    passed += 1
+                    self._failed_step_checks.discard(check_path)
+                else:
+                    item = {
+                        "req": requirement.id,
+                        "type": kind,
+                        "detail": detail,
+                        "path": check_path,
+                    }
+                    failed.append(item)
+                    if check_path not in was_failed:
+                        newly_failed.append(item)
+                    else:
+                        rejudged.append(check_path)
+                    self._failed_step_checks.add(check_path)
+        # 产物已被删掉的挂起项一并清掉，不然后面每次验收都白判一遍。
+        self._pending_step_checks = {key for key in pending if self._path_hits_any(key[0], current)}
+        if not matched:
+            return
+        # 只剩被去重的 skipped（没判出新结论）：不发空事件，别往 trace 里加噪声（DAIR-462）。
+        if not (checked or skipped or failed):
+            return
+
+        payload = {
+            "checked": checked,
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "judged": judged,
+            # 结论没变的重判（不算新证据；progress 账本会把它从 checked 里扣掉）
+            "rejudged": rejudged,
+        }
+        if isinstance(observation.data, dict):
+            observation.data["step_verdict"] = payload
+        elif observation.data is None:
+            observation.data = {"step_verdict": payload}
+        else:
+            observation.data = {"result": observation.data, "step_verdict": payload}
+        if newly_failed:
+            first = newly_failed[0]
+            more = f"（另有 {len(newly_failed) - 1} 条）" if len(newly_failed) > 1 else ""
+            note = f"本步产物与需求 {first['req']} 不符：{first['detail']}{more}（先修再继续）"
+            observation.hint = (observation.hint + "\n" + note) if observation.hint else note
+        if self.recorder is not None:
+            self.recorder.record("step_verdict", payload)
+
+    def _cheap_fact(
+        self, check_path: str, facts: dict[str, dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """一条检查项的事实：``verify_outputs`` 缓存优先，缺字段用工作区事实补齐。
+
+        缓存是 arcpy 量过的，最准；但它只有 ``verify_outputs`` 会写（DAIR-469 真 run
+        一次都没调），而且内核没起来时那份记录只有 ``exists``/``size``、没有 ``kind``。
+        所以再叠一层 ``cheap_facts.workspace_fact``（纯文件系统，不开内核往返）：
+        缓存缺什么就用它补，缓存完全没有就直接用它。两处都没有返回 ``None``，
+        调用方记 ``skipped``（**不猜**）。
+
+        前缀匹配到的是另一个对象（GDB 容器 ↔ 成员）时，缓存只在工作区事实缺该
+        字段时补位：容器记录的 ``exists``/``kind`` 不能拿来代表成员（DAIR-500）。
+        """
+        cached = self._cached_record(check_path, facts)
+        fallback = workspace_fact(self.workspace, check_path)
+        if cached is None:
+            return fallback
+        if fallback is None:
+            return cached
+        if self._rel_norm(str(cached.get("path") or "")) == self._rel_norm(check_path):
+            # 同一对象：arcpy 量过的缓存更准，盖掉工作区事实。
+            merged = dict(fallback)
+            merged.update({key: value for key, value in cached.items() if value is not None})
+            return merged
+        # 前缀命中的是容器（``x.gdb``）↔ 成员的另一端，不是同一个对象：
+        # 以检查项自己路径上的工作区事实为准，容器记录只补它缺的字段。
+        # 否则容器的 ``kind``（GDB 目录的 dataType 是 ``Workspace``）会把成员判出的
+        # ``FeatureClass`` 盖掉，成员 check 永远 ``skipped: no cheap facts``（DAIR-500）。
+        merged = dict(cached)
+        merged.update({key: value for key, value in fallback.items() if value is not None})
+        return merged
+
+    def _check_keys_hitting(self, targets: set[str]) -> set[tuple[str, str, str]]:
+        """命中 ``targets`` 的检查项键 ``(path, req, type)``（含非廉价类型：留给 skipped 记账）。"""
+        keys: set[tuple[str, str, str]] = set()
+        if not targets:
+            return keys
+        for requirement in self.state.requirements:
+            for check in requirement.checks or []:
+                if not isinstance(check, dict):
+                    continue
+                check_path = str(check.get("path") or "").strip()
+                if check_path and self._path_hits_any(check_path, targets):
+                    keys.add((check_path, requirement.id, str(check.get("type") or "")))
+        return keys
+
+    def _cheap_check_keys_hitting(self, targets: set[str]) -> set[tuple[str, str, str]]:
+        """命中 ``targets`` 的**廉价**检查项键（挂起队列用；没算事实，只是记账）。"""
+        return {
+            key for key in self._check_keys_hitting(targets) if key[2] in self._CHEAP_CHECK_TYPES
+        }
+
+    def _note_skip(
+        self, skipped: list[dict[str, Any]], req_id: str, kind: str, reason: str
+    ) -> None:
+        """同一条 ``(req, type, reason)`` 的 skipped 只记一次（DAIR-462）。
+
+        事实永远不到的挂起项每轮验收都会被重新看一眼，但每轮都往 trace 里写一条
+        内容相同的 skipped 只是噪声；pending 保留继续等事实。
+        """
+        key = (req_id, kind, reason)
+        if key in self._reported_step_skips:
+            return
+        self._reported_step_skips.add(key)
+        skipped.append({"req": req_id, "type": kind, "reason": reason})
+
+    def _cached_structural_facts(self) -> dict[str, dict[str, Any]]:
+        """摊平 ``Verifier.structural_check`` 的缓存：工作区相对路径 → 最近一次事实。
+
+        只读缓存，绝不主动调 ``structural_check``（那是一次内核往返）。缓存键含
+        产物 mtime/size，后写入的条目更新，所以「后写覆盖先写」就是最新事实。
+        """
+        cache = getattr(self.verifier, "_structural_cache", None)
+        if not isinstance(cache, dict):
+            return {}
+        try:
+            entries = list(cache.values())
+        except Exception:
+            return {}
+        facts: dict[str, dict[str, Any]] = {}
+        for records in entries:
+            for record in records or []:
+                if not isinstance(record, dict):
+                    continue
+                path = str(record.get("path") or "").strip()
+                if path:
+                    facts[self._rel_norm(path)] = record
+        return facts
+
+    def _workspace_norm(self) -> str:
+        """工作区绝对路径的归一化形态（缓存：``resolve()`` 在 Windows 上约 1ms）。"""
+        cached = getattr(self, "_ws_norm_cache", None)
+        if cached is None:
+            try:
+                cached = str(self.workspace.resolve())
+            except Exception:
+                cached = str(self.workspace)
+            cached = cached.replace("\\", "/").rstrip("/").lower()
+            self._ws_norm_cache = cached
+        return cached
+
+    def _rel_norm(self, path: str) -> str:
+        """统一成「工作区相对、正斜杠、小写」的路径，供前缀匹配与事实查找。
+
+        只用字符串比较，**不碰文件系统**：``Path.resolve()`` 在 Windows 上每次
+        约 1ms（nt._getfinalpathname），每步跑十几个就是十几毫秒，比断言本身贵。
+        """
+        text = str(path or "").strip().replace("\\", "/")
+        if not text:
+            return ""
+        ws = self._workspace_norm()
+        lowered = text.lower()
+        if lowered == ws:
+            return ""
+        if lowered.startswith(ws + "/"):
+            text = text[len(ws) + 1 :]
+        return text.strip("/").lower()
+
+    def _path_hits_any(self, check_path: str, fresh: set[str]) -> bool:
+        """检查项的 ``path`` 与本步新增产物是否前缀匹配（两个方向都算）。"""
+        wanted = self._rel_norm(check_path)
+        if not wanted:
+            return False
+        for artifact in fresh:
+            got = self._rel_norm(artifact)
+            if not got:
+                continue
+            if got == wanted or got.startswith(wanted + "/") or wanted.startswith(got + "/"):
+                return True
+        return False
+
+    def _cached_record(self, check_path: str, facts: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        """按检查项路径找事实；``.gdb`` 内外互相指向时退一步按前缀找。"""
+        wanted = self._rel_norm(check_path)
+        if not wanted:
+            return None
+        record = facts.get(wanted)
+        if record is not None:
+            return record
+        for key, candidate in facts.items():
+            if key.startswith(wanted + "/") or wanted.startswith(key + "/"):
+                return candidate
+        return None
+
+    def _eval_cheap_check(
+        self, kind: str, check: dict[str, Any], record: dict[str, Any]
+    ) -> tuple[bool | None, str]:
+        """用一条已缓存的结构体检记录判一个廉价检查项。
+
+        返回 ``(None, "")`` = 事实不够、判不了（调用方记 skipped），**不许猜**。
+        ``count_equal`` 与 ``feature_count_equal`` 同口径（要素/行数相等）：代码里
+        没有叫 ``count_equal`` 的断言实现，只有配方断言 ``feature_count_equal``。
+        ``conservation.count_matches`` 取 ``expected``（任务声明的期望值）与
+        ``feature_count`` 比，与 ``assertions._count_matches`` 的语义一致。
+        """
+        expected = check.get("value", check.get("expected"))
+        exists = record.get("exists")
+        record_kind = str(record.get("kind") or "")
+        is_raster = record_kind == "RasterDataset" or "band_count" in record
+        is_vector = record_kind in {"FeatureClass", "ShapeFile", "Table"} or bool(record.get("geom_type"))
+        if kind in {"vector_exists", "raster_exists"}:
+            if exists is None:
+                return None, ""
+            if not exists:
+                return False, f"{check.get('path')} 不存在"
+            if kind == "raster_exists":
+                if is_raster:
+                    return True, ""
+                if is_vector:
+                    return False, f"{check.get('path')} 实际是 {record_kind or '矢量'}，不是栅格"
+                return None, ""
+            if is_vector:
+                return True, ""
+            if is_raster:
+                return False, f"{check.get('path')} 实际是栅格，不是矢量"
+            return None, ""
+        if kind == "crs_wkid":
+            wkid = record.get("wkid")
+            if wkid is None or expected is None:
+                return None, ""
+            try:
+                ok = int(wkid) == int(expected)
+            except (TypeError, ValueError):
+                return None, ""
+            return ok, f"wkid={wkid}，需求={expected}"
+        if kind in {"feature_count_equal", "count_equal", "conservation.count_matches"}:
+            count = record.get("feature_count")
+            if count is None or expected is None:
+                return None, ""
+            try:
+                ok = int(count) == int(expected)
+            except (TypeError, ValueError):
+                return None, ""
+            return ok, f"要素数={count}，需求={expected}"
+        if kind == "fields_present":
+            fields = record.get("fields")
+            if not isinstance(fields, list):
+                return None, ""
+            raw_required = expected if isinstance(expected, (list, tuple)) else [expected]
+            required = [str(item) for item in raw_required if item is not None]
+            if not required:
+                return None, ""
+            present = [str(item) for item in fields]
+            missing = [item for item in required if item not in present]
+            return not missing, f"缺字段 {missing}（现有 {len(present)} 个）"
+        return None, ""
 
     def _check_workspace_hygiene(self, observation: Observation) -> None:
         """根目录意外项 + output/ 下过程残留，都及时提醒。"""
@@ -749,9 +1465,21 @@ class AgentLoop:
                 return
 
     def _run_code_with_repair(self, action: Action) -> Observation:
+        # 整个 execute_code 调用（首次执行 + 所有修复重跑）共用一个墙钟预算：
+        # 超时是**这一步**的上限，不是每次执行的上限。否则 400s 的调用会被
+        # 修复循环重跑 3 次、变成 1019s（DAIR-470 真 run 实测）。
+        from .tools import effective_exec_timeout
+
+        budget = effective_exec_timeout(action.args, self.context, self.config.exec_timeout)
+        deadline = time.monotonic() + budget
         observation = self.registry.execute("execute_code", action.args, self.context)
         observation = self._enrich_failure(observation)
         if observation.ok or self.repairer is None:
+            return observation
+        if _is_wedged_kernel_timeout(observation):
+            # 内核挂死后修复循环只会把同一段代码再跑一遍（DAIR-472：566s 超时后又
+            # 耗 97s 修复，最后还是失败）。超时是「这步不能这么跑」，不是「代码写错」，
+            # 直接把失败交回主循环让模型换思路；repair 语义本身不变。
             return observation
 
         catalog_digest = self._focused_catalog_digest(str(action.args.get("code", "")))
@@ -768,9 +1496,10 @@ class AgentLoop:
                 observation=observation,
                 catalog_digest=catalog_digest,
                 recipes_digest=recipes_digest,
-                timeout=float(action.args.get("timeout_seconds", self.config.exec_timeout) or self.config.exec_timeout),
+                timeout=budget,
                 workspace=str(self.workspace),
                 on_attempt=_on_attempt,
+                deadline=deadline,
             )
         except Exception as exc:
             # 修复本身出错（最典型的是修复时模型网关断了）不能把整个 run 拖死：
@@ -1051,6 +1780,188 @@ class AgentLoop:
                 registered = 0
         return records, registered
 
+    def _recipe_contract(self) -> Any | None:
+        """配方规划用的数据契约（按需求清单缓存；拿不到就 None，不影响主流程）。"""
+        try:
+            from ..datacatalog.contract import build_contract
+
+            digest = self.state.requirements_digest() if self.state is not None else ""
+            if self._recipe_contract_cache is not None and self._recipe_contract_cache[0] == digest:
+                return self._recipe_contract_cache[1]
+            records, _ = self._plan_records()
+            contract = build_contract(
+                records,
+                self.workspace,
+                list(self.state.requirements) if self.state is not None else [],
+            )
+            self._recipe_contract_cache = (digest, contract)
+            return contract
+        except Exception as exc:  # pragma: no cover - 规划器不能拦住主流程
+            logger.warning("recipe contract failed: %s", exc)
+            return None
+
+    def _recipe_plan(self, goal: str) -> list[dict[str, Any]]:
+        """本任务的推荐配方链（纯规则、最多 3 条；出错返回空列表）。"""
+        if self.recipes is None:
+            return []
+        key = (str(goal or ""), self.state.requirements_digest() if self.state is not None else "")
+        if self._recipe_plan_cache is not None and self._recipe_plan_cache[0] == key:
+            return self._recipe_plan_cache[1]
+        try:
+            from ..recipes.planner import plan_recipes
+
+            plans = plan_recipes(key[0], self._recipe_contract(), self.recipes)
+        except Exception as exc:  # pragma: no cover - 规划器不能拦住主流程
+            logger.warning("recipe plan failed: %s", exc)
+            plans = []
+        self._recipe_plan_cache = (key, plans)
+        return plans
+
+    def _recipe_plan_section(self) -> str:
+        """系统提示里的「推荐配方链」段：没有候选就整段不出现。"""
+        try:
+            from ..ui.plan_card import recipe_lines
+
+            lines = recipe_lines(self._recipe_plan(str(getattr(self.state, "goal", "") or "")))
+        except Exception as exc:  # pragma: no cover - 防御性
+            logger.debug("recipe plan section failed: %s", exc)
+            return ""
+        if not lines:
+            return ""
+        return (
+            "## 推荐配方链（按任务目标匹配）\n"
+            + "\n".join(lines)
+            + "\n\n"
+        )
+
+    def _preflight_recipe(self, action: Action) -> Observation | None:
+        """执行前的配方预检（S6-A2）：命中就拦一次，不执行代码。
+
+        判据与事后埋点同一套（``recipes.planner.recipe_miss_candidates``：高分候选
+        ∩ 本步确实该用它 ∩ 产物类型一致）。命中且该 recipe 本 run 未提示过时返回
+        **ok=True** 的观察——这不是失败：不触发 repair、不记 ``step_verdict``、
+        不要求用户确认、不改任何工具 schema。同一 recipe 第二次提交直接返回 None
+        （调用方照常执行），所以代价上限是每个 recipe 多 1 轮。
+
+        默认已关（DAIR-512 决策 B）：做「执行前提示」实验时显式传
+        ``LoopConfig(recipe_preflight=True)``。
+        """
+        if not self.config.recipe_preflight:
+            return None
+        if self.recipes is None or self.state is None:
+            return None
+        try:
+            from ..recipes.planner import recipe_miss_candidates
+
+            plans = self._recipe_plan(str(self.state.goal or ""))
+            if not plans:
+                return None
+            description = str(action.args.get("description", "") or "")
+            candidates = recipe_miss_candidates(plans, description, self.recipes)
+            if not candidates:
+                return None
+            # 一步最多拦一条，且只看分数最高的那条（与事后埋点同一口径）：
+            # 否则一步命中两条候选时会连拦两轮，代价从「每步 1 轮」变成「每步 2 轮」。
+            recipe_id = candidates[0]
+            if recipe_id in self._recipe_hinted:
+                # 已经提示过（pre 或 post）：第二次提交直接执行。
+                return None
+            self._recipe_hinted.add(recipe_id)
+            scores = {str(item.get("recipe_id")): item.get("score") for item in plans}
+            score = scores.get(recipe_id)
+            if self.recorder is not None:
+                self.recorder.record(
+                    "recipe_hint",
+                    {
+                        "recipe_id": recipe_id,
+                        "score": score,
+                        "step": self.state.turn,
+                        "phase": "pre",
+                    },
+                )
+            return Observation(
+                ok=True,
+                summary=(
+                    f"代码未执行：这步有配方 `{recipe_id}` 可用（预检，同一 recipe 每 run 只拦一次）。"
+                    "先用 run_recipe；若确不用，重新提交同一段 execute_code 即直接执行。"
+                ),
+                hint=self._recipe_hint_text(recipe_id, score, phase="pre"),
+            )
+        except Exception as exc:  # pragma: no cover - 预检失败不能拦住主流程
+            logger.debug("recipe preflight failed: %s", exc)
+            return None
+
+    def _note_recipe_miss(self, action: Action, observation: Observation) -> None:
+        """execute_code 成功后记一条 ``recipe_miss``，并给模型提示一次（S6-A）。
+
+        「该用配方却写了代码」的判据在 ``recipes.planner.recipe_miss_candidates``：
+        规划里有高分候选、且**本步 description 确实落在该候选管的事上**才记。
+        只看规划分时「检查字段类型 / 核对坐标系 / 删临时层」全被记成 miss（DAIR-486
+        12 条里 8 条误报），采用率口径就不可信了。
+
+        S5 的结论是「推荐链进了上下文，没进推理」：原来这里只记账，模型下一步根本
+        不知道自己刚跳过了配方。所以再往 ``observation.hint`` 补一句话——但**同一
+        recipe 每 run 只补一次**（``_recipe_hinted``）。仍然不许改 ``observation.ok``、
+        不许中断、不许触发 repair（S3 的「建议不拦截」）。
+        """
+        if self.recipes is None or self.recorder is None or self.state is None:
+            return
+        try:
+            from ..recipes.planner import recipe_miss_candidates
+
+            plans = self._recipe_plan(str(self.state.goal or ""))
+            description = str(action.args.get("description", "") or "")
+            candidates = recipe_miss_candidates(plans, description, self.recipes)
+            if not candidates:
+                return
+            self.recorder.record(
+                "recipe_miss",
+                {
+                    "candidates": candidates,
+                    "description": description[:200],
+                },
+            )
+            scores = {str(item.get("recipe_id")): item.get("score") for item in plans}
+            # 一步最多提示一条，且只提示分数最高的那条；它已经提示过就不再叨叨
+            # （同一 recipe 重复 miss 时再贴第二条候选，等于把 hint 变成操作目录）。
+            recipe_id = candidates[0]
+            if recipe_id in self._recipe_hinted:
+                return
+            self._recipe_hinted.add(recipe_id)
+            score = scores.get(recipe_id)
+            observation.hint = (
+                (observation.hint + "\n") if observation.hint else ""
+            ) + self._recipe_hint_text(recipe_id, score)
+            self.recorder.record(
+                "recipe_hint",
+                {
+                    "recipe_id": recipe_id,
+                    "score": score,
+                    "step": self.state.turn,
+                    "phase": "post",
+                },
+            )
+        except Exception as exc:  # pragma: no cover - 埋点失败不能影响主流程
+            logger.debug("recipe_miss hook failed: %s", exc)
+
+    @staticmethod
+    def _recipe_hint_text(recipe_id: str, score: Any, *, phase: str = "post") -> str:
+        """一句提示（≤3 行）：有配方、怎么查参数、什么时候才该自写代码。
+
+        ``phase="pre"`` 是执行前拦下来的那一轮：必须说清「重新提交即直接执行」，
+        否则模型会以为被硬拦死、转去找别的路。
+        """
+        shown = f"{float(score):g}" if isinstance(score, (int, float)) else "—"
+        head = (
+            f"这步有配方 `{recipe_id}` 可用（score={shown}；参数见 list_recipes {recipe_id}）。"
+        )
+        if phase == "pre":
+            return head + (
+                f"先用 run_recipe {recipe_id}；若确不用，重新提交同一段 execute_code 即直接执行"
+                "（同一 recipe 每 run 只拦一次）。"
+            )
+        return head + "下次同类操作先用 run_recipe，失败两次再自写代码。"
+
     def _build_plan_card(self, goal: str, *,
                          requirements: list[Requirement] | None = None,
                          revisions: list[str] | None = None) -> Any:
@@ -1066,6 +1977,7 @@ class AgentLoop:
             revisions=revisions or [],
             compliance=self.config.plan_compliance,
             registered=registered or None,
+            recipe_plans=self._recipe_plan(goal),
         )
 
     def _revise_plan(
@@ -1260,6 +2172,11 @@ class AgentLoop:
             "例如 CreateFileGDB 的第一参数用输出目录，不要直接写到工作区根目录。\n"
             "1. **数据先行**：写任何代码前先用 catalog_query 确认真实字段名、几何类型、坐标系；禁止臆造字段名。\n"
             "2. **可见计划**：开始任务先用 update_tasklist 建立 3-8 条任务清单，之后每完成一步更新状态。\n"
+            "   **动手前先判断这步属于哪类操作**：投影/坐标系、缓冲、叠加、分区统计、"
+            "栅格重采样、空间统计、属性连接、拓扑修复。\n"
+            "   → 查下文「操作目录」里该类目有没有配方。\n"
+            "   → 有则先 run_recipe；配方执行失败 2 次以内不许改用 execute_code。\n"
+            "   → 确实没有该类配方，或连续 2 次失败，才用 execute_code，并在 description 里写明失败原因。\n"
             "3. **代码即行动**：具体 GIS 操作通过 execute_code 完成。代码失败时系统会自动修复；你应关注错误是否属于需求理解偏差。\n"
             "4. **投影正确**：距离/面积/密度分析必须先投影到合适的投影坐标系（全国用 Albers，局部用高斯-克吕格/UTM）；仅展示可用 Web Mercator。\n"
             "5. **制图完整**：专题图必须包含图名、图例、比例尺、指北针，并确保地图框已绑定数据图层。"
@@ -1296,7 +2213,8 @@ class AgentLoop:
             "- **坑要记下**：踩到的工具/API/数据坑写进 finish 说明，系统会记入项目日志供后续任务使用。\n\n"
             f"## 数据目录摘要\n{self._catalog_digest()}\n\n"
             f"## 需求清单\n{self.state.requirements_digest() or '（由你从用户需求中提炼，并用 update_tasklist 呈现）'}\n\n"
-            f"## 操作目录（可用配方，共 {len(self.recipes.all()) if self.recipes is not None else 0} 个；"
+            + self._recipe_plan_section()
+            + f"## 操作目录（可用配方，共 {len(self.recipes.all()) if self.recipes is not None else 0} 个；"
             "优先用配方，配方不适用再用 execute_code）\n"
             f"{self._recipe_catalog()}"
             + self._skills_section()

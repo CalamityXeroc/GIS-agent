@@ -497,10 +497,32 @@ class Verifier:
             return {"pass": True, "per_requirement": [], "missing": [], "note": f"llm error: {exc}"}
         if not isinstance(parsed, dict):
             return {"pass": True, "per_requirement": [], "missing": [], "note": "unparseable llm verdict"}
-        parsed.setdefault("pass", False)
         parsed.setdefault("per_requirement", [])
         parsed.setdefault("missing", [])
         parsed.setdefault("repair_hint", "")
+        # 模型自报的 ``pass`` 只当参考，不放行判据：它常因一条 PARTIAL 就写
+        # ``pass:false``，而真正的否决判据（``verify()`` 里的 ``failed_reqs``）
+        # 只认 FAIL。照抄自报值等于让模型用一条本来不拦交付的理由把整单否掉
+        # （「跑完了却被自己误判否决」，DAIR-437）。按逐条结论重算。
+        model_pass = bool(parsed.get("pass", False))
+        failed = [
+            item
+            for item in (parsed.get("per_requirement") or [])
+            if isinstance(item, dict) and str(item.get("status", "")).upper() == "FAIL"
+        ]
+        # 逐条结论为空时退回模型自报值（fail-closed）：模型写 ``pass:false`` 却
+        # 没给任何 per_requirement 的回复，重算公式会算成 True 直接放行，等于把
+        # 否决权交给「什么都没说」。没结论就认模型自己的判断（DAIR-441）。
+        parsed["pass"] = (not failed) if parsed["per_requirement"] else model_pass
+        #: 模型自报值留作观测信号：与重算值不一致说明模型的判定口径在漂。
+        parsed["model_pass"] = model_pass
+        if model_pass != parsed["pass"]:
+            logger.warning(
+                "语义验收模型自报 pass=%s，逐条结论有 %d 条 FAIL，按逐条结论记 pass=%s",
+                model_pass,
+                len(failed),
+                parsed["pass"],
+            )
         self._semantic_cache[cache_key] = dict(parsed)
         while len(self._semantic_cache) > 8:  # 一个 run 里产物变几次，够用
             self._semantic_cache.pop(next(iter(self._semantic_cache)))

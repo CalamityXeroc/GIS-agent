@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import unicodedata
@@ -30,11 +31,15 @@ from typing import Any, Callable, Iterable, Sequence
 from .console_env import interactive_terminal as _console_interactive_terminal
 from .console_env import stdin_is_tty, stdout_is_tty  # 单一实现，原样转出去（见 __all__）
 
+logger = logging.getLogger(__name__)
+
 #: 默认合规提示（明确写"未判定"，避免让人误以为已经过审）。
 COMPLIANCE_DEFAULT = "未送审，仅内部使用（不做合规判定）"
 
-#: 5 行的固定标签。顺序就是给人读的顺序：干什么 → 用什么 → 出什么 → 怎么验 → 合规。
-_ROW_LABELS = ("做什么", "用什么", "输出", "怎么验", "合规")
+#: 固定标签（顺序就是给人读的顺序：干什么 → 用什么 → 出什么 → 怎么验 → 合规）。
+#: 「参数」是条件行（有参数才出现，排在「怎么验」之后），列在这里是为了算标签列宽。
+#: 「推荐配方」也是条件行（没有候选整段不出现，排在「参数」之后）。
+_ROW_LABELS = ("做什么", "用什么", "输出", "怎么验", "参数", "推荐配方", "合规")
 
 #: 会被当成"产出"的路径后缀：任务描述里写了这些名字，就说明要落盘。
 _OUTPUT_EXTS = (
@@ -60,6 +65,9 @@ _VALUE_WIDTH = 56
 
 #: 每行最多列几条（多了一屏放不下，也没人看）。
 _MAX_ITEMS = 4
+
+#: 「参数」页最多列几条（数据集 × 参数，多了会把卡撑长）。
+_MAX_PARAMS = 3
 
 #: 路径分词的分隔符：空白与中英文标点（“output/a.gdb，output/b.gdb” 要拆开）
 _TOKEN_SPLIT = re.compile(r"[\s，,;；、。]+")
@@ -140,6 +148,10 @@ class PlanCard:
     revisions: list[str] = field(default_factory=list)
     #: 数据行拿不到数据时的说明（没对上任务描述时提示"执行时再确认"）
     data_note: str = ""
+    #: 参数页（坐标系 / 格网 / 字段宽度）：有参数才显示，只展示不判定。
+    params: list[str] = field(default_factory=list)
+    #: 推荐配方链（S5-A）：最多 3 行，没有候选时为空、整段不显示。
+    recipe_lines: list[str] = field(default_factory=list)
 
     # -------------------------------------------------------------- 渲染
     def rows(self) -> list[tuple[str, str]]:
@@ -163,20 +175,31 @@ class PlanCard:
 
         checks = " / ".join(self.checks[:3]) if self.checks else "按需求清单逐条核对"
 
-        return [
+        rows = [
             ("做什么", doing),
             ("用什么", data),
             ("输出", outputs),
             ("怎么验", checks),
-            ("合规", self.compliance or COMPLIANCE_DEFAULT),
         ]
+        # 参数页：**没有参数就不显示**（空行会把卡撑长）；只展示，判定在写前守卫。
+        # 条数已由 ``param_rows`` 限过（末行是「…另有 N 个数据集」），这里不能再截，
+        # 否则 render() 少了那一行、to_dict() 却有——两个入口看到的参数页不一致。
+        for index, item in enumerate(self.params):
+            rows.append(("参数" if index == 0 else "", item))
+        # 推荐配方链：**没有候选就不显示**（不印「无推荐」这种噪声）。
+        for index, item in enumerate(self.recipe_lines):
+            rows.append(("推荐配方" if index == 0 else "", item))
+        rows.append(("合规", self.compliance or COMPLIANCE_DEFAULT))
+        return rows
 
     def render(self, *, interactive: bool = False) -> str:
         """画成带框的文本块（直接 print 就是计划卡）。"""
         body: list[str] = []
         label_width = max(display_width(f"{label}：") for label in _ROW_LABELS)
         for label, value in self.rows():
-            head = f"{label}：" + " " * (label_width - display_width(f"{label}："))
+            head = " " * label_width if not label else (
+                f"{label}：" + " " * (label_width - display_width(f"{label}："))
+            )
             for i, chunk in enumerate(_wrap(_flat(value), _VALUE_WIDTH)):
                 body.append(("│ " + (head if i == 0 else " " * label_width) + chunk).rstrip())
 
@@ -194,6 +217,8 @@ class PlanCard:
             "data": list(self.data),
             "outputs": list(self.outputs),
             "checks": list(self.checks),
+            "params": list(self.params),
+            "recipes": list(self.recipe_lines),
             "compliance": self.compliance,
             "registered": self.registered,
             "data_guess": self.data_guess,
@@ -323,6 +348,62 @@ def _pick_checks(requirements: Sequence[Any]) -> list[str]:
     return [_cut(c, 34) for c in checks[:3]]
 
 
+def _pick_params(
+    requirements: Sequence[Any],
+    records: Sequence[Any],
+    picked: Sequence[str],
+    *,
+    workspace: str | Path | None = None,
+) -> list[str]:
+    """「参数」页：只列本次要用的数据集的参数（catalog 元数据 + 需求声明）。
+
+    只做展示，判定在 ``engine/tools.py::_contract_guard``——卡片说错不会拦住
+    流程，守卫误报才会。所以这里任何异常都退回空列表。
+    """
+    try:
+        from ..datacatalog.contract import build_contract
+
+        contract = build_contract(records, workspace, requirements)
+        if picked:
+            contract = contract.only(picked)
+        return contract.param_rows(limit=_MAX_PARAMS)
+    except Exception as exc:  # pragma: no cover - 参数页不影响主流程
+        logger.debug("plan card params failed: %s", exc)
+        return []
+
+
+def recipe_lines(plans: Sequence[dict[str, Any]] | None) -> list[str]:
+    """把 ``recipes.planner.plan_recipes`` 的结果渲染成计划卡/系统提示共用的行。
+
+    形如 ``r1 用 buffer_dissolve（命中「缓冲区」；params: input_path, distance）→ 预计产物 output/x.gdb``。
+    最多 3 行；没有候选返回空列表（调用方整段不显示）。
+    """
+    lines: list[str] = []
+    for index, plan in enumerate(list(plans or [])[:3], 1):
+        recipe_id = str((plan or {}).get("recipe_id") or "").strip()
+        if not recipe_id:
+            continue
+        bits: list[str] = []
+        why = _flat(plan.get("why") or "")
+        if why:
+            bits.append(why)
+        params = ", ".join(str(name) for name in (plan.get("params") or {}))
+        if params:
+            bits.append(f"params: {params}")
+        missing = [str(name) for name in (plan.get("missing_params") or [])]
+        if missing:
+            bits.append(f"缺 {', '.join(missing)}")
+        line = f"r{index} 用 {recipe_id}"
+        detail = "；".join(part for part in bits if part)
+        if detail:
+            line += f"（{detail}）"
+        expected = _flat(plan.get("expected") or "")
+        if expected:
+            line += f" → 预计产物 {expected}"
+        lines.append(line)
+    return lines
+
+
 def build_plan_card(
     goal: str,
     requirements: Sequence[Any] = (),
@@ -332,11 +413,14 @@ def build_plan_card(
     revisions: Sequence[str] = (),
     compliance: str = COMPLIANCE_DEFAULT,
     registered: int | None = None,
+    recipe_plans: Sequence[dict[str, Any]] | None = None,
 ) -> PlanCard:
     """由任务目标 + 需求清单 + 数据目录记录生成计划卡（纯确定性）。
 
     ``registered``：数据目录里总共登记了多少个（拿 ``catalog.counts()`` 的合计，
     比“本次列出来的条数”准——列表是有 limit 的，写错就是在骗人）。
+    ``recipe_plans``：``plan_recipes`` 的结果（S5-A）；由引擎算好传进来，
+    计划卡与系统提示看到的是同一份推荐链。
     """
     rows = list(records or [])
     haystack = _keywords_text(goal, requirements)
@@ -351,6 +435,8 @@ def build_plan_card(
         registered=len(rows) if registered is None else max(int(registered), len(rows)),
         data_guess=guessed,
         revisions=[_flat(r) for r in revisions if _flat(r)],
+        params=_pick_params(requirements, rows, data, workspace=workspace),
+        recipe_lines=recipe_lines(recipe_plans),
     )
     if not data and rows:
         card.data_note = f"数据目录已登记 {len(rows)} 个数据集，但没对上任务描述，执行时先确认"
@@ -547,6 +633,7 @@ __all__ = [
     "can_ask",
     "display_width",
     "parse_decision",
+    "recipe_lines",
     "stdin_is_tty",
     "stdout_is_tty",
 ]

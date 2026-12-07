@@ -375,7 +375,7 @@ class CatalogScanService:
             # 抢过去会让「首图」白等一整轮建索引（DAIR-393 实测 15.8 s）。
             from ..web import preview_api as _preview_api
 
-            if time.time() - _preview_api.last_preview_at() < INDEX_WARM_IDLE_S:
+            if time.time() - _preview_api.last_preview_at(self.workspace) < INDEX_WARM_IDLE_S:
                 logger.debug("视口索引预热让路：最近有预览请求")
                 break
             try:

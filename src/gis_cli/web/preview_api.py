@@ -137,12 +137,17 @@ _transformers: dict[int, "Transformer"] = {}
 #: 数据目录扫描的后台线程会用同一个内核预热包络索引（`catalog_scan._warm_indexes`），
 #: 内核是串行执行的——用户刚开服务就点开图层时，预览会排在「建索引」后面白等
 #: 十几秒（DAIR-393 真机复现：首图 15.8 s）。预热看这个时间戳避让。
-_LAST_PREVIEW_AT = 0.0
+_LAST_PREVIEW_AT: dict[str, float] = {}
 
 
-def last_preview_at() -> float:
-    """最近一次预览活动的墙钟时间（0 = 还没预览过）。"""
-    return _LAST_PREVIEW_AT
+def last_preview_at(workspace: str | Path) -> float:
+    """该工作区最近一次预览活动的墙钟时间（0 = 还没预览过）。
+
+    **按工作区分开记**：全局一个时间戳会让「A 工作区刚预览过」压住「B 工作区
+    的索引预热」（同一进程里跑多工作区/多用例时就是这样，实测跨文件跑测试时
+    4 个预热用例全红）。生产里一个进程只服务一个工作区，分开记也只会更准。
+    """
+    return _LAST_PREVIEW_AT.get(str(Path(workspace).resolve()), 0.0)
 
 
 def _transformer_for(wkid: int) -> "Transformer":
@@ -1116,9 +1121,8 @@ def preview_layer(
     读取预算按要素数自适应（:func:`_read_timeout`）；真超时先降级读一部分
     （``truncated`` + ``degraded`` 告知），降级也超时才 422。
     """
-    global _LAST_PREVIEW_AT
-    _LAST_PREVIEW_AT = time.time()
     ws = Path(workspace).resolve()
+    _LAST_PREVIEW_AT[str(ws)] = time.time()
     resolved = _resolve_target(ws, path)
     view_bbox = _parse_bbox(bbox)
     started = time.perf_counter()

@@ -130,15 +130,25 @@ def stamp_unit_label(
     box_mm: tuple[float, float, float, float],
     page_height_mm: float,
     dpi: float,
+    page_width_mm: float = 0.0,
     font_name: str = "宋体",
     size_pt: float = 8.0,
     color: str = "#000000",
-    reserve_mm: float = 22.0,
+    label_band_mm: tuple[float, float] = (2.9, 5.4),
+    page_margin_mm: float = 3.0,
 ) -> dict:
-    """把比例尺右端的单位标签换成中文（ArcGIS 的 units/unitLabel 在 API 上改不动）。
+    """把比例尺的单位标签换成中文（ArcGIS 的 units/unitLabel 在 API 上改不动）。
 
-    ``box_mm`` 为比例尺元素框 ``(x, y, w, h)``（y 以页面左下角为原点）。
-    只清掉右端 ``reserve_mm`` 宽的区域再画文字，避免碰到黑白条。
+    ``box_mm`` 为比例尺元素框 ``(x, y, w, h)``（y 以页面左下角为原点），必须是 ArcGIS
+    **实际生效**的元素框（回读值），不能用请求值：ArcGIS 会把过宽的请求夹到上限，
+    拿请求值算清除区就会与原生标签错位。
+
+    为什么按「横条带」清：实测两次导出（DAIR-478 / DAIR-479 的 aprx）里，原生单位标签
+    （``Kilometers``）都画在**条上沿的一行**——黑白条本身占元素底部约 2.3mm，单位标签在
+    它上面约 1mm 高的一条带里，刻度数字又是再上面一行。以前按「元素右端 22mm × 整个元素
+    高度」清：宽度一错位就把 ``Kilometers`` 切成 ``Kilom``（DAIR-479 交付图实测），还会
+    顺带擦掉最后一个刻度数字。现在整条标签带横清到页面安全边距，再用中文字号自适应右对齐
+    画回同一条带里——清除区与绘制区是同一条带，不会再切字，也不会碰条和刻度数字。
     """
     try:
         from PIL import Image, ImageDraw, ImageFont  # type: ignore
@@ -151,24 +161,52 @@ def stamp_unit_label(
     if not font_file:
         return {"ok": False, "detail": "找不到可用中文字体"}
     mm_to_px = float(dpi) / 25.4
+    x, y, w, h = (float(v) for v in box_mm)
+    if w <= 0 or h <= 0:
+        return {"ok": False, "detail": "比例尺元素框为空，无法定位单位标签"}
+    # 标签带（元素坐标系，向上为正）：夹在元素框内，至少留 1mm 高
+    band_low = float(label_band_mm[0])
+    band_high = float(label_band_mm[1])
+    band0 = min(max(y + band_low, y), y + h)
+    band1 = min(max(y + band_high, band0 + 1.0), y + h)
+    # 清除区：从元素左端 0.5mm 起横清到元素右端 +3mm，且不得越过页面安全边距
+    left_mm = x + 0.5
+    right_mm = x + w + 3.0
+    if page_width_mm and page_width_mm > 0:
+        right_mm = min(right_mm, float(page_width_mm) - float(page_margin_mm))
+    right_mm = max(right_mm, left_mm + 5.0)
+    available_mm = right_mm - left_mm - 1.0
     size_px = max(6, int(round(float(size_pt) * mm_to_px / (72.0 / 25.4))))
     font = ImageFont.truetype(font_file, size_px)
-    x, y, w, h = (float(v) for v in box_mm)
-    right = (x + w) * mm_to_px
-    left = max(x * mm_to_px, right - reserve_mm * mm_to_px)
-    top = (float(page_height_mm) - (y + h)) * mm_to_px
-    bottom = (float(page_height_mm) - y) * mm_to_px
     with Image.open(target) as img:
         canvas = img.convert("RGB")
     draw = ImageDraw.Draw(canvas)
-    draw.rectangle([left, top, right, bottom], fill="#FFFFFF")
-    bbox = draw.textbbox((0, 0), text, font=font)
-    draw.text(
-        (left + 1.0, (top + bottom) / 2.0 - (bbox[3] - bbox[1]) / 2.0 - bbox[1]),
-        text, font=font, fill=color,
+    # 字号自适应：中文单位标签再宽也不许超出清除区（否则又会被切）
+    text = str(text or "").strip()
+    while True:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        text_mm = (bbox[2] - bbox[0]) / mm_to_px
+        if text_mm <= available_mm or size_px <= 6:
+            break
+        size_px -= 1
+        font = ImageFont.truetype(font_file, size_px)
+    draw.rectangle(
+        [left_mm * mm_to_px, (float(page_height_mm) - band1) * mm_to_px,
+         right_mm * mm_to_px, (float(page_height_mm) - band0) * mm_to_px],
+        fill="#FFFFFF",
     )
+    # 右对齐到清除区右端（原生标签就贴在条的右端），垂直居中于标签带
+    draw_x = right_mm * mm_to_px - 1.0 * mm_to_px - (bbox[2] - bbox[0]) - bbox[0]
+    band_mid = (band0 + band1) / 2.0
+    draw_y = (float(page_height_mm) - band_mid) * mm_to_px - (bbox[3] - bbox[1]) / 2.0 - bbox[1]
+    draw.text((draw_x, draw_y), text, font=font, fill=color)
     canvas.save(target, quality=95)
-    return {"ok": True, "font": os.path.basename(font_file), "text": text}
+    return {
+        "ok": True, "font": os.path.basename(font_file), "text": text, "size_px": size_px,
+        "band_mm": [round(band0, 2), round(band1, 2)],
+        "cleared_mm": [round(left_mm, 2), round(right_mm, 2)],
+        "text_width_mm": round((bbox[2] - bbox[0]) / mm_to_px, 1),
+    }
 
 
 def stamp_legend(

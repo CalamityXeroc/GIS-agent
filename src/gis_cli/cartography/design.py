@@ -173,7 +173,11 @@ def design_layout(
     extent = facts.get("extent") or {}
     occupancy = facts.get("corner_usage") or {}
 
+    overrides = dict(intent.get("overrides") or {})
     legend_needed, legend_reason = _legend_needed(facts, intent, renderer)
+    # 图例开关必须在**排版之前**定下来：needed=False 时求解器不算图例框（x/y/w/h 全 0），
+    # 等 spec 算完再 override 打开就会拿 0×0 矩形造多边形（DAIR-480）。
+    legend_needed, legend_reason = _consume_legend_overrides(legend_needed, legend_reason, overrides)
     legend = _plan_legend(facts, intent, profile, renderer, legend_needed, legend_reason, occupancy, hints, decisions)
 
     geometry = _solve_geometry(page, profile, title_text, legend, occupancy, decisions, hints)
@@ -193,7 +197,8 @@ def design_layout(
         "title": {**title_box, "text": title_text},
         "map_frame": geometry["map_frame"],
         "legend": {**legend, **geometry["legend_box"]},
-        "scale_bar": {**scale_bar, **geometry["scale_bar_box"]},
+        "scale_bar": {**scale_bar, **{**geometry["scale_bar_box"],
+                                        "visible": bool(scale_bar.get("visible", True))}},
         "north_arrow": {**north_arrow, **geometry["north_arrow_box"]},
         "renderer": renderer,
         "labels": labels,
@@ -205,7 +210,7 @@ def design_layout(
         "decisions": decisions,
     }
     spec["design_note"] = _design_note(spec)
-    return _apply_overrides(spec, intent.get("overrides") or {})
+    return _apply_overrides(spec, overrides)
 
 
 # ------------------------------------------------------------------ 纸张朝向
@@ -596,9 +601,16 @@ def _legend_needed(
     facts: dict[str, Any], intent: dict[str, Any], renderer: dict[str, Any]
 ) -> tuple[bool, str]:
     mode = renderer.get("mode")
+    layer_count = len([path for path in (renderer.get("layer_paths") or []) if path])
     if mode == "raster_stretch":
         return True, "栅格拉伸渲染必须给出色带图例（标注数值范围）"
     if mode == "single":
+        # mode=single 只是“不做分类渲染”，不等于图上只有一种符号：本次叠加了多个图层时
+        # 各图层符号不同，没有图例读者分不清（DAIR-480 的 4a2 实测：3 个图层判“单一符号”，
+        # 交付图只能由模型用 PIL 手绘图例）。
+        if layer_count > 1:
+            return True, (f"mode=single 但本次叠加了 {layer_count} 个图层（各图层符号不同），"
+                          "按多图层口径需要图例说明")
         return False, "图层为单一符号，图上无需图例（参考图惯例：服务圈单一符号图不放图例）"
     if mode == "graduated":
         return True, "分级设色必须给出图例，否则读者无法解读颜色"
@@ -610,6 +622,38 @@ def _legend_needed(
     if mode == "multi_layer":
         return True, "多图层叠加需要用图例说明各图层符号"
     return False, "无需图例"
+
+
+def _as_bool(value: Any) -> bool:
+    """override 值转布尔（JSON 里可能是 "true"/"0" 这类字符串）。"""
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+def _consume_legend_overrides(
+    needed: bool, reason: str, overrides: dict[str, Any]
+) -> tuple[bool, str]:
+    """在排版**之前**消化 ``legend.needed`` / ``legend.visible``，并给出最终口径。
+
+    ``needed=False`` 时 :func:`_solve_geometry` 不计算图例框（x/y/w/h 全 0）。以前这两个键
+    只在 spec 算完之后由 :func:`_apply_overrides` 改写，于是渲染层拿全 0 的矩形造多边形，
+    arcpy 报「几何必须为有效的几何对象」，``create_map`` 整图失败（DAIR-480 实测两次）。
+    提前消化后，图例框会按正常流程（尺寸估算 + 角位/图框外）补算；这两个键也因此不再
+    出现在 ``ignored_overrides`` 里——它们是真的生效了。
+    """
+    forced = overrides.pop("legend.needed", None)
+    visible = overrides.pop("legend.visible", None)
+    if forced is None:
+        forced = visible
+    if forced is None:
+        return needed, reason
+    wanted = _as_bool(forced)
+    if wanted == needed:
+        return needed, reason
+    if wanted:
+        return True, "调用方用 overrides 强制打开图例（已按正常流程补算图例框）"
+    return False, "调用方用 overrides 强制关闭图例"
 
 
 def _estimate_legend_size(
@@ -917,7 +961,10 @@ def _design_note(spec: dict[str, Any]) -> str:
         bits.append(f"图例{spec['legend'].get('corner')}")
     else:
         bits.append("不放图例")
-    bits.append(f"比例尺 {spec['scale_bar']['length_m']:g}m/{spec['scale_bar']['unit_label']}")
+    if spec["scale_bar"].get("visible", True):
+        bits.append(f"比例尺 {spec['scale_bar']['length_m']:g}m/{spec['scale_bar']['unit_label']}")
+    else:
+        bits.append("不放比例尺")
     if spec["north_arrow"].get("needed"):
         bits.append("指北针")
     return "｜".join(bits)
@@ -1001,6 +1048,11 @@ def suggest_fixes(checks: list[dict[str, Any]]) -> dict[str, Any]:
             if shorter:
                 hints["scale_bar_length_m"] = float(shorter)
         elif name == "scale_bar_not_round":
+            # 刻度取整只能靠「每格地面长度 + 段数 + 对应元素宽」一起改；单改元素宽修不出来，
+            # 旧公式按元素宽线性反算还算出过 -34822.1mm 这种负数（DAIR-477）。
+            length_hint = check.get("suggest_length_m")
+            if length_hint:
+                hints["scale_bar_length_m"] = float(length_hint)
             width_hint = check.get("suggest_element_width_mm")
             if width_hint:
                 hints["scale_bar_element_width_mm"] = float(width_hint)

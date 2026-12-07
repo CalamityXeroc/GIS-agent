@@ -94,6 +94,13 @@ def _split_result(stdout: str) -> tuple[Any, str]:
         return payload, head + tail
 
 
+def _kernel_pid(km: Any) -> Any:
+    """内核子进程的 pid（拿不到就返回 ``?``）——只用于日志，不参与判定。"""
+    provisioner = getattr(km, "provisioner", None)
+    process = getattr(provisioner, "process", None)
+    return getattr(process, "pid", None) or getattr(provisioner, "pid", None) or "?"
+
+
 _PRELUDE = f'''
 import builtins as _bi
 import os as _os
@@ -207,6 +214,11 @@ class ArcpyKernel:
         self.startup_timeout = startup_timeout
         self.workspace = workspace
         self.watchdog_grace = watchdog_grace
+        #: 软中断之后再给内核多少秒回到 idle（超时总开销的一部分）
+        self.interrupt_grace = 15.0
+        #: 硬杀内核进程的上限：``shutdown_kernel(now=True)`` 在进程卡死时自己也会卡住，
+        #: 不封顶就把调用方给的超时预算又撑破一次（DAIR-470）
+        self.hard_kill_timeout = 10.0
         self._km: Any = None
         self._kc: Any = None
         #: 内核子进程 stdout/stderr 的落点（见 :meth:`_child_stream_kwargs`）
@@ -475,11 +487,43 @@ class ArcpyKernel:
             except Exception as exc:
                 logger.warning("kernel hard kill failed: %s", exc)
 
+    def _hard_kill_bounded(self, km: Any) -> bool:
+        """硬杀内核进程，**带时间上限**，并回报进程是否确已结束。
+
+        为什么要封顶：``shutdown_kernel(now=True)`` 内部要等进程退出
+        （jupyter_client 等 5s 后还要 ``provisioner.wait()``），进程卡在原生调用里时
+        这一步自己也会卡住 —— 那就把调用方给的超时预算又撑破一次。扔进守护线程
+        封顶，超时就认“没杀干净”，让 ``KernelTimeout`` 照常返回（DAIR-470）。
+        """
+        done = threading.Event()
+
+        def _kill() -> None:
+            try:
+                self._hard_kill(km)
+            finally:
+                done.set()
+
+        threading.Thread(target=_kill, daemon=True, name="kernel-hard-kill").start()
+        limit = float(getattr(self, "hard_kill_timeout", 10.0))
+        if not done.wait(limit):
+            logger.warning(
+                "kernel hard kill did not return within %ss; process may still be running", limit
+            )
+            return False
+        try:
+            alive = bool(km.is_alive())
+        except Exception:
+            alive = False
+        if alive:
+            logger.warning("kernel still alive after hard kill (pid=%s)", _kernel_pid(km))
+        return not alive
+
     def _destroy_kernel(self) -> None:
         """Hard-stop the kernel process (used when soft interrupt fails)."""
         km = self._km
+        dead = True
         if km is not None:
-            self._hard_kill(km)
+            dead = self._hard_kill_bounded(km)
         try:
             if self._kc is not None:
                 self._kc.stop_channels()
@@ -490,7 +534,12 @@ class ArcpyKernel:
         self._km = None
         self._kc = None
         self._started = False
-        logger.warning("kernel process destroyed (wedged); will restart on next use")
+        if dead:
+            logger.warning("kernel process destroyed (wedged); will restart on next use")
+        else:
+            logger.warning(
+                "kernel process may still be alive after hard kill; will restart on next use"
+            )
 
     # ------------------------------------------------------------- execution
     def execute(
@@ -617,10 +666,14 @@ class ArcpyKernel:
                     if not interrupted:
                         interrupted = True
                         self.interrupt()
-                        deadline = time.time() + 15.0  # grace period after interrupt
+                        grace = float(getattr(self, "interrupt_grace", 15.0))
+                        deadline = time.time() + grace  # grace period after interrupt
                         continue
                     self._destroy_kernel()
-                    raise KernelTimeout(f"Execution exceeded {timeout}s and did not stop after interrupt")
+                    raise KernelTimeout(
+                        f"Execution exceeded {timeout}s and did not stop after interrupt; "
+                        "kernel process killed"
+                    )
                 try:
                     msg = self._kc.get_iopub_msg(timeout=min(remaining, 1.0))
                 except Exception:

@@ -204,3 +204,34 @@ ds_*.json
 web/spike/node_modules/
 web/spike/dist/
 web/spike/shots/
+
+# ----------------------
+# DAIR-493：基准报告目录只入库「结论 + 证据」，运行时副本 / 原始响应不入库
+# ----------------------
+# 报告里为复现保存的工作区输入副本（dair368，约 11MB，与 benchmark 输入同源）
+benchmark/reports/dair368_20261122/ws/
+# 报告里为核对 token 用量保存的原始模型响应（dair367 约 15MB、dair376 约 13MB；结论已在 results.json / report.md）
+benchmark/reports/dair367_20261123/responses/
+benchmark/reports/dair376_20261123/responses/
+# 源泄漏审计里保存的源码副本（内容即 src/ 的副本；结论在 README.md + git_diff_src.patch）
+# 用通配匹配所有审计批次：按时间戳逐条枚举会每来一次审计就再脏一次（DAIR-503）。
+# 只忽略现场副本目录，README.md / findings.json / git_diff_src.patch 照常入库。
+benchmark/reports/src_escape_*/*/modified/
+benchmark/reports/src_escape_*/*/added/
+
+# ----------------------
+# DAIR-493：历史排查遗留的临时目录（里面的挣扎脚本 / commit 草稿不入库）
+# ----------------------
+.tmp_dair386/
+.tmp_dair390/
+.tmp_dair395/
+.tmp_dair398/
+.tmp_dair400/
+# 本单清理前的 git status 证据快照（不入库）
+.tmp_cleanup_before.txt
+
+# pi 评审工具的本地产物（含 Multica 附件下载地址与评审中间态，不入库）
+.pi_review_delivery.json
+
+# 终端会话转录样例（含 ANSI 转义，非交付物；DAIR-493 清理时确认）
+运行示例.txt

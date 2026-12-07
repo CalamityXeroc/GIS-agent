@@ -229,7 +229,6 @@ _RULES: list[tuple[str, list[str], str, str]] = [
         [
             r"ArcGISProject",
             r"aprx[\s\S]{0,40}(挂起|hang|超时)",
-            r"Execution exceeded.*did not stop",
         ],
         "在持久内核里打开 .aprx 会挂死",
         "实测在持久内核里用 `mp.ArcGISProject` 打开工程（尤其第二次）会挂住且中断无效。"
@@ -237,11 +236,38 @@ _RULES: list[tuple[str, list[str], str, str]] = [
         "或在独立进程跑 `scripts/verify_map_aprx.py`；agent 交付前只需确认图片与工程文件已生成。",
     ),
     (
+        "kernel-wedged",
+        [
+            r"did not stop after interrupt",
+            r"kernel process destroyed \(wedged\)",
+        ],
+        "内核执行超时且中断无效（内核已被硬杀重启）",
+        "这一段卡在无法中断的原生调用里，内核进程已被销毁，下一次执行会自动重启（首步多花 10~20s）。"
+        "**不要原样重跑同一段**：拆小范围/分块、减少一次处理的要素数，或换不需要整库遍历的接口；"
+        "`CalculateStatistics` / `GetRasterProperties` 这类看似轻的调用在大或损坏的栅格上也会挂死。",
+    ),
+    (
         "kernel-timeout",
         [r"KernelTimeout", r"执行超时", r"timeout after"],
         "内核执行超时",
         "拆分步骤：把大范围运算按街区/分块拆成多次执行；或减少迭代（用游标批量代替逐要素循环）；"
         "确需长任务时在 execute_code 提高 timeout_seconds。",
+    ),
+    (
+        "ann-result-not-table",
+        [
+            r'OSError.*["“]\s*-?\d+\.\d+\s*["”]\s*不存在',
+            r"AverageNearestNeighbor\(\) takes from 0 to 4 positional",
+            r"000800.*GENERATE_REPORT",
+        ],
+        "AverageNearestNeighbor 的 getOutput(0) 不是报表表路径",
+        "实测（Pro 3.7，DAIR-506 真 run）：`arcpy.stats.AverageNearestNeighbor(fc,'EUCLIDEAN_DISTANCE','NO_REPORT')` "
+        "返回 Result，`getOutput(0)` 是 **NN_RATIO 数值**（如 0.520314），不是表/报表路径；"
+        "喂给 ListFields/SearchCursor 会报 OSError “0.520314”不存在。按 getOutput(1..4) 猜 obs/exp/Z/P "
+        "会**静默错位**（R=0.0、Z=1338、P=955），断言查不出来。"
+        "要数值：`r.getMessages()` 正则取 平均观测距离/预期平均距离/最邻近比率/z 得分/p 值；"
+        "要表：显式 `Generate_Report='GENERATE_REPORT'` 再读输出表。位置参数最多 4 个"
+        "（输入、距离方法、Generate_Report、Area），多传输出要素类即 TypeError。",
     ),
 ]
 
