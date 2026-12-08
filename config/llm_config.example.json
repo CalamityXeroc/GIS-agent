@@ -68,7 +68,7 @@
       "vision_check": "图面识图质检：warn（默认，让识图模型看图并提醒中文是否可读/图面是否被裁）| block（计入验收失败）| off。需在配置里设 \"vision\": true 且模型支持识图。",
       "reasoning_effort": "思考档位（minimal/low/medium/high/xhigh/max），部分推理模型不传就没有思考内容。留空则不传该字段；换到不认此参数的网关时必须留空。"
     },
-    "vision_check": "warn"
+    "vision_check": "block"
   },
   "_examples": {
     "硅基流动 (SiliconFlow)": {

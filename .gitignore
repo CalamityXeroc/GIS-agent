@@ -228,6 +228,7 @@ benchmark/reports/src_escape_*/*/added/
 .tmp_dair398/
 .tmp_dair400/
 # 本单清理前的 git status 证据快照（不入库）
+.tmp_dair532/
 .tmp_cleanup_before.txt
 
 # pi 评审工具的本地产物（含 Multica 附件下载地址与评审中间态，不入库）

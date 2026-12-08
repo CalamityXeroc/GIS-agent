@@ -618,16 +618,29 @@ class Verifier:
         '{"text_ok": true/false, "issues": ["..."], "summary": "一句话结论"}\n'
         "判定要点：标题、图例、比例尺、坐标轴文字是否可读——**中文若显示为方框(口口口)或乱码则 text_ok=false**；"
         "另外检查：图面是否被裁切、是否大面积空白、图例是否遮挡主体、地图要素是否缺失。"
+        "**该有的要素缺失同样算问题**：地图要有图名、图例、比例尺，缺哪个写哪个；"
+        "统计图要有图名、坐标轴或图例、单位，不要求比例尺。"
+        "**issues 只能来自上述判据**：判据之外的问题不要写进 issues，宁可留空。"
         "没有问题时 issues 为空数组、text_ok=true。"
     )
 
     #: 一次调用同时检查多张图时的提示词（省去每张一次网络往返）
+    #:
+    #: 口径必须与单张 :attr:`_VISION_PROMPT` **逐字一致**：DAIR-532 实测同一对图，
+    #: 单张判 `ok=False`、批量判 `ok=True`（3/3 复现，间隔 2s、同模型）。批量结果被引擎
+    #: 直接采用，比单张松就等于「图越多判得越松」。所以这里显式要求「逐张独立、判据同单张」，
+    #: 并点明缺图例/比例尺也算不合格，避免模型把多图当成一次整体印象打分。
     _VISION_BATCH_PROMPT = (
         "你是地图/图表质检员。下面依次给出 {count} 张图（顺序与编号一致）。\n"
         "只输出一个 JSON 对象：\n"
         '{{"images": [{{"index": 1, "text_ok": true, "issues": [], "summary": "一句话结论"}}]}}\n'
         "判定要点：标题、图例、比例尺、坐标轴文字是否可读——**中文若显示为方框(口口口)或乱码则 text_ok=false**；"
-        "另外检查：图面是否被裁切、是否大面积空白、图例是否遮挡主体、地图要素是否缺失。\n"
+        "另外检查：图面是否被裁切、是否大面积空白、图例是否遮挡主体、地图要素是否缺失。"
+        "**缺少图例、比例尺、图名等要素同样算问题**（写进 issues）：地图要有图名、图例、比例尺，"
+        "统计图要有图名、坐标轴或图例、单位，不要求比例尺。\n"
+        "**issues 只能来自上述判据**：判据之外的问题不要写进 issues，宁可留空。\n"
+        "判定口径与单张质检完全一致：**每张图独立判定**，某张图只要命中上述任一问题，"
+        "该张就 `text_ok=false` 且 issues 非空，不得因为其它图正常、或整批看起来还行而放宽。\n"
         "images 数组必须包含全部 {count} 项，index 从 1 开始。"
     )
 
@@ -724,10 +737,12 @@ class Verifier:
             verdicts = self.vision_check_images(paths) if len(paths) > 1 else {}
             if not verdicts and len(paths) == 1:
                 verdicts = {0: self.vision_check_image(paths[0])}
-            if not verdicts:
-                # 批量不支持（或全失败）→ 退回逐张（至少部分图能验到）
-                for index in missing:
-                    verdicts[index] = self.vision_check_image(Path(keys[index][0]))
+            # 批量只回了部分下标 → 剩下的逐张补（否则那张图永远没有 vision 结论，
+            # 等于「没验过」按通过处理，是 fail-open）。批量整体失败时也走这条路。
+            for index in range(len(paths)):
+                if index in verdicts:
+                    continue
+                verdicts[index] = self.vision_check_image(Path(keys[missing[index]][0]))
             for index, verdict in verdicts.items():
                 if 0 <= index < len(missing):
                     self._vision_cache[keys[missing[index]]] = verdict
@@ -885,7 +900,19 @@ class Verifier:
         self._vision_verdicts(image_records)
         for record in image_records:
             verdict = record.get("vision")
-            if not isinstance(verdict, dict) or verdict.get("skipped"):
+            if not isinstance(verdict, dict):
+                continue
+            if verdict.get("skipped"):
+                # 识图链路故障 ≠ 交付缺陷：不进 problems（网关抖一下不该整批判红），
+                # 但必须留痕——block 下静默放行等于「看见了才拦」这句承诺不成立。
+                reason = str(verdict.get("reason", ""))
+                if (
+                    reason.startswith("识图调用失败")
+                    or reason.startswith("模型未开启识图")
+                    or reason.startswith("图片无法读取")
+                ):
+                    name = Path(str(record.get("path", ""))).name
+                    vision_warnings.append(f"图面质检跳过（{name}）: {reason}")
                 continue
             if not verdict.get("ok"):
                 name = Path(str(record.get("path", ""))).name

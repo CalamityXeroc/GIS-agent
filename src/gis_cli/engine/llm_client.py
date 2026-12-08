@@ -80,17 +80,123 @@ class LLMResponse:
 #: 能识图的模型家族（名字片段匹配，小写）。
 #: **默认不附图**：上游对“看不见图”的模型通常不报错（实测 glm-5.3-flash 会静默收下
 #: 图片），于是每张图都白烧 token，模型还要花一轮解释“我看不到图”。只认名单内的。
+#: 这是**兜底**（网关元数据拉不到时才用），所以只写实测确认过的家族。
 _VISION_MODEL_HINTS = (
     "gpt-4o", "gpt-4.1", "gpt-5", "claude-3", "claude-4", "claude-sonnet", "claude-opus",
-    "gemini", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "glm-4v", "glm-4.5v", "internvl",
-    "llava", "pixtral", "minicpm-v",
+    "gemini", "qwen-vl", "qwen2-vl", "qwen2.5-vl", "glm-4v", "glm-4.5v", "glm-5",
+    "glm-5.3-flashx", "internvl", "llava", "pixtral", "minicpm-v",
 )
 
+#: 命中上面的家族名、但**实测看不见图**的型号。
+#: ``glm-5.3-flash``（vision=false）与 ``glm-5.3-flashx``（vision=true）只差一个
+#: 字母，所以这里按「片段右侧不再接字母数字」匹配（见 ``_hint_matches``），
+#: 否则 ``glm-5.3-flash`` 会把 ``glm-5.3-flashx`` 的排除规则也吃掉。
+_NON_VISION_MODEL_HINTS = ("glm-5.3-flash",)
 
-def model_supports_vision(model: str) -> bool:
-    """模型名看起来能识图吗（保守判断：没命中就是不能）。"""
-    name = str(model or "").lower()
-    return any(hint in name for hint in _VISION_MODEL_HINTS)
+#: ``/v1/models`` 的元数据缓存：``{api_base: {model_id: supports_vision}}``。
+#: 每个 api_base 只拉一次；拉不到就记 ``{}``（静默回退名字名单，不再反复撞墙）。
+_VISION_METADATA_CACHE: dict[str, dict[str, bool]] = {}
+#: 拉元数据的超时（秒）。网关坏掉时不能把首轮拖住。
+_VISION_METADATA_TIMEOUT = 5.0
+
+
+def _hint_matches(name: str, hint: str) -> bool:
+    """名字片段匹配，但要求命中处右侧不再接字母数字。
+
+    没有这条边界，``_NON_VISION_MODEL_HINTS`` 的 ``glm-5.3-flash`` 会在
+    ``glm-5.3-flashx`` 上命中（反之亦然），有视觉的型号被误判成看不见图。
+    """
+    start = 0
+    while True:
+        idx = name.find(hint, start)
+        if idx < 0:
+            return False
+        end = idx + len(hint)
+        if end >= len(name) or not name[end].isalnum():
+            return True
+        start = idx + 1
+
+
+def _entry_supports_vision(entry: dict) -> bool | None:
+    """单条 ``/v1/models`` 记录 → 能否识图；没有可判字段时返回 ``None``。"""
+    for key in ("supports_vision", "supports_images", "vision"):
+        value = entry.get(key)
+        if isinstance(value, bool):
+            return value
+    capabilities = entry.get("capabilities")
+    if isinstance(capabilities, dict) and isinstance(capabilities.get("vision"), bool):
+        return capabilities["vision"]
+    architecture = entry.get("architecture")
+    modalities = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+    if not isinstance(modalities, list):
+        modalities = entry.get("input_modalities")
+    if isinstance(modalities, list):
+        return "image" in {str(item).strip().lower() for item in modalities}
+    return None
+
+
+def _fetch_vision_metadata(api_base: str, api_key: str) -> dict[str, bool]:
+    """从 ``{api_base}/models`` 拉「模型 → 能否识图」；任何失败都返回空 dict。"""
+    import urllib.request
+
+    url = api_base.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=_VISION_METADATA_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception as exc:  # 网关不可达 / 未配置 / 返回不是 JSON —— 一律静默回退
+        logger.debug("vision metadata unavailable (%s): %s", url, exc)
+        return {}
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return {}
+    out: dict[str, bool] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model_id = str(entry.get("id") or "").strip()
+        if not model_id:
+            continue
+        declared = _entry_supports_vision(entry)
+        if declared is not None:
+            out[model_id] = declared
+    return out
+
+
+def vision_metadata(api_base: str, api_key: str = "") -> dict[str, bool]:
+    """该网关声明的「模型 → 能否识图」；按 api_base 缓存一次，失败即记空。"""
+    key = str(api_base or "").strip().rstrip("/")
+    if not key:
+        return {}
+    if key not in _VISION_METADATA_CACHE:
+        _VISION_METADATA_CACHE[key] = _fetch_vision_metadata(key, api_key)
+    return _VISION_METADATA_CACHE[key]
+
+
+def reset_vision_metadata_cache() -> None:
+    """清空元数据缓存（测试用；网关恢复后想重试也调它）。"""
+    _VISION_METADATA_CACHE.clear()
+
+
+def model_supports_vision(model: str, *, api_base: str = "", api_key: str = "") -> bool:
+    """模型能不能识图。
+
+    优先用网关 ``/v1/models`` 的元数据（``supports_vision`` /
+    ``architecture.input_modalities``）——写死的名字名单永远追不上网关上新；
+    拿不到（未配置 / 不可达 / 不认识这个 id）再回退名字名单。**任何失败都不抛错**。
+    """
+    name = str(model or "").strip()
+    if not name:
+        return False
+    if api_base:
+        declared = vision_metadata(api_base, api_key).get(name)
+        if declared is not None:
+            return declared
+    lowered = name.lower()
+    if any(_hint_matches(lowered, hint) for hint in _NON_VISION_MODEL_HINTS):
+        return False
+    return any(_hint_matches(lowered, hint) for hint in _VISION_MODEL_HINTS)
 
 
 def _parse_vision_mode(data: dict, engine: dict) -> str:
@@ -156,12 +262,17 @@ class EngineLLMConfig:
 
     @property
     def effective_vision(self) -> bool:
-        """真正要不要附图：``auto`` 时按模型名判断，别指望上游会报错提醒。"""
+        """真正要不要附图：``auto`` 时按模型能力判断，别指望上游会报错提醒。
+
+        ``auto`` 优先问网关 ``/v1/models``（结果按 api_base 缓存），拉不到才按
+        模型名兜底——``deepseek-v4.1-flash`` / ``glm-5.3-flashx`` 这类不在名单里
+        但确实有视觉的型号，只靠名字会判成看不见图。
+        """
         if self.vision_mode == "off":
             return False
         if self.vision_mode == "on":
             return True
-        return model_supports_vision(self.model)
+        return model_supports_vision(self.model, api_base=self.api_base, api_key=self.api_key)
 
     @classmethod
     def from_file(cls, path: str | Path) -> "EngineLLMConfig":
@@ -1126,6 +1237,11 @@ def _is_link_failure(exc: Exception | None) -> bool:
         cause = current.__cause__
         current = cause if cause is not None else current.__context__
     return False
+
+
+def load_llm_config(path: str | Path | None = None) -> EngineLLMConfig:
+    """读引擎配置：``path`` 为空时按 workspace → ``GIS_LLM_CONFIG`` → 仓库 config 解析。"""
+    return EngineLLMConfig.from_file(Path(path) if path is not None else default_config_path())
 
 
 def default_config_path(workspace: str | Path | None = None) -> Path:
