@@ -84,8 +84,8 @@
     "sha256": "5f0b086fc3ab3cbeb699ca1ccd5e6a9578cb148ecf71660debb4a3c4d95236e0"
   },
   "local_morans_i": {
-    "chars": 1446,
-    "sha256": "2aeed502ed2b0e8bad8f4d1ddb294077a7d7f5f2445852a686be526925228730"
+    "chars": 1475,
+    "sha256": "17ee9d3db2ed32d218e6cd257b3b11b0f5b1af606772f6b5d5a0015fd6f46582"
   },
   "minimum_bounding_geometry": {
     "chars": 1106,
@@ -120,8 +120,8 @@
     "sha256": "3860512099fdf44a32a0081ce4e9c3985a461fd916eee3ae150dc9973fb48e05"
   },
   "project_raster": {
-    "chars": 1572,
-    "sha256": "5b58c85a38c220a679b04d36daad29614d9870a9194b1a529ab975b294c99113"
+    "chars": 2326,
+    "sha256": "3fca625823d950daab514971f0e0bcb421bb6d7bbca7dbbeef703f634ad530b5"
   },
   "project_to_crs": {
     "chars": 3085,

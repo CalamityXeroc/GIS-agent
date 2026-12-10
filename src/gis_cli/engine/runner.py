@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -215,6 +216,39 @@ def load_engine_config(workspace: str | Path, config_path: str | Path | None = N
     return llm_config, engine_dict
 
 
+def _resolve_run_deadline(
+    engine_cfg: dict[str, Any], engine_overrides: dict[str, Any] | None
+) -> float:
+    """引擎软截止：外层硬超时 ``outer_budget_seconds`` 的 85%。
+
+    兼容三种来源（优先级从高到低）：
+    1. ``engine_overrides["outer_budget_seconds"]``；
+    2. 环境变量 ``GIS_OUTER_BUDGET_SECONDS``（benchmark 子进程注入）；
+    3. 运行时 ``engine_overrides["run_deadline_seconds"]`` —— benchmark runner 用
+       任务 YAML 的 ``timeout_seconds`` 覆盖这个键，它的语义是**外层硬超时**，
+       所以同样按 outer 预算处理。
+
+    配置文件的 ``run_deadline_seconds`` 是显式软截止，不再打折。
+    """
+    overrides = engine_overrides or {}
+    explicit = engine_cfg.get("run_deadline_seconds")
+    outer = engine_cfg.get("outer_budget_seconds")
+    if outer is None:
+        env_value = os.getenv("GIS_OUTER_BUDGET_SECONDS")
+        if env_value:
+            try:
+                outer = float(env_value)
+            except ValueError:
+                outer = None
+    if outer is None and overrides.get("run_deadline_seconds") is not None:
+        outer = overrides.get("run_deadline_seconds")
+    if outer is not None and float(outer) > 0:
+        return max(1.0, float(outer) * 0.85)
+    if explicit is not None and float(explicit) > 0:
+        return float(explicit)
+    return 7200.0
+
+
 def build_engine(
     *,
     workspace: str | Path,
@@ -228,8 +262,9 @@ def build_engine(
 ) -> EngineBundle:
     """Assemble the engine and optionally warm the catalog.
 
-    ``engine_overrides`` 允许调用方（如 benchmark runner）按任务覆盖 engine 段配置，
-    例如用任务 YAML 的 ``timeout_seconds`` 覆盖 ``run_deadline_seconds``。
+    ``engine_overrides`` 允许调用方（如 benchmark runner）按任务覆盖 engine 段配置。
+    外层硬超时用 ``outer_budget_seconds``（或环境变量 ``GIS_OUTER_BUDGET_SECONDS``）
+    传入，引擎内部按 ``0.85 * outer`` 设软截止，给收尾校验与落盘留 15%。
     ``plan_gate`` 是执行前的计划卡闸门（``ui.plan_card.PlanGate``）：
     留 ``None`` = 只打印计划卡、不等输入（子代理 / benchmark 走这条路）。
     """
@@ -237,6 +272,7 @@ def build_engine(
     from ..datacatalog.store import Catalog
     from ..recipes.store import RecipeLibrary
     from ..runtime.code_runner import CodeRunner
+    from ..runtime.router import DualEngineRunner
     from ..runtime.timing import StageTimer
     from ..templates.store import TemplateLibrary
 
@@ -255,12 +291,25 @@ def build_engine(
     max_exec_timeout = float(engine_cfg.get("max_exec_timeout_seconds", 120.0) or 120.0)
     raw_exec_timeout = float(engine_cfg.get("kernel_exec_timeout_seconds", 120.0) or 120.0)
     exec_timeout = min(raw_exec_timeout, max_exec_timeout) if max_exec_timeout > 0 else raw_exec_timeout
-    code_runner = CodeRunner(
-        workspace=ws,
-        python_executable=python_executable,
-        state_dir=state_dir / "kernel",
-        exec_timeout=exec_timeout,
-    )
+    # 双引擎（DAIR-567 5a）：默认 FastGeoRunner 主通道 + ArcPy 按需懒启动。
+    # ``dual_engine=False`` 完全退回旧的单 ArcPy 内核行为。
+    if bool(engine_cfg.get("dual_engine", True)):
+        code_runner = DualEngineRunner(
+            workspace=ws,
+            python_executable=python_executable,
+            state_dir=state_dir / "kernel",
+            exec_timeout=exec_timeout,
+            allow_subprocess_fallback=bool(engine_cfg.get("allow_subprocess_fallback", True)),
+            prefer_fast_geo=bool(engine_cfg.get("fast_geo_first", True)),
+            fast_python_executable=str(engine_cfg.get("fast_geo_python") or "") or None,
+        )
+    else:
+        code_runner = CodeRunner(
+            workspace=ws,
+            python_executable=python_executable,
+            state_dir=state_dir / "kernel",
+            exec_timeout=exec_timeout,
+        )
     _recipes_timer = StageTimer("recipes.load")
     recipes = RecipeLibrary(
         user_dir=ws / "recipes",
@@ -342,7 +391,7 @@ def build_engine(
         compact_min_messages=int(engine_cfg.get("compact_min_messages", 8)),
         max_diagnosis_turns=int(engine_cfg.get("exploration_turn_budget", 3)),
         escalate_after_failures=int(engine_cfg.get("escalate_after_failures", 2)),
-        run_deadline_seconds=float(engine_cfg.get("run_deadline_seconds", 7200)),
+        run_deadline_seconds=_resolve_run_deadline(engine_cfg, engine_overrides),
         report_enabled=bool(engine_cfg.get("report_enabled", True)),
         review_enabled=review_enabled,
         review_block_on_fail=bool(engine_cfg.get("review_block_on_fail", False)),

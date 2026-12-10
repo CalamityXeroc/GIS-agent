@@ -52,6 +52,8 @@ IMPORT_TO_DIST = {
     "rich": "rich",
     "numpy": "numpy",
     "pyproj": "pyproj",  # web/preview_api.py 用它做 4326 归一（DAIR-301）
+    "shapely": "shapely",  # review/facts.py 的全量拓扑量测（DAIR-567）
+    "pyogrio": "pyogrio",  # review/facts.py 读 .shp/.gpkg（DAIR-567）
     "typer": "typer",
     "pydantic": "pydantic",
     "psutil": "psutil",

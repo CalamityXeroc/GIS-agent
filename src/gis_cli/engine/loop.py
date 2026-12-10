@@ -1287,6 +1287,14 @@ class AgentLoop:
 
     def _record_kernel_wedge(self, action: Action, observation: Observation) -> None:
         """记录内核超时挂死（DAIR-562 F3）：置 kernel_wedged=True、拉黑同动作、把活跃步骤置 blocked。"""
+        mark = getattr(self.code_runner, "mark_arcpy_wedged", None)
+        if callable(mark):
+            # DAIR-567 5a：ArcPy wedge 后路由器进入 DEGRADED_FAST_GEO，
+            # 后续非独占 arcpy 代码不再进内核。
+            try:
+                mark()
+            except Exception:  # pragma: no cover - 降级标记不能影响熔断记账
+                logger.debug("mark_arcpy_wedged failed", exc_info=True)
         if self.state is not None:
             self.state.kernel_wedged = True
             for item in self.state.tasklist:
@@ -2335,7 +2343,7 @@ class AgentLoop:
                 f"先用 run_recipe {recipe_id}；若确不用，重新提交同一段 execute_code 即直接执行"
                 "（同一 recipe 每 run 只拦一次）。"
             )
-        return head + "下次同类操作先用 run_recipe，失败两次再自写代码。"
+        return head + "下次同类操作可优先用 run_recipe；不适用就直接自写代码。"
 
     def _build_plan_card(self, goal: str, *,
                          requirements: list[Requirement] | None = None,
@@ -2541,7 +2549,8 @@ class AgentLoop:
             f"- 工作区: {self.workspace}\n"
             f"- 输入数据目录: {self.workspace / 'input'}\n"
             f"- 输出目录: {output_dir}（所有产出必须写到这里或其后代路径）\n"
-            "- 执行环境: ArcGIS Pro 3.6（arcpy 已在持久内核中就绪）\n\n"
+            "- 执行环境: 双引擎模式（默认 FastGeoRunner：geopandas/pyogrio/shapely/rasterio/pyproj/duckdb/scipy 零冷启；"
+            "ArcPy 仅用于 .gdb/.aprx 与 Network/Spatial Analyst 等独占工具，按需启动）\n\n"
             "## 工作原则\n"
             f"0. **输出位置（硬性）**：所有产出（.gdb/.shp/.tif/地图/表）必须写入 {output_dir} 下，"
             "例如 CreateFileGDB 的第一参数用输出目录，不要直接写到工作区根目录。\n"
@@ -2550,8 +2559,9 @@ class AgentLoop:
             "   **动手前先判断这步属于哪类操作**：投影/坐标系、缓冲、叠加、分区统计、"
             "栅格重采样、空间统计、属性连接、拓扑修复。\n"
             "   → 查下文「操作目录」里该类目有没有配方。\n"
-            "   → 有则先 run_recipe；配方执行失败 2 次以内不许改用 execute_code。\n"
-            "   → 确实没有该类配方，或连续 2 次失败，才用 execute_code，并在 description 里写明失败原因。\n"
+            "   → 有则优先 run_recipe（更稳、自带校验）；但配方不是硬性前置，不适用就直接写代码。\n"
+            "   → 常规矢量/栅格/表格计算直接用 execute_code（优先 geopandas/pyogrio/shapely/rasterio/pyproj）；\n"
+            "     仅复杂专业流程与出版级制图（create_map）优先调用高阶工具/配方。\n"
             "3. **代码即行动**：具体 GIS 操作通过 execute_code 完成。代码失败时系统会自动修复；你应关注错误是否属于需求理解偏差。\n"
             "4. **投影正确**：距离/面积/密度分析必须先投影到合适的投影坐标系（全国用 Albers，局部用高斯-克吕格/UTM）；仅展示可用 Web Mercator。\n"
             "5. **制图完整**：专题图必须包含图名、图例、比例尺、指北针，并确保地图框已绑定数据图层。"
@@ -3070,14 +3080,13 @@ class AgentLoop:
         if self.state is None or self.state.status != "completed":
             return
         # 先温和释放 ArcPy 工作区缓存（若内核仍在运行）
-        if self.code_runner is not None and getattr(self.code_runner, "_kernel", None) is not None:
+        if self.code_runner is not None and getattr(self.code_runner, "kernel_state", "idle") == "ready":
             try:
-                if self.code_runner._kernel.is_alive():
-                    self.code_runner.run(
-                        "import gc\ngc.collect()\ntry:\n    import arcpy\n    arcpy.management.ClearWorkspaceCache()\nexcept Exception:\n    pass\n",
-                        timeout=15.0,
-                        workspace=str(self.workspace),
-                    )
+                self.code_runner.run(
+                    "import gc\ngc.collect()\ntry:\n    import arcpy\n    arcpy.management.ClearWorkspaceCache()\nexcept Exception:\n    pass\n",
+                    timeout=15.0,
+                    workspace=str(self.workspace),
+                )
             except Exception:
                 pass
         cleaned: list[str] = []

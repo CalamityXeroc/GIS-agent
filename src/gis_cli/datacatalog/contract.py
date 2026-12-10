@@ -64,7 +64,7 @@ __all__ = [
 ]
 
 #: 明确是「地理坐标系」的 EPSG/WKID。**白名单而不是区间判断**：EPSG 4500–4999
-#: 里既有地理坐标系（4490 CGCS2000）也有投影坐标系（4547 CGCS2000 / GK CM 117E），
+#: 里既有地理坐标系（4490 CGCS2000）也有投影坐标系（4547 CGCS2000 / GK CM 114E），
 #: 按区间猜必然误报。不认识的一律当「未知」→ 不拦。
 _GEOGRAPHIC_WKIDS = frozenset(
     {
@@ -89,7 +89,7 @@ _GEOGRAPHIC_NAME_HINTS = ("gcs_", "geographic", "地理")
 
 #: 投影目标建议（错误提示要带**实际可用的值**，不能只说「先投影」）。
 _PROJECTED_SUGGEST = {
-    4490: "4547（CGCS2000 / 3-degree Gauss-Kruger CM 117E）",
+    4490: "4547（CGCS2000 / 3-degree Gauss-Kruger CM 114E；117E 用 4548）",
     4326: "对应 UTM 带（如 32650）",
     4214: "对应 Beijing 1954 3-degree GK 带",
     4610: "对应 Xian 1980 3-degree GK 带",

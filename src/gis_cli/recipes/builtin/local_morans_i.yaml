@@ -49,7 +49,7 @@ code_template: |
 
   sr = arcpy.Describe(input_path).spatialReference
   if sr is None or sr.type == "Geographic":
-      raise ValueError("局部莫兰指数需要投影坐标系，请先投影（如 4527 Albers）")
+      raise ValueError("局部莫兰指数需要投影坐标系，请先投影（如 CGCS2000 3度带 4527/4547，或等积投影 6933/Albers）")
 
   if arcpy.Exists(output_path):
       arcpy.management.Delete(output_path)

@@ -471,8 +471,9 @@ def test_system_prompt_carries_recipe_chain_and_rule(tmp_path: Path):
     loop = _make_loop(tmp_path, "把县界投影到 4508 并算面积", library=_library())
     prompt = loop._system_prompt()
 
-    assert "配方执行失败 2 次以内不许改用 execute_code" in prompt
-    assert "确实没有该类配方，或连续 2 次失败，才用 execute_code" in prompt
+    assert "配方执行失败 2 次以内不许改用 execute_code" not in prompt
+    assert "配方不是硬性前置" in prompt
+    assert "常规矢量/栅格/表格计算直接用 execute_code" in prompt
     assert "确需自写代码时，说明为什么配方不适用" not in prompt
     assert "## 推荐配方链" in prompt
     assert "r1 用 project_to_crs" in prompt
