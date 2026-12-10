@@ -122,6 +122,54 @@ def test_dual_runner_routes_and_degrades() -> None:
     assert len(arcpy.calls) == calls_before + 1
 
 
+def test_fast_timeout_does_not_degrade_arcpy() -> None:
+    """纯 FastGeo 超时不能废掉 ArcPy 通道（审查打回项 2）。"""
+    arcpy = _FakeRunner()
+    fast = _FakeFast(wedged=True)
+    runner = DualEngineRunner(workspace=Path("."), arcpy_runner=arcpy, fast_runner=fast)
+
+    timed_out = runner.run("import time\ntime.sleep(30)", timeout=1)
+    assert timed_out.ok is False
+    assert timed_out.kernel_wedged is True
+    assert runner.mode is RouterMode.NORMAL
+
+    # 之后的普通 arcpy 代码仍可正常进 ArcPy，不应返回 ArcpyDegradedBlocked
+    result = runner.run("import arcpy\nprint(1)")
+    assert result.ok is True
+    assert len(arcpy.calls) == 1
+
+
+def test_loop_wedge_record_does_not_mark_arcpy() -> None:
+    """loop 的 wedge 记账不得再无条件调用 mark_arcpy_wedged（FastGeo 超时也会走这里）。"""
+    from types import SimpleNamespace
+
+    from gis_cli.engine.loop import AgentLoop
+    from gis_cli.engine.state import Observation
+    from gis_cli.engine.tool_codec import Action
+
+    arcpy = _FakeRunner()
+    arcpy.marked = False
+    arcpy.mark_arcpy_wedged = lambda: setattr(arcpy, "marked", True)
+    stub = SimpleNamespace(
+        code_runner=arcpy,
+        state=None,
+        recorder=None,
+        _kernel_wedged_count=0,
+        _wedged_actions=set(),
+        _emit=lambda *args, **kwargs: None,
+    )
+    AgentLoop._record_kernel_wedge(
+        stub,
+        Action(kind="tool", tool="execute_code", args={"code": "print(1)"}),
+        Observation(
+            ok=False,
+            summary="FastGeo timeout",
+            error={"type": "TimeoutExpired", "kernel_wedged": True},
+        ),
+    )
+    assert arcpy.marked is False
+
+
 # ---------------------------------------------------------------- FastGeo 执行
 def test_fast_geo_runner_persists_namespace_and_result(tmp_path: Path) -> None:
     runner = FastGeoRunner(workspace=tmp_path, python_executable=sys.executable)

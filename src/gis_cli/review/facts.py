@@ -698,6 +698,7 @@ def _bbox_pairs(extents):
     missing = [i for i, box in enumerate(extents) if box is None]
     active = []
     pairs = []
+    extra = set()
     for i in order:
         xi0, yi0, xi1, yi1 = extents[i]
         active = [j for j in active if extents[j][2] >= xi0]
@@ -708,8 +709,9 @@ def _bbox_pairs(extents):
         active.append(i)
     for i in missing:
         for j in range(len(extents)):
-            if i < j:
-                pairs.append((i, j))
+            if i != j:
+                extra.add((j, i) if j < i else (i, j))
+    pairs.extend(sorted(extra))
     return pairs
 
 

@@ -120,8 +120,8 @@
     "sha256": "3860512099fdf44a32a0081ce4e9c3985a461fd916eee3ae150dc9973fb48e05"
   },
   "project_raster": {
-    "chars": 2326,
-    "sha256": "3fca625823d950daab514971f0e0bcb421bb6d7bbca7dbbeef703f634ad530b5"
+    "chars": 2146,
+    "sha256": "06364ba37bb17e61c6ac5f5ed5795d30be46a716d4c11ab393e530e0dc110d06"
   },
   "project_to_crs": {
     "chars": 3085,

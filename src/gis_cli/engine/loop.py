@@ -1286,15 +1286,13 @@ class AgentLoop:
             self.recorder.record("decision_verified", result)
 
     def _record_kernel_wedge(self, action: Action, observation: Observation) -> None:
-        """记录内核超时挂死（DAIR-562 F3）：置 kernel_wedged=True、拉黑同动作、把活跃步骤置 blocked。"""
-        mark = getattr(self.code_runner, "mark_arcpy_wedged", None)
-        if callable(mark):
-            # DAIR-567 5a：ArcPy wedge 后路由器进入 DEGRADED_FAST_GEO，
-            # 后续非独占 arcpy 代码不再进内核。
-            try:
-                mark()
-            except Exception:  # pragma: no cover - 降级标记不能影响熔断记账
-                logger.debug("mark_arcpy_wedged failed", exc_info=True)
+        """记录内核超时挂死（DAIR-562 F3）：置 kernel_wedged=True、拉黑同动作、把活跃步骤置 blocked。
+
+        降级标记不在这里做：只有 **ArcPy 通道**的 wedge 才该切
+        ``DEGRADED_FAST_GEO``，由 ``DualEngineRunner.run`` 在 arcpy 路径上自己判断；
+        FastGeo 超时同样带 ``kernel_wedged=True``，在这里无条件 mark 会误废 ArcPy
+        通道（DAIR-567 审查打回）。
+        """
         if self.state is not None:
             self.state.kernel_wedged = True
             for item in self.state.tasklist:

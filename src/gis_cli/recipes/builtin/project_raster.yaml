@@ -26,7 +26,7 @@ params:
   resampling_type:
     type: string
     default: "AUTO"
-    description: 重采样方法；AUTO 按栅格语义自动选（整型且唯一值≤64 → NEAREST，否则 BILINEAR），也可显式指定 NEAREST/BILINEAR/CUBIC/MAJORITY
+    description: 重采样方法；AUTO 按栅格语义自动选（整型像素一律 NEAREST，浮点 BILINEAR），也可显式指定 NEAREST/BILINEAR/CUBIC/MAJORITY
 steps:
   - 校验输入与目标坐标系
   - ProjectRaster（可指定像元大小）
@@ -60,18 +60,13 @@ code_template: |
       if arcpy.Exists(output_path):
           arcpy.management.Delete(output_path)
       if resampling_type == "AUTO":
-          # 分类栅格（整型 + 类别数少）必须用 NEAREST：BILINEAR 会插值出
-          # 原数据里不存在的类别码，下游统计静默出错（DAIR-560）。
+          # 整型像素一律 NEAREST：分类栅格（不论多少类）用 BILINEAR 会插值出
+          # 原数据里不存在的类别码，下游统计静默出错（DAIR-560）。连续整型
+          # （如整型 DEM）确有平滑需求时，由调用方显式传 BILINEAR/CUBIC。
+          # 不依赖 UNIQUEVALUECOUNT：大栅格上它常取不到，取不到就回落 BILINEAR
+          # 等于把分类栅格重新放回污染路径（DAIR-567 审查打回）。
           pixel_type = str(arcpy.Describe(input_path).pixelType or "").upper()
-          unique_count = None
-          try:
-              unique_count = int(
-                  arcpy.management.GetRasterProperties(input_path, "UNIQUEVALUECOUNT").getOutput(0)
-              )
-          except Exception:
-              unique_count = None
-          is_categorical = pixel_type[:1] in ("U", "S") and unique_count is not None and unique_count <= 64
-          resampling_type = "NEAREST" if is_categorical else "BILINEAR"
+          resampling_type = "NEAREST" if pixel_type[:1] in ("U", "S") else "BILINEAR"
       arcpy.management.ProjectRaster(
           in_raster=input_path,
           out_raster=output_path,

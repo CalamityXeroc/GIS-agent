@@ -94,6 +94,19 @@ def test_project_raster_continuous_uses_bilinear(monkeypatch, tmp_path: Path) ->
     assert method == "BILINEAR"
 
 
+def test_project_raster_integer_many_classes_uses_nearest(monkeypatch, tmp_path: Path) -> None:
+    """>64 类的整型分类栅格同样必须 NEAREST（审查打回项 1）。
+
+    旧判据「整型且唯一值≤64」会把 100 类土地利用栅格放回 BILINEAR，
+    静默插值出不存在的类别码；现在整型像素一律 NEAREST，不依赖唯一值计数。
+    """
+    method, result = _run_project_raster(
+        monkeypatch, tmp_path, pixel_type="U8", unique_count="100"
+    )
+    assert method == "NEAREST"
+    assert result["resampling_type"] == "NEAREST"
+
+
 def test_project_raster_explicit_method_wins(monkeypatch, tmp_path: Path) -> None:
     """显式指定 CUBIC 时不再走 AUTO 判定。"""
     method, _ = _run_project_raster(
