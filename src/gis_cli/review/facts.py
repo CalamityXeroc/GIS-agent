@@ -100,14 +100,49 @@ def _kind_for(suffix: str) -> str:
 
 # ------------------------------------------------------------------ CRS
 def crs_facts_from_epsg(code: int | None, name: str = "") -> dict[str, Any]:
-    """从 EPSG 编号/名称给出够断言用的 CRS 事实（不求全，未知就留 None）。"""
+    """从 EPSG 编号/名称给出够断言用的 CRS 事实（不求全，未知就留 None）。
+
+    优先用 ``pyproj`` 的权威定义（它能覆盖 4527/4547/4548/6933 等所有 CGCS2000
+    带号，白名单永远追不全）；没有 pyproj 或编号非法时退回扩展表。
+    """
     if not code:
         return {"wkid": None, "name": name, "is_projected": None, "linear_unit": None}
     code = int(code)
+    try:
+        from pyproj import CRS
+
+        crs = CRS.from_epsg(code)
+        unit = ""
+        try:
+            unit = str(crs.axis_info[0].unit_name or "")
+        except Exception:
+            unit = ""
+        lowered = unit.lower()
+        if "met" in lowered:
+            unit = "Meter"
+        elif "degree" in lowered or "deg" == lowered:
+            unit = "Degree"
+        elif "foot" in lowered or "feet" in lowered:
+            unit = "Foot"
+        return {
+            "wkid": code,
+            "name": name or str(crs.name or f"EPSG:{code}"),
+            "is_projected": bool(crs.is_projected),
+            "linear_unit": unit or None,
+        }
+    except Exception:
+        pass
     text = (name or "").lower()
     if code in (4326, 4269, 4490, 4610, 4258, 4214) or "longlat" in text or "geographic" in text:
         return {"wkid": code, "name": name or f"EPSG:{code}", "is_projected": False, "linear_unit": "Degree"}
-    if 2000 <= code < 4000 or 32601 <= code <= 32760 or code in (3857, 3395, 4547, 3031, 3035):
+    if (
+        2000 <= code < 4000
+        or 32601 <= code <= 32760
+        or 4491 <= code <= 4554
+        or 2327 <= code <= 2390
+        or 2401 <= code <= 2442
+        or code in (3857, 3395, 4547, 6933, 3031, 3035, 102025)
+    ):
         unit = "Foot" if code in (2226, 2227, 2228, 2229, 2230) else "Meter"
         return {"wkid": code, "name": name or f"EPSG:{code}", "is_projected": True, "linear_unit": unit}
     return {"wkid": code, "name": name or f"EPSG:{code}", "is_projected": None, "linear_unit": None}
@@ -356,6 +391,231 @@ def _geojson_facts(path: Path, *, groups: Mapping[str, str] | None) -> dict[str,
     return payload
 
 
+def _bbox_pairs_py(boxes: list[list[float]]) -> list[tuple[int, int]]:
+    """纯 Python 的 bbox 扫描线（与内核版同一算法）。"""
+    order = sorted(range(len(boxes)), key=lambda i: boxes[i][0])
+    active: list[int] = []
+    pairs: list[tuple[int, int]] = []
+    for i in order:
+        x0, y0, x1, y1 = boxes[i]
+        active = [j for j in active if boxes[j][2] >= x0]
+        for j in active:
+            if y0 <= boxes[j][3] and boxes[j][1] <= y1:
+                pairs.append((j, i) if j < i else (i, j))
+        active.append(i)
+    return pairs
+
+
+def _is_axis_rect(ring: list[list[float]]) -> bool:
+    if len(ring) != 5:
+        return False
+    xs = {round(float(p[0]), 9) for p in ring}
+    ys = {round(float(p[1]), 9) for p in ring}
+    return len(xs) == 2 and len(ys) == 2
+
+
+def _rect_overlap(a: list[list[float]], b: list[list[float]]) -> float:
+    ax0, ax1 = min(float(p[0]) for p in a), max(float(p[0]) for p in a)
+    ay0, ay1 = min(float(p[1]) for p in a), max(float(p[1]) for p in a)
+    bx0, bx1 = min(float(p[0]) for p in b), max(float(p[0]) for p in b)
+    by0, by1 = min(float(p[1]) for p in b), max(float(p[1]) for p in b)
+    width = min(ax1, bx1) - max(ax0, bx0)
+    height = min(ay1, by1) - max(ay0, by0)
+    return width * height if width > 0 and height > 0 else 0.0
+
+
+def _geojson_topology_fast(path: Path) -> dict[str, Any]:
+    """GeoJSON 全量拓扑量测的纯 Python 回退（无 150 面截断）。
+
+    精确求交只对轴对齐矩形成立；其余多边形退化为 bbox 交叠面积并标
+    ``overlap_approx=True``——宁可标注近似，也不谎报精确。
+    """
+    data = json.loads(_read_text(path))
+    features = data.get("features") if isinstance(data, dict) else None
+    if not isinstance(features, list):
+        raise FactCollectionError("不是 GeoJSON FeatureCollection")
+    crs = _crs_from_text(json.dumps(data.get("crs") or ""))
+    if crs.get("wkid") is None:
+        crs = {"wkid": None, "name": "", "is_projected": None, "linear_unit": None}
+    rings: list[list[list[float]]] = []
+    boxes: list[list[float]] = []
+    total_area = 0.0
+    for feature in features:
+        if not isinstance(feature, Mapping):
+            continue
+        geometry = feature.get("geometry")
+        if not isinstance(geometry, Mapping):
+            continue
+        outers, holes = _polygon_parts(geometry)
+        if not outers:
+            continue
+        ring = outers[0]
+        area = sum(abs(_ring_area(item)) for item in outers) - sum(abs(_ring_area(item)) for item in holes)
+        total_area += area
+        points = [(float(p[0]), float(p[1])) for p in ring if isinstance(p, (list, tuple)) and len(p) >= 2]
+        if not points:
+            continue
+        rings.append(ring)
+        boxes.append(
+            [
+                min(p[0] for p in points),
+                min(p[1] for p in points),
+                max(p[0] for p in points),
+                max(p[1] for p in points),
+            ]
+        )
+    candidates = _bbox_pairs_py(boxes)
+    overlap_area = 0.0
+    overlap_pairs = 0
+    approx = False
+    linked = [False] * len(rings)
+    adjacent_pairs = 0
+    for i, j in candidates:
+        a, b = rings[i], rings[j]
+        if _is_axis_rect(a) and _is_axis_rect(b):
+            area = _rect_overlap(a, b)
+        else:
+            approx = True
+            area = _rect_overlap(boxes[i], boxes[j])
+        if area > 0:
+            overlap_pairs += 1
+            overlap_area += area
+            linked[i] = linked[j] = True
+            adjacent_pairs += 1
+    projected = crs.get("is_projected")
+    return {
+        "kind": "vector",
+        "format": "geojson",
+        "collector": "python",
+        "count": len(rings),
+        "crs": crs,
+        "geometry_types": ["Polygon"],
+        "area_total": total_area,
+        "area_unit": "m2" if projected else ("deg2" if projected is False else None),
+        "overlap_area": overlap_area,
+        "overlap_ratio": (overlap_area / total_area) if total_area else None,
+        "overlap_pair_count": overlap_pairs,
+        "overlap_approx": approx,
+        "topology_truncated": False,
+        "relations": {
+            "adjacent": {
+                "features": sum(1 for flag in linked if flag),
+                "pairs": adjacent_pairs,
+            }
+        },
+    }
+
+
+def measure_vector_fast(path: str | Path, *, groups: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """全量矢量拓扑量测（无 150 面截断），优先 shapely+pyogrio。
+
+    ``groups`` 仅为接口兼容保留：拓扑量测不依赖分组字段。
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FactCollectionError(f"数据不存在：{p}")
+    suffix = p.suffix.lower()
+    try:
+        from shapely.geometry import shape as _shape
+        from shapely.strtree import STRtree
+    except Exception:
+        if suffix in {".geojson", ".json"}:
+            return _geojson_topology_fast(p)
+        raise FactCollectionError(
+            "measure_vector_fast 需要 shapely/pyogrio；当前解释器未安装，"
+            "只有 GeoJSON 有纯 Python 回退"
+        )
+    crs_facts = {"wkid": None, "name": "", "is_projected": None, "linear_unit": None}
+    geoms: list[Any] = []
+    if suffix in {".geojson", ".json"}:
+        data = json.loads(_read_text(p))
+        features = data.get("features") if isinstance(data, dict) else None
+        for feature in features or []:
+            if not isinstance(feature, Mapping):
+                continue
+            geometry = feature.get("geometry")
+            if isinstance(geometry, Mapping):
+                try:
+                    geoms.append(_shape(geometry))
+                except Exception:
+                    continue
+        parsed = _crs_from_text(json.dumps(data.get("crs") or ""))
+        if parsed.get("wkid") is not None:
+            crs_facts = parsed
+    else:
+        try:
+            import pyogrio
+        except Exception as exc:
+            raise FactCollectionError(f"读取 {suffix} 需要 pyogrio：{exc}") from exc
+        frame = pyogrio.read_dataframe(p)
+        geoms = [item for item in frame.geometry.values if item is not None and not item.is_empty]
+        epsg = None
+        try:
+            epsg = frame.crs.to_epsg() if frame.crs is not None else None
+        except Exception:
+            epsg = None
+        crs_facts = crs_facts_from_epsg(epsg) if epsg else crs_facts
+
+    total_area = float(sum(item.area for item in geoms))
+    tree = STRtree(geoms)
+    pairs: list[tuple[int, int]] = []
+    for i, geom in enumerate(geoms):
+        try:
+            hits = tree.query(geom, predicate="intersects")
+        except TypeError:  # shapely < 2.0 没有 predicate 参数
+            hits = tree.query(geom)
+        for j in hits:
+            j = int(j)
+            if j > i:
+                pairs.append((i, j))
+    overlap_area = 0.0
+    overlap_pairs = 0
+    linked = [False] * len(geoms)
+    contained = [False] * len(geoms)
+    container = [False] * len(geoms)
+    adjacent_pairs = 0
+    within_pairs = 0
+    for i, j in pairs:
+        a, b = geoms[i], geoms[j]
+        if a.overlaps(b):
+            overlap_pairs += 1
+            overlap_area += float(a.intersection(b).area)
+        if a.touches(b) or a.overlaps(b):
+            linked[i] = linked[j] = True
+            adjacent_pairs += 1
+        if a.within(b):
+            contained[i] = True
+            container[j] = True
+            within_pairs += 1
+        elif b.within(a):
+            contained[j] = True
+            container[i] = True
+            within_pairs += 1
+    projected = crs_facts.get("is_projected")
+    relations: dict[str, Any] = {
+        "adjacent": {"features": sum(1 for flag in linked if flag), "pairs": adjacent_pairs}
+    }
+    if within_pairs:
+        relations["within"] = {"features": sum(1 for flag in contained if flag), "pairs": within_pairs}
+        relations["contains"] = {"features": sum(1 for flag in container if flag), "pairs": within_pairs}
+    return {
+        "kind": "vector",
+        "format": suffix.lstrip(".") or "vector",
+        "collector": "shapely",
+        "count": len(geoms),
+        "crs": crs_facts,
+        "geometry_types": sorted({item.geom_type for item in geoms}),
+        "area_total": total_area,
+        "area_unit": "m2" if projected else ("deg2" if projected is False else None),
+        "overlap_area": overlap_area,
+        "overlap_ratio": (overlap_area / total_area) if total_area else None,
+        "overlap_pair_count": overlap_pairs,
+        "overlap_approx": False,
+        "topology_truncated": False,
+        "relations": relations,
+    }
+
+
 def _csv_facts(path: Path, *, groups: Mapping[str, str] | None) -> dict[str, Any]:
     text = _read_text(path)
     reader = csv.DictReader(text.splitlines())
@@ -419,6 +679,42 @@ def _field_kind(field):
     return str(getattr(field, "type", "") or "")
 
 
+#: 全量拓扑量测的几何上限（超过就只做统计、不猜拓扑，记 truncated）。
+_MAX_TOPO_GEOMS = 5000
+
+
+def _bbox_pairs(extents):
+    """bbox 扫描线：只返回外接框相交/相邻的候选对（O(n log n + k)）。
+
+    以前是 O(n²) 全对求交，为了控耗时硬截断到 150 个面，>150 面的数据
+    重叠检测直接消失（DAIR-560）。改成候选对之后，全量 5000 面也能做，
+    真正的 ``overlaps/within`` 判定只落在候选对上。
+
+    拿不到 extent 的几何（异常/极老数据）没有索引可依，退化为与全部几何配对，
+    不因为量不到 bbox 就把拓扑关系丢掉。
+    """
+    order = [i for i, box in enumerate(extents) if box is not None]
+    order.sort(key=lambda i: extents[i][0])
+    missing = [i for i, box in enumerate(extents) if box is None]
+    active = []
+    pairs = []
+    extra = set()
+    for i in order:
+        xi0, yi0, xi1, yi1 = extents[i]
+        active = [j for j in active if extents[j][2] >= xi0]
+        for j in active:
+            xj0, yj0, xj1, yj1 = extents[j]
+            if yi0 <= yj1 and yj0 <= yi1:
+                pairs.append((j, i) if j < i else (i, j))
+        active.append(i)
+    for i in missing:
+        for j in range(len(extents)):
+            if i != j:
+                extra.add((j, i) if j < i else (i, j))
+    pairs.extend(sorted(extra))
+    return pairs
+
+
 _NUMERIC_TYPES = {"Integer", "SmallInteger", "Double", "Single", "BigInteger", "OID"}
 _SKIP_FIELDS = {"objectid", "shape_length", "shape_area", "shape"}
 
@@ -449,6 +745,7 @@ def _vector(p, groups):
     total_area = 0.0
     invalid = 0
     geometries = []
+    extents = []
     bbox = None
     count = 0
 
@@ -486,8 +783,13 @@ def _vector(p, groups):
                     else:
                         bbox = [min(bbox[0], box[0]), min(bbox[1], box[1]),
                                 max(bbox[2], box[2]), max(bbox[3], box[3])]
-                if shape_type == "Polygon" and len(geometries) < 150:
+                if shape_type == "Polygon" and len(geometries) < _MAX_TOPO_GEOMS:
                     geometries.append(geom)
+                    extents.append(
+                        [float(extent.XMin), float(extent.YMin), float(extent.XMax), float(extent.YMax)]
+                        if extent is not None
+                        else None
+                    )
 
     # 非法几何：CheckGeometry 会写表；失败就当没量到
     if shape_type == "Polygon" and count <= 5000:
@@ -499,18 +801,21 @@ def _vector(p, groups):
             if ok:
                 invalid = int(_safe(lambda: _arcpy.management.GetCount(out_table)[0], 0) or 0)
 
-    # 重叠率：小数据集才做两两求交（triple 重叠会重复计入，作为下限用）
+    # 重叠率：对 bbox 候选对求交（全量，不再 150 面截断；triple 重叠仍按对重复计入，
+    # 作为下限用）。候选对由 _bbox_pairs 生成，避免 O(n²) 全对扫描。
     overlap_area = 0.0
-    if shape_type == "Polygon" and len(geometries) >= 2:
-        for i in range(len(geometries)):
-            for j in range(i + 1, len(geometries)):
-                a, b = geometries[i], geometries[j]
-                if _safe(lambda x=a, y=b: x.overlaps(y), False):
-                    overlap_area += float(_safe(lambda x=a, y=b: x.intersect(y, 4).area, 0.0) or 0.0)
+    overlap_pairs = 0
+    candidates = _bbox_pairs(extents) if len(geometries) >= 2 else []
+    if shape_type == "Polygon":
+        for i, j in candidates:
+            a, b = geometries[i], geometries[j]
+            if _safe(lambda x=a, y=b: x.overlaps(y), False):
+                overlap_pairs += 1
+                overlap_area += float(_safe(lambda x=a, y=b: x.intersect(y, 4).area, 0.0) or 0.0)
 
     # 关系：相邻 + 包含/被包含两个方向（“方向写反”的结论靠这两项判定）。
     # 只量测**数据集内部**的关系（结果面 vs 研究区这种跨数据集的不猜）；
-    # 只在几何全量收集（≤150）时给，样本被截断时不猜，让断言 skipped。
+    # 几何全量收集时给（≤_MAX_TOPO_GEOMS），样本被截断时不猜，让断言 skipped。
     relations = {}
     if shape_type == "Polygon" and count >= 2 and len(geometries) == count:
         linked = [False] * len(geometries)
@@ -518,20 +823,19 @@ def _vector(p, groups):
         container = [False] * len(geometries)   # i 包含 j
         pairs = 0
         within_pairs = 0
-        for i in range(len(geometries)):
-            for j in range(i + 1, len(geometries)):
-                a, b = geometries[i], geometries[j]
-                if _safe(lambda x=a, y=b: x.touches(y) or x.overlaps(y), False):
-                    linked[i] = linked[j] = True
-                    pairs += 1
-                if _safe(lambda x=a, y=b: x.within(y), False):
-                    contained[i] = True
-                    container[j] = True
-                    within_pairs += 1
-                elif _safe(lambda x=a, y=b: y.within(x), False):
-                    contained[j] = True
-                    container[i] = True
-                    within_pairs += 1
+        for i, j in candidates:
+            a, b = geometries[i], geometries[j]
+            if _safe(lambda x=a, y=b: x.touches(y) or x.overlaps(y), False):
+                linked[i] = linked[j] = True
+                pairs += 1
+            if _safe(lambda x=a, y=b: x.within(y), False):
+                contained[i] = True
+                container[j] = True
+                within_pairs += 1
+            elif _safe(lambda x=a, y=b: y.within(x), False):
+                contained[j] = True
+                container[i] = True
+                within_pairs += 1
         relations["adjacent"] = {"features": sum(1 for flag in linked if flag), "pairs": pairs}
         # 计数为 0 的关系不写：0 会被当成“量测到了 0”，跨数据集的包含关系会被误判
         if within_pairs:
@@ -557,6 +861,8 @@ def _vector(p, groups):
         "bbox": bbox,
         "invalid_count": invalid,
         "overlap_ratio": (overlap_area / total_area) if total_area else None,
+        "overlap_pair_count": overlap_pairs,
+        "topology_truncated": bool(shape_type == "Polygon" and count > len(geometries)),
         "relations": relations,
         "fields": {n: _stats([None]) if counts[n] == 0 else {
             "kind": "numeric", "count": counts[n], "sum": sums[n],

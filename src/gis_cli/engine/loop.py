@@ -11,20 +11,23 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..trace.recorder import RunRecorder, new_run_id
-from .cheap_facts import workspace_fact
-from .llm_client import LLMError
-from .progress import ProgressLedger
+from .cheap_facts import run_workspace_conservation_checks, verify_decisions_fast, workspace_fact
+from .llm_client import LLMError, LLMTimeoutError
+from .progress import ProgressLedger, is_noise_artifact
 from .repair import CodeRepairer
 from .state import Observation, Requirement, TaskState
 from .task_graph import TaskGraph
 from .tool_codec import Action, AutoCodec, Protocol
+from .tools import diff_created_output_artifacts, snapshot_output_artifacts
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +39,20 @@ class LoopConfig:
     max_turns: int = 60
     max_repairs: int = 4
     #: 单次失败允许的总修复时长（墙钟秒）。修不好就该回主循环换思路。
-    max_repair_seconds: float = 600.0
+    max_repair_seconds: float = 120.0
     #: 成功后要不要把这次运行沉淀成配方：
     #: ``suggest``（默认，只提示不调模型）/ ``auto``（后台蒸馏）/ ``off``。
     #: 默认不自动：网关抖动时多一次 LLM 往返会把成功路径拖慢。
     distill_after_success: str = "suggest"
-    exec_timeout: float = 600.0
+    exec_timeout: float = 120.0
+    #: 单工具执行硬上限（秒，DAIR-562 F3）；0 = 不额外封顶。
+    max_exec_timeout: float = 120.0
+    #: 连续无新证据达到该轮数即触发熔断终止（DAIR-562 F3：stalled_rounds >= 3）；<=0 表示关闭。
+    stall_abort_rounds: int = 3
+    #: 无 wedge 时，每个「有真实进展」的周期内最多把多少次「新代码 + 成功执行 + 无产物」
+    #: 的只读侦查计为证据（DAIR-569 P0/复验：预算耗尽后仍按连续 stalled_rounds 严格熔断）。
+    #: 设为 0 表示只读侦查一律不算证据；任何新产物/断言检查/清单变化/finish 都会重置预算。
+    stall_novel_exec_grace: int = 8
     #: system prompt 里最多列多少个技能（每个约 120 字符）。子代理只给少数几个：
     #: 111 个技能全列是 13k 字符，而子任务只需要其中一两个。
     skills_max: int = 40
@@ -67,6 +78,9 @@ class LoopConfig:
     # 整跑截止时间：网关半死不活时，单轮 LLM 调用可能反复重试几十分钟，
     # 若无总截止，一次 run 会整夜空转（实测 11.7h/22 轮）。到时后置 deadline_exceeded。
     run_deadline_seconds: float = 7200.0
+    #: 单次 LLM 调用被硬墙钟打断后允许连续重试几轮；超过就按 llm_unavailable 收尾。
+    #: DAIR-593 实测一次调用挂死 22 分钟、trace 零事件：必须让它有界且可重试。
+    llm_timeout_retries: int = 2
     #: 执行前打印 5 行计划卡（P0-3）。非交互时只打印不拦截；闸门由调用方注入。
     plan_card: bool = True
     #: 计划卡上的合规标记。只写提示，不做判定（判定在 P1）。
@@ -77,6 +91,13 @@ class LoopConfig:
     #: 验收通过后自动生成成果包（单文件 HTML + PDF，P0-4）。
     #: 关掉只影响成果包，不影响验收与产物登记。
     report_enabled: bool = True
+
+    #: 确定性空间物理与守恒硬门禁（DAIR-564 §3.1，默认开启，<2s，0 LLM token）。
+    invariant_gate_enabled: bool = True
+    #: 写盘或验收时是否允许 Harness 自动回填 decisions.json 缺失溯源字段（append-only）。
+    provenance_autofill_missing: bool = False
+    #: 模块 C 确定性 GIS 专家原语开关（默认开启，系统提示仅注入 <=240 token 紧凑速查表）。
+    primitives_enabled: bool = True
 
     # ---- 分析正确性双复核（P1-5 / W5）----
     #: 默认关：复核 subagent 的 token 会翻倍，只在交付级任务里开。
@@ -105,6 +126,11 @@ class LoopConfig:
     #: 是否启用内置忽略规则（默认开）；关掉即退回「路径集合差」的旧口径。
     progress_ignore_defaults: bool = True
 
+    #: 运行口径证据（DAIR-565 §1.5）：``profile`` / ``lane`` / ``best_of_n`` /
+    #: ``reasoning_effort``。由 ``ttc_config.resolve_profile`` 产出，run 开始时
+    #: 强制写进 ``state.metadata["model_proof"]``；缺它该次 run 不进结论表。
+    model_proof: dict[str, Any] | None = None
+
 
 _DIAGNOSIS_TOOLS = {"catalog_query", "read_document", "list_recipes"}
 
@@ -114,20 +140,144 @@ _ALLOWED_ROOT = {"input", "output", ".gis_agent", "config", "logs", "README.md"}
 #: ``ambiguous`` 以前只写在工具消息原文里，trace jsonl 里 grep 不到，基准侧算「自动绑定
 #: 命中率」得去翻 ``runs/run_*.messages.json``。只白名单这两个键：整个 ``data`` 倒进
 #: trace 既涨体积又混进大段结果，对指标没用。
-_TRACE_DATA_KEYS = ("bound_params", "ambiguous")
+_TRACE_DATA_KEYS = ("bound_params", "ambiguous", "kernel_wedged")
+
+#: 这几类是确定性门禁/熔断拒绝，不交给自动代码修复循环重跑。
+_NO_REPAIR_ERROR_TYPES = frozenset(
+    {
+        "OutputWriteOnceViolation",
+        "ProvenanceAppendOnlyViolation",
+        "WedgedActionBlocked",
+        "ArcpyDegradedBlocked",
+        "GisAgentTamperBlocked",
+        "GisAgentTamperViolation",
+        "StepBudgetExhausted",
+    }
+)
+
+
+#: 非内核挂死（策略拒绝/共享步预算耗尽）错误类型：绝不计入 kernel_wedged（DAIR-583 P0-2）。
+_NON_WEDGE_ERROR_TYPES = frozenset(
+    {
+        "ArcpyDegradedBlocked",
+        "StepBudgetExhausted",
+        "SharedBudgetExhausted",
+    }
+)
+
+
+def _phase3d_compact_audit(audit: Any) -> dict[str, Any]:
+    """阶段 3d Critic 上下文用：不变量审计压缩摘要（控制 prompt/元数据体积）。"""
+    if not isinstance(audit, Mapping):
+        return {}
+    failures = audit.get("blocking_failures")
+    compact_failures = [
+        {"code": str(item.get("code") or ""), "message": str(item.get("message") or "")[:200]}
+        for item in (failures if isinstance(failures, (list, tuple)) else [])[:10]
+        if isinstance(item, Mapping)
+    ]
+    return {
+        "passed": bool(audit.get("passed")),
+        "summary": str(audit.get("summary") or "")[:400],
+        "blocking_failures": compact_failures,
+    }
+
+
+def _phase3d_compact_critic(result: Mapping[str, Any]) -> dict[str, Any]:
+    """异构 Critic 结果的可落盘摘要（保留判定/隔离证据，裁掉大段 raw 文本）。"""
+    _KEYS_F = ("code", "severity", "message")
+    _KEYS_R = ("ref_id", "hypothesis", "counter_hypothesis", "verdict", "attempts")
+    raw_f = result.get("findings")
+    findings = [
+        {k: item.get(k) for k in _KEYS_F if item.get(k) is not None}
+        for item in (raw_f if isinstance(raw_f, (list, tuple)) else [])[:20]
+        if isinstance(item, Mapping)
+    ]
+    raw_r = result.get("refutations")
+    refs = [
+        {k: item.get(k) for k in _KEYS_R}
+        for item in (raw_r if isinstance(raw_r, (list, tuple)) else [])[:10]
+        if isinstance(item, Mapping)
+    ]
+    rejected = result.get("rejected")
+    usage = result.get("usage")
+    return {
+        "ok": result.get("ok"),
+        "verdict": str(result.get("verdict") or "inconclusive"),
+        "accepted": bool(result.get("accepted")),
+        "critic_model": str(result.get("critic_model") or ""),
+        "requested_critic_model": str(result.get("requested_critic_model") or ""),
+        "same_family": bool(result.get("same_family")),
+        "isolation_level": str(result.get("isolation_level") or ""),
+        "fallback_to_solver": bool(result.get("fallback_to_solver")),
+        "model_swapped": bool(result.get("model_swapped")),
+        "rejected": [str(x) for x in rejected][:20] if isinstance(rejected, (list, tuple)) else [],
+        "findings": findings,
+        "refutations": refs,
+        "error": str(result.get("error") or "")[:500],
+        "usage": dict(usage) if isinstance(usage, Mapping) else {},
+    }
 
 
 def _is_wedged_kernel_timeout(observation: Any) -> bool:
-    """这次失败是不是「内核挂死、中断也没停」的 execute_code 超时（DAIR-473）。
+    """这次失败是不是「内核超时/挂死」的 execute_code 失败（DAIR-473 / DAIR-562 F3 / DAIR-583 P0-2）。
 
-    ``code_runner.run`` 把 ``KernelTimeout`` 映射成 ``TimeoutExpired``，message 带
-    ``did not stop after interrupt``；那意味着代码卡在原生调用里、内核已被硬杀重启，
-    原样重跑不会变好。
+    明确排除两类非挂死情形：
+    - ``ArcpyDegradedBlocked`` / ``degraded_refusal``（DEGRADED 下零执行策略拒绝）；
+    - ``StepBudgetExhausted`` / ``budget_exhausted``（首次 + 自动修复共享步预算耗尽）。
     """
     error = getattr(observation, "error", None) or {}
-    if not isinstance(error, dict) or error.get("type") != "TimeoutExpired":
+    data = getattr(observation, "data", None)
+    if isinstance(data, dict) and (data.get("degraded_refusal") or data.get("budget_exhausted")):
         return False
-    return "did not stop" in str(error.get("message") or "")
+    if isinstance(error, dict):
+        if error.get("degraded_refusal") or error.get("budget_exhausted"):
+            return False
+        if error.get("type") in _NON_WEDGE_ERROR_TYPES:
+            return False
+    if isinstance(data, dict) and data.get("kernel_wedged"):
+        return True
+    if not isinstance(error, dict):
+        return False
+    if error.get("kernel_wedged"):
+        return True
+    if error.get("type") != "TimeoutExpired":
+        return False
+    msg = str(error.get("message") or "").lower()
+    return (
+        "did not stop" in msg
+        or "kernel process killed" in msg
+        or "interrupted" in msg
+        or "timed out" in msg
+        or "exceeded" in msg
+    )
+
+
+def _action_wedge_fingerprints(action: Action) -> set[str]:
+    """为会触发 wedge 的动作计算归一化指纹集合，阻止 wedge 后同动作自动重试（DAIR-562 F3）。"""
+    import hashlib
+
+    tool = str(getattr(action, "tool", "") or "")
+    args = getattr(action, "args", None) or {}
+    fps: set[str] = set()
+    code = str(args.get("code", "") or "")
+    if code.strip():
+        # 去掉注释行与多余空白后的规范化代码哈希
+        norm_lines = [
+            " ".join(line.split())
+            for line in code.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        norm_code = "\n".join(norm_lines)
+        digest = hashlib.sha1(norm_code.encode("utf-8")).hexdigest()[:16]
+        fps.add(f"{tool}:code:{digest}")
+    desc = " ".join(str(args.get("description", "") or "").split()).lower()
+    if desc and len(desc) >= 4:
+        fps.add(f"{tool}:desc:{desc[:120]}")
+    if not fps:
+        raw = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        fps.add(f"{tool}:args:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]}")
+    return fps
 
 
 class AgentLoop:
@@ -153,6 +303,7 @@ class AgentLoop:
         catalog_prewarmer: Any = None,
         should_stop: Callable[[], bool] | None = None,
         plan_gate: Any = None,
+        provenance_tracker: Any = None,
     ):
         self.workspace = Path(workspace)
         self.llm = llm_client
@@ -175,6 +326,7 @@ class AgentLoop:
         #: 计划卡确认闸门（``ui.plan_card.PlanGate`` 之类，只要实现 ``ask(card)``）。
         #: ``None`` = 只打印计划卡、不等人（子代理与无头调用走这条路）。
         self.plan_gate = plan_gate
+        self.provenance_tracker = provenance_tracker or getattr(context, "provenance", None)
         #: ``run()`` 的持久化开关：子代理只留 trace，不写 runs/ 与项目日志。
         self._persist_state = True
         self._hints_seen: list[str] = []
@@ -211,6 +363,8 @@ class AgentLoop:
         self._finish_nudges: set[float] = set()
         self._diagnosis_streak = 0
         self._consecutive_failures = 0
+        #: 连续被硬墙钟打断的 LLM 调用次数（成功一次即清零）。
+        self._llm_timeouts = 0
         #: ``_run_actions`` 中“本动作导致应停止”的标记（ask_user / finish）
         self._stopped_on: Action | None = None
         #: 上一步结束时的产物快照：用来算「本步新增产物」（step_verdict）。
@@ -234,6 +388,11 @@ class AgentLoop:
         self._progress = ProgressLedger(
             extra_ignore_patterns=self.config.progress_ignore_patterns,
             use_default_patterns=self.config.progress_ignore_defaults,
+            exploration_budget=int(
+                8
+                if getattr(self.config, "stall_novel_exec_grace", None) is None
+                else self.config.stall_novel_exec_grace
+            ),
         )
         #: 任务节点图（S4-B）：节点是否完成由证据/断言判定，不信模型自报。
         self._task_graph = TaskGraph()
@@ -246,6 +405,20 @@ class AgentLoop:
         #: finish 已经通过验收、但提示刚发出去：再放一轮让模型读到它（DAIR-473）。
         #: 值为剩余轮数，0 = 没有待放的 grace 轮。
         self._finish_grace: int = 0
+        #: 导致内核 wedge 的动作指纹集合（DAIR-562 F3：wedge 后禁止自动重试同一动作）。
+        self._wedged_actions: set[str] = set()
+        #: 本次 run 内核 wedge 累计次数（>=2 立即熔断）。
+        self._kernel_wedged_count: int = 0
+        #: 本次 run 是否执行过 execute_code / run_recipe（用于区分初期只读侦查与中途空转）。
+        self._has_executed_code: bool = False
+        #: 已成功执行过的 execute_code 代码指纹集合（区分「新代码探索分析」与「重复空转」）。
+        self._seen_exec_fingerprints: set[str] = set()
+        #: output/ 磁盘正式产物快照（用于每轮识别「未调 set_result 但新写盘」的产出，DAIR-569 P0）。
+        self._disk_output_snapshot: dict[str, tuple[str, int, int]] = snapshot_output_artifacts(
+            self.workspace
+        )
+        #: 上一次看到的 output/decisions.json mtime（用于写完决策立即触发前置校验，DAIR-562 F7）。
+        self._decisions_mtime: float = 0.0
 
     # ------------------------------------------------------------------ public
     def run(
@@ -267,6 +440,15 @@ class AgentLoop:
         run_id = new_run_id()
         self.recorder = self.recorder or RunRecorder(run_id, self.workspace / ".gis_agent" / "traces")
         self.state = TaskState(run_id=run_id, goal=goal, workspace=str(self.workspace))
+        self._ttc_scheduler = None
+        self._ttc_plan = None
+        proof = getattr(self.config, "model_proof", None)
+        if isinstance(proof, dict) and proof:
+            # 口径证据必须随 run 落盘：A 道 best_of_n!=1 时基准侧据此作废该格。
+            self.state.metadata["model_proof"] = dict(proof)
+            from .ttc import TTCScheduler
+
+            self._ttc_scheduler = TTCScheduler.from_proof(proof)
         self._last_step_artifacts = set()
         self._pending_step_checks = set()
         self._failed_step_checks = set()
@@ -275,6 +457,11 @@ class AgentLoop:
         self._progress = ProgressLedger(
             extra_ignore_patterns=self.config.progress_ignore_patterns,
             use_default_patterns=self.config.progress_ignore_defaults,
+            exploration_budget=int(
+                8
+                if getattr(self.config, "stall_novel_exec_grace", None) is None
+                else self.config.stall_novel_exec_grace
+            ),
         )
         self._task_graph = TaskGraph()
         self._task_graph_digest = None
@@ -282,8 +469,16 @@ class AgentLoop:
         self._task_graph_nudged = False
         self._finish_grace = 0
         self._review_missing_nudged = False
+        self._wedged_actions = set()
+        self._kernel_wedged_count = 0
+        self._has_executed_code = False
+        self._seen_exec_fingerprints = set()
+        self._disk_output_snapshot = snapshot_output_artifacts(self.workspace)
+        self._decisions_mtime = self._current_decisions_mtime()
         self._deadline = None
         self.context.state = self.state
+        self.context.recorder = self.recorder
+        self.context.gis_agent_frozen = False
         for item in requirements or []:
             if isinstance(item, Requirement):
                 self.state.requirements.append(item)
@@ -371,6 +566,10 @@ class AgentLoop:
             else None
         )
 
+        # DAIR-618：lane C 且体检触发多路径（plan.n_paths >= 2）→ TTC execute/select 接管。
+        # A/B 道与未触发的 C 道（n_paths == 1）零额外执行，原主循环行为不变。
+        self._maybe_run_ttc_multipath(goal, doc_paths)
+
         while self.state.turn < self.config.max_turns and (
             self.state.status == "running" or self._finish_grace > 0
         ):
@@ -387,6 +586,8 @@ class AgentLoop:
                 self._emit("stop_requested", {"reason": self.state.error})
                 break
             if not grace_turn and self._deadline is not None and time.monotonic() > self._deadline:
+                # 优雅收尾协议（DAIR-564 §4.2）：flush 血缘 + 跑 <2s 确定性硬门禁 + 落盘 _interrupted.json
+                self._graceful_deadline_flush()
                 self.state.status = "deadline_exceeded"
                 self.state.error = (
                     f"整跑截止时间已到（run_deadline_seconds={self.config.run_deadline_seconds:g}s，"
@@ -424,6 +625,24 @@ class AgentLoop:
                 )
             except Exception as exc:
                 # Gateway/network outage: stop gracefully instead of crashing.
+                if isinstance(exc, LLMTimeoutError):
+                    # 单次调用被硬墙钟放弃：落 llm_timeout 事件，前几次按失败重试下一轮，
+                    # 而不是静默挂死（DAIR-593：22 分钟零事件）或一次判死整跑。
+                    self._llm_timeouts += 1
+                    timeout_payload = {
+                        "turn": self.state.turn,
+                        "model": str(getattr(getattr(self.llm, "config", None), "model", "")),
+                        "timeout_seconds": float(getattr(exc, "timeout_seconds", 0.0) or 0.0),
+                        "attempt": self._llm_timeouts,
+                        "error": str(exc)[:300],
+                    }
+                    self.recorder.record("llm_timeout", timeout_payload)
+                    self._emit("llm_timeout", timeout_payload)
+                    if (
+                        not grace_turn
+                        and self._llm_timeouts < max(1, int(self.config.llm_timeout_retries))
+                    ):
+                        continue
                 if grace_turn:
                     # grace 轮只是让模型读到 finish 后的提示：模型掉线不该把一次
                     # 已经通过验收的 run 抹成 llm_unavailable（DAIR-473）。
@@ -435,6 +654,7 @@ class AgentLoop:
                 self.recorder.record("llm_error", {"error": str(exc)[:500]})
                 self._emit("llm_error", {"error": str(exc)[:300]})
                 break
+            self._llm_timeouts = 0
             self.recorder.record(
                 "llm_result",
                 {
@@ -483,8 +703,25 @@ class AgentLoop:
 
             # Speed guardrails: exploration budget + failure escalation.
             self._update_guards(actions, turn_observations)
-            # 账本放在守卫之后：守卫按轮次催收尾，账本记「这几轮到底有没有新东西」。
-            self._track_progress(turn_observations, actions)
+            # 账本放在守卫之后：守卫按轮次催收尾，账本记「这几轮到底有没有新东西」；
+            # 连续 stalled_rounds >= stall_abort_rounds（默认 3）触发熔断（DAIR-562 F3）。
+            if self._track_progress(turn_observations, actions):
+                stop = True
+            if self._kernel_wedged_count >= 2 and self.state.status == "running":
+                self.state.status = "blocked"
+                self.state.error = (
+                    f"内核连续超时挂死（kernel_wedged={self._kernel_wedged_count} 次），已熔断终止"
+                )
+                if self.recorder is not None:
+                    self.recorder.record(
+                        "kernel_wedge_circuit_breaker",
+                        {"turn": self.state.turn, "wedged_count": self._kernel_wedged_count},
+                    )
+                self._emit(
+                    "kernel_wedge_circuit_breaker",
+                    {"turn": self.state.turn, "wedged_count": self._kernel_wedged_count},
+                )
+                stop = True
             if stop:
                 break
 
@@ -586,6 +823,7 @@ class AgentLoop:
         # 续跑也要重置「本步新增产物」快照：否则第一个 execute_code 会把断点前的
         # 历史产物全当本步新增，命中过期 check，往 hint 里塞过期断言（DAIR-456）。
         self._last_step_artifacts = set(state.artifacts)
+        self._disk_output_snapshot = snapshot_output_artifacts(self.workspace)
         # 节点图从恢复的 tasklist 重建（旧 state 没有 requirement_ids 也给默认值）。
         self._task_graph = TaskGraph.from_state(state)
         return self._continue()
@@ -666,31 +904,145 @@ class AgentLoop:
 
     def _track_progress(
         self, observations: list[Observation], actions: list[Action]
-    ) -> None:
-        """每轮记一次新证据并写 trace；连续 2 轮空转时提示模型二选一。
+    ) -> bool:
+        """每轮记一次新证据并写 trace；连续 2 轮空转提示，连续 ≥3 轮触发熔断（DAIR-562 F3 / DAIR-569 P0）。
 
-        只加事实与一条提示：不改 ``Observation.ok``、不 break、不碰 ``state.status``。
-        同一次 stall 只提示一次，恢复后再 stall 可以再提示。
+        返回 True 表示触发了熔断，主循环应立即退出。
         """
+        # DAIR-569 P0：每轮同步扫描 output/ 磁盘新增的正式产出，兜底补登记「仅 print 未调 set_result」
+        # 的新文件；仅计本次新创建且非过程件的路径（临时件与重复覆写不计进展）。
+        prev_disk = getattr(self, "_disk_output_snapshot", None)
+        if prev_disk is None:
+            prev_disk = {}
+        current_disk = snapshot_output_artifacts(self.workspace)
+        disk_created = diff_created_output_artifacts(prev_disk, current_disk)
+        self._disk_output_snapshot = current_disk
+        disk_deliverables = [
+            path for path in disk_created if not is_noise_artifact(path, self._progress._ignore)
+        ]
+        if disk_deliverables and self.state is not None:
+            for path in disk_deliverables:
+                self.state.add_artifact(path)
+            for act, obs in zip(actions, observations):
+                if (
+                    getattr(act, "kind", "") == "tool"
+                    and getattr(act, "tool", "") in ("execute_code", "run_recipe")
+                    and getattr(obs, "ok", False)
+                ):
+                    existing_obs = set()
+                    for existing_p in getattr(obs, "artifacts", None) or []:
+                        if not existing_p:
+                            continue
+                        try:
+                            existing_obs.add(str(Path(str(existing_p)).resolve()).lower().replace("\\", "/"))
+                        except OSError:
+                            existing_obs.add(str(existing_p).lower().replace("\\", "/"))
+                    for path in disk_deliverables:
+                        try:
+                            norm_p = str(Path(path).resolve()).lower().replace("\\", "/")
+                        except OSError:
+                            norm_p = path.lower().replace("\\", "/")
+                        if norm_p not in existing_obs:
+                            obs.artifacts.append(path)
+                            existing_obs.add(norm_p)
+                    break
+
+        # DAIR-569 复验 P0：先算「本轮有没有首次出现的代码 + 执行成功」，再记账。
+        # 只读侦查（CRS 反推、范围核对）没有产物，光看 Observation 认不出来；
+        # 把预算内的新代码执行计为证据，熔断才回到「连续 stalled_rounds 轮无进展」
+        # 的本义，而不是「侦查链后的第一次重复代码」就杀。
+        # DAIR-576 F2：wedge 只是「这一次执行挂了」，不是「余下所有执行都不算证据」。
+        # 原先整段被 `if not kernel_wedged` 跳过，而 kernel_wedged 在 run 内没有清除点，
+        # 于是换通道后的成功执行也不计证据、stalled_rounds 照常累加，3 轮即熔断
+        # （B2 实测 0/10 blocked）。现在成功执行照常计入证据，并把 wedge 标记清零
+        # （执行通道已被证明可用）；两道防重复挂死的闸不受影响：_wedged_actions 仍拉黑
+        # 同一动作、_kernel_wedged_count >= 2 仍立即熔断、单步预算仍收紧到 45s。
+        novel_ok_exec = False
+        seen_fps = getattr(self, "_seen_exec_fingerprints", None)
+        if seen_fps is None:
+            seen_fps = set()
+            self._seen_exec_fingerprints = seen_fps
+        for act, obs in zip(actions, observations):
+            if (
+                getattr(act, "kind", "") == "tool"
+                and getattr(act, "tool", "") in ("execute_code", "run_recipe")
+                and getattr(obs, "ok", False)
+            ):
+                if self.state is not None and getattr(self.state, "kernel_wedged", False):
+                    self.state.kernel_wedged = False
+                    payload = {
+                        "turn": int(self.state.turn or 0),
+                        "wedged_count": int(self._kernel_wedged_count),
+                    }
+                    if self.recorder is not None:
+                        self.recorder.record("kernel_recovered", payload)
+                    self._emit("kernel_recovered", payload)
+                if getattr(act, "tool", "") != "execute_code":
+                    continue
+                code_fps = {fp for fp in _action_wedge_fingerprints(act) if ":code:" in fp}
+                if code_fps and not (code_fps <= seen_fps):
+                    novel_ok_exec = True
+                    seen_fps.update(code_fps)
         finish_called = any(a.kind == "tool" and a.tool == "finish" for a in actions)
         self._progress.observe(
             int(self.state.turn or 0),
             observations,
             self.state,
             finish_called=finish_called,
+            novel_executions=1 if novel_ok_exec else 0,
         )
         # 被用户停止 / ask_user 暂停 / finish 已收尾的这一轮不算「完整的一轮」：
         # 不再发账本事件（收尾顺序是 stop_requested → run_end，后面不该再插事件）。
         if self.state.status != "running":
-            return
+            return False
         summary = self._progress.summary()
         if self.recorder is not None:
             self.recorder.record("progress_ledger", summary)
         self._emit("progress_ledger", summary)
-        if not self._progress.needs_stall_prompt():
-            return
-        self._progress.mark_stall_prompted()
+
+        # DAIR-562 F3 / DAIR-569 P0：连续 stalled_rounds >= stall_abort_rounds（默认 3）触发熔断。
+        # 保留两条既有边界：
+        # 1) 本轮已经到达 max_turns → 仍由外层按 max_turns 收口（不覆写既有语义）；
+        # 2) 纯初期只读侦查刚触发探索预算提醒的那一轮（未发生 wedge、未执行代码）→ 放一轮让模型响应提醒。
+        # 只读侦查的证据认定已前移到记账（见上）：预算内（stall_novel_exec_grace，默认 8 次，
+        # 每次真实进展后重置）的新代码成功执行会清零 stalled_rounds；预算耗尽后，
+        # 失败、重复代码、只读空转或 wedge 后空转一律在连续 stalled_rounds >= abort_at 严格熔断。
+        abort_at = int(getattr(self.config, "stall_abort_rounds", 3) or 0)
         limit = int(getattr(self.config, "max_turns", 0) or 0)
+        in_initial_diag_grace = (
+            not getattr(self, "_has_executed_code", False)
+            and getattr(self, "_kernel_wedged_count", 0) == 0
+            and self._diagnosis_streak > 0
+            and self._diagnosis_streak <= int(getattr(self.config, "max_diagnosis_turns", 3) or 3) + 1
+        )
+        if (
+            abort_at > 0
+            and self._progress.stalled_rounds >= abort_at
+            and not (limit > 0 and int(self.state.turn or 0) >= limit)
+            and not in_initial_diag_grace
+        ):
+            wedged = bool(getattr(self.state, "kernel_wedged", False))
+            self.state.status = "blocked" if wedged else "stalled"
+            self.state.error = (
+                f"连续 {self._progress.stalled_rounds} 轮无新进展"
+                f"（stalled_rounds={self._progress.stalled_rounds} ≥ {abort_at}），已触发熔断终止"
+                + ("（此前发生 kernel_wedged）" if wedged else "")
+            )
+            payload = {
+                "turn": int(self.state.turn or 0),
+                "stalled_rounds": int(self._progress.stalled_rounds),
+                "threshold": abort_at,
+                "kernel_wedged": wedged,
+                "status": self.state.status,
+            }
+            if self.recorder is not None:
+                self.recorder.record("stall_circuit_breaker", payload)
+            self._emit("stall_circuit_breaker", payload)
+            return True
+
+        if not self._progress.needs_stall_prompt():
+            return False
+        self._progress.mark_stall_prompted()
         used = f"已用 {self.state.turn}/{limit} 轮" if limit > 0 else f"已用 {self.state.turn} 轮"
         self._append_user(
             f"[系统提示] 最近 {self._progress.stalled_rounds} 轮没有新增产物、没有新增断言检查，"
@@ -699,6 +1051,7 @@ class AgentLoop:
             "2）还没做完 → 明确换一种方法重规划（换什么数据/工具/参数），"
             "不要重复同样的调用。"
         )
+        return False
 
     # ------------------------------------------------------------- task graph
     def _track_task_graph(self, action: Action, observation: Observation) -> None:
@@ -966,17 +1319,38 @@ class AgentLoop:
             return observation, True
 
         if action.tool == "execute_code":
-            # S6-A2：提示改到执行**前**（一次性软闸）。命中时不执行代码，返回
-            # ok=True 的观察；同一 recipe 每 run 只拦一次，第二次提交直接执行。
-            observation = self._preflight_recipe(action)
-            preflight = observation is not None
-            if not preflight:
-                observation = self._run_code_with_repair(action)
-                if observation.ok:
-                    # 埋点 + 提示：有高分配方候选却写了代码。每 recipe 每 run 只提示一次，
-                    # 不阻断、不改 ok、不触发 repair。
-                    self._note_recipe_miss(action, observation)
+            self._has_executed_code = True
+            # DAIR-562 F3：wedge 后同一动作禁止自动重试，直接置 blocked 返回（不进内核、不进 repair）。
+            fps = _action_wedge_fingerprints(action)
+            if fps & getattr(self, "_wedged_actions", set()):
+                observation = Observation(
+                    ok=False,
+                    summary="已熔断（blocked）：该动作此前触发内核超时挂死（kernel_wedged=true），禁止重复执行同一动作。",
+                    data={"kernel_wedged": True, "blocked": True},
+                    error={
+                        "type": "WedgedActionBlocked",
+                        "message": "同一动作在 kernel_wedged 后不得自动重试，该步骤已置 blocked",
+                        "kernel_wedged": True,
+                    },
+                    hint="不要重复提交导致内核挂死的代码；请立即换用纯 Python/轻量方式，或汇总当前已完成产出调用 finish。",
+                )
+                preflight = False
+            else:
+                # S6-A2：提示改到执行**前**（一次性软闸）。命中时不执行代码，返回
+                # ok=True 的观察；同一 recipe 每 run 只拦一次，第二次提交直接执行。
+                observation = self._preflight_recipe(action)
+                preflight = observation is not None
+                if not preflight:
+                    observation = self._run_code_with_repair(action)
+                    if _is_wedged_kernel_timeout(observation):
+                        self._record_kernel_wedge(action, observation)
+                    elif observation.ok:
+                        # 埋点 + 提示：有高分配方候选却写了代码。每 recipe 每 run 只提示一次，
+                        # 不阻断、不改 ok、不触发 repair。
+                        self._note_recipe_miss(action, observation)
         else:
+            if action.tool == "run_recipe":
+                self._has_executed_code = True
             preflight = False
             observation = self.registry.execute(action.tool, action.args, self.context)
             observation = self._enrich_failure(observation)
@@ -1014,10 +1388,108 @@ class AgentLoop:
         # 预检回合没有执行代码、也没有新产物：不能判 checks（S6-A2）。
         if not preflight:
             self._step_verdict(action, observation)
+            self._frontload_decision_verify(action, observation)
         # 任务节点图（S4-B）：把本步产物/断言结论落到节点上（只记账）。
         self._track_task_graph(action, observation)
         self._emit("tool_result", {"tool": action.tool, "ok": observation.ok, "summary": observation.summary})
         return observation, False
+
+    def _current_decisions_mtime(self) -> float:
+        try:
+            path = self.workspace / "output" / "decisions.json"
+            return path.stat().st_mtime if path.is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    def _frontload_decision_verify(self, action: Action, observation: Observation) -> None:
+        """DAIR-562 F7：写完 output/decisions.json 当轮立即触发确定性前置校验（<50ms）。
+
+        失败时把具体问题挂到本轮 observation.hint，当轮修复，避免拖到尾部堆叠多次
+        verify_outputs（B2 实测尾部 3 次全失败共 40.7s）。
+        """
+        if action.tool not in ("execute_code", "run_recipe") or not observation.ok:
+            return
+        mtime = self._current_decisions_mtime()
+        if mtime <= 0.0 or mtime == getattr(self, "_decisions_mtime", 0.0):
+            return
+        self._decisions_mtime = mtime
+        dec_path = str((self.workspace / "output" / "decisions.json").resolve())
+        if self.state is not None:
+            self.state.add_artifact(dec_path)
+        if dec_path not in observation.artifacts:
+            observation.artifacts.append(dec_path)
+        result = verify_decisions_fast(self.workspace)
+        if not result or not result.get("checked"):
+            return
+        if isinstance(observation.data, dict):
+            observation.data["decision_check"] = result
+        elif observation.data is None:
+            observation.data = {"decision_check": result}
+        if not result.get("ok"):
+            note = f"[决策前置校验未通过，请本轮立即修复] {result.get('summary')}"
+            observation.hint = (observation.hint + "\n" + note) if observation.hint else note
+        if self.recorder is not None:
+            self.recorder.record("decision_verified", result)
+
+    def _record_kernel_wedge(self, action: Action, observation: Observation) -> None:
+        """记录内核超时挂死（DAIR-562 F3 / DAIR-583 P0-2）：置 kernel_wedged=True、拉黑同动作、把活跃步骤置 blocked。
+
+        防重入保护：``ArcpyDegradedBlocked``（零执行拒绝）与 ``StepBudgetExhausted``
+        （共享步预算耗尽）绝对不计 wedge、不递增 ``_kernel_wedged_count``。
+
+        降级标记不在这里做：只有 **ArcPy 通道**的 wedge 才该切
+        ``DEGRADED_FAST_GEO``，由 ``DualEngineRunner.run`` 在 arcpy 路径上自己判断；
+        FastGeo 超时同样带 ``kernel_wedged=True``，在这里无条件 mark 会误废 ArcPy
+        通道（DAIR-567 审查打回）。
+        """
+        err = getattr(observation, "error", None)
+        obs_data = getattr(observation, "data", None)
+        if (
+            (isinstance(err, dict) and (err.get("type") in _NON_WEDGE_ERROR_TYPES or err.get("degraded_refusal") or err.get("budget_exhausted")))
+            or (isinstance(obs_data, dict) and (obs_data.get("degraded_refusal") or obs_data.get("budget_exhausted")))
+        ):
+            return
+        if self.state is not None:
+            self.state.kernel_wedged = True
+            for item in self.state.tasklist:
+                if item.status == "running":
+                    item.status = "blocked"
+                    item.detail = "kernel_wedged: 单工具执行超时熔断，已终止当前步骤"
+        self._kernel_wedged_count = getattr(self, "_kernel_wedged_count", 0) + 1
+        if not hasattr(self, "_wedged_actions") or self._wedged_actions is None:
+            self._wedged_actions = set()
+        self._wedged_actions.update(_action_wedge_fingerprints(action))
+        if isinstance(observation.data, dict):
+            observation.data["kernel_wedged"] = True
+            observation.data["blocked"] = True
+        else:
+            observation.data = {"kernel_wedged": True, "blocked": True}
+        if isinstance(observation.error, dict):
+            observation.error["kernel_wedged"] = True
+        note = (
+            "内核超时挂死（kernel_wedged=true）已中断并置当前步骤为 blocked；"
+            "严禁重试同一代码/动作，请改用轻量方案或汇总现有产出调用 finish。"
+        )
+        if note not in (observation.hint or ""):
+            observation.hint = (observation.hint + "\n" + note) if observation.hint else note
+        if self.recorder is not None:
+            self.recorder.record(
+                "kernel_wedged",
+                {
+                    "tool": action.tool,
+                    "turn": int(getattr(self.state, "turn", 0) or 0),
+                    "wedged_count": self._kernel_wedged_count,
+                    "summary": observation.summary[:300],
+                },
+            )
+        self._emit(
+            "kernel_wedged",
+            {
+                "tool": action.tool,
+                "turn": int(getattr(self.state, "turn", 0) or 0),
+                "wedged_count": self._kernel_wedged_count,
+            },
+        )
 
     # ------------------------------------------------------------- step verdict
     #: step 级断言只跑「结构体检已算过」的廉价类型（配方校验口径）。
@@ -1034,6 +1506,14 @@ class AgentLoop:
             "fields_present",
             "count_equal",
             "conservation.count_matches",
+            "conservation.sum_equals",
+            "dimension.unit_feasibility",
+            "geodesic.planar_vs_ellipsoid",
+            "conservation.mixed_unit_inversion",
+            "conservation.transition_matrix",
+            "raster.categorical_integrity",
+            "raster.grid_alignment",
+            "provenance.decision_matches_execution",
         }
     )
 
@@ -1091,7 +1571,7 @@ class AgentLoop:
             # （DAIR-462）。
             self._pending_step_checks |= self._cheap_check_keys_hitting(fresh)
             return
-        if not scope:
+        if not scope and not (hook and fresh):
             return
 
         facts = self._cached_structural_facts()
@@ -1122,11 +1602,19 @@ class AgentLoop:
                 if key not in scope:
                     continue
                 matched += 1
+                # DAIR-562 F1：未能在题面 grounding 的检查项降级为 unverifiable，不参与判决。
+                if check.get("unverifiable") or str(getattr(requirement, "status", "")).lower() == "unverifiable":
+                    self._note_skip(skipped, requirement.id, kind, "unverifiable")
+                    pending.discard(key)
+                    continue
                 if kind not in self._CHEAP_CHECK_TYPES:
                     self._note_skip(skipped, requirement.id, kind, "not cheap")
                     continue
-                record = self._cheap_fact(check_path, facts)
-                verdict, detail = self._eval_cheap_check(kind, check, record) if record else (None, "")
+                if kind in {"conservation.sum_equals", "dimension.unit_feasibility"}:
+                    verdict, detail = self._eval_cheap_check(kind, check, {"path": check_path})
+                else:
+                    record = self._cheap_fact(check_path, facts)
+                    verdict, detail = self._eval_cheap_check(kind, check, record) if record else (None, "")
                 if verdict is None:
                     self._note_skip(skipped, requirement.id, kind, "no cheap facts")
                     # 产物还在就留到下一次验收之后再判；产物已被删掉的不再挂着。
@@ -1154,6 +1642,78 @@ class AgentLoop:
                     else:
                         rejudged.append(check_path)
                     self._failed_step_checks.add(check_path)
+
+        # DAIR-562 F5：本步刚写出带面积字段的 shapefile / decisions.json 时，自动跑毫秒级
+        # 纯 Python 守恒 + 分组量纲检查（conservation.sum_equals / dimension.unit_feasibility），
+        # 即使需求提取器未显式写出这两条 check 也能第一时间拦截。
+        if hook and fresh:
+            seen_types = {(item.get("type"), item.get("path")) for item in judged}
+            for item in run_workspace_conservation_checks(self.workspace):
+                ctype = str(item.get("type") or "")
+                cpath = str(item.get("path") or "")
+                if (ctype, cpath) in seen_types:
+                    continue
+                if cpath and not self._path_hits_any(cpath, fresh) and cpath != "output/decisions.json":
+                    continue
+                matched += 1
+                checked += 1
+                ok_flag = bool(item.get("ok"))
+                judged.append({"req": "auto", "type": ctype, "path": cpath, "ok": ok_flag})
+                if ok_flag:
+                    passed += 1
+                else:
+                    fail_entry = {
+                        "req": "auto",
+                        "type": ctype,
+                        "detail": str(item.get("detail") or ""),
+                        "path": cpath,
+                    }
+                    failed.append(fail_entry)
+                    newly_failed.append(fail_entry)
+        # DAIR-564 §3.1：单步写盘检测到 decisions.json 或新空间产物时，非阻断附加快速
+        # 确定性 invariant_flags 到 step_verdict 与 hint，促使模型当轮修正（绝不改 observation.ok）。
+        invariant_flags: list[dict[str, Any]] = []
+        if hook and fresh and getattr(self.config, "invariant_gate_enabled", True):
+            try:
+                from ..review.invariants import run_invariant_audit
+
+                prov_snap = (
+                    getattr(self.provenance_tracker, "snapshot", None)
+                    if self.provenance_tracker is not None
+                    else None
+                )
+                inv_rep = run_invariant_audit(
+                    self.workspace,
+                    forensics=self._get_forensics_report(run_if_missing=False),
+                    provenance=prov_snap,
+                    provenance_mode="verify",
+                    max_topo_seconds=1.0,
+                    allow_fast_python=False,
+                )
+                for f in inv_rep.blocking_failures:
+                    invariant_flags.append(
+                        {
+                            "code": f.code,
+                            "severity": f.severity,
+                            "dataset": f.dataset,
+                            "message": f.message,
+                        }
+                    )
+                    if not any(f.message in str(item.get("detail") or "") for item in failed):
+                        matched += 1
+                        checked += 1
+                        fail_entry = {
+                            "req": "invariant",
+                            "type": f.code,
+                            "detail": f.message,
+                            "path": f.dataset,
+                        }
+                        failed.append(fail_entry)
+                        newly_failed.append(fail_entry)
+                        judged.append({"req": "invariant", "type": f.code, "path": f.dataset, "ok": False})
+            except Exception as exc:
+                logger.debug("step invariant flags failed: %s", exc)
+
         # 产物已被删掉的挂起项一并清掉，不然后面每次验收都白判一遍。
         self._pending_step_checks = {key for key in pending if self._path_hits_any(key[0], current)}
         if not matched:
@@ -1171,6 +1731,8 @@ class AgentLoop:
             # 结论没变的重判（不算新证据；progress 账本会把它从 checked 里扣掉）
             "rejudged": rejudged,
         }
+        if invariant_flags:
+            payload["invariant_flags"] = invariant_flags
         if isinstance(observation.data, dict):
             observation.data["step_verdict"] = payload
         elif observation.data is None:
@@ -1391,6 +1953,23 @@ class AgentLoop:
             present = [str(item) for item in fields]
             missing = [item for item in required if item not in present]
             return not missing, f"缺字段 {missing}（现有 {len(present)} 个）"
+        if kind in {"conservation.sum_equals", "dimension.unit_feasibility"}:
+            check_path = str(check.get("path") or record.get("path") or "").strip() or None
+            rel_tol = float(check.get("rel_tol", 0.02) or 0.02)
+            shift_threshold = float(check.get("shift_threshold", 10.0) or 10.0)
+            outcomes = run_workspace_conservation_checks(
+                self.workspace,
+                target_path=check_path if (check_path and check_path.lower().endswith(".shp")) else None,
+                rel_tol=rel_tol,
+                shift_threshold=shift_threshold,
+            )
+            matched_outcomes = [item for item in outcomes if item.get("type") == kind]
+            if not matched_outcomes:
+                return None, ""
+            failed_items = [item for item in matched_outcomes if not item.get("ok")]
+            if failed_items:
+                return False, "；".join(str(item.get("detail") or "") for item in failed_items[:3])
+            return True, str(matched_outcomes[0].get("detail") or "")
         return None, ""
 
     def _check_workspace_hygiene(self, observation: Observation) -> None:
@@ -1445,8 +2024,8 @@ class AgentLoop:
         note = (
             "output/ 下发现过程残留（下划线开头的临时件）："
             + "、".join(fresh[:5])
-            + "。交付前必须删除（考卷要求提交时删除非必要过程数据），"
-            "建议现在就用 arcpy.Delete_management / os.remove 清掉。"
+            + "。请勿在运行中途用 os.remove 删写 output/ 文件（易触发 ArcPy 数据集锁死）；"
+            "临时件将在 run 收尾自动清理。"
         )
         observation.hint = (observation.hint + "\n" + note) if observation.hint else note
         self.recorder and self.recorder.record("output_residue", {"files": fresh[:8]})
@@ -1471,15 +2050,25 @@ class AgentLoop:
         from .tools import effective_exec_timeout
 
         budget = effective_exec_timeout(action.args, self.context, self.config.exec_timeout)
+        cfg_cap = float(getattr(self.config, "max_exec_timeout", 0.0) or 0.0)
+        if cfg_cap > 0:
+            budget = min(budget, cfg_cap)
+        if getattr(self, "_kernel_wedged_count", 0) > 0:
+            # 发生过内核挂死后收紧单步上限，避免再次长挂拖死整 run（DAIR-562 F3）。
+            budget = min(budget, 45.0)
         deadline = time.monotonic() + budget
-        observation = self.registry.execute("execute_code", action.args, self.context)
+        args_with_budget = dict(action.args or {})
+        args_with_budget["timeout_seconds"] = budget
+        observation = self.registry.execute("execute_code", args_with_budget, self.context)
         observation = self._enrich_failure(observation)
         if observation.ok or self.repairer is None:
             return observation
+        err_type = str((observation.error or {}).get("type") or "")
+        if err_type in _NO_REPAIR_ERROR_TYPES:
+            return observation
         if _is_wedged_kernel_timeout(observation):
-            # 内核挂死后修复循环只会把同一段代码再跑一遍（DAIR-472：566s 超时后又
-            # 耗 97s 修复，最后还是失败）。超时是「这步不能这么跑」，不是「代码写错」，
-            # 直接把失败交回主循环让模型换思路；repair 语义本身不变。
+            # 内核挂死后修复循环只会把同一段代码再跑一遍（DAIR-472 / DAIR-562 F3）。
+            # 超时是「这步不能这么跑」，不是「代码写错」，直接交回主循环置 blocked。
             return observation
 
         catalog_digest = self._focused_catalog_digest(str(action.args.get("code", "")))
@@ -1489,18 +2078,34 @@ class AgentLoop:
             self.recorder.record("repair_attempt", record.to_dict())
             self._emit("repair_attempt", record.to_dict())
 
+        initial_engine: str | None = None
+        if isinstance(observation.data, dict):
+            raw_eng = str(observation.data.get("engine") or "").strip().lower()
+            if raw_eng in ("fast_geo", "arcpy"):
+                initial_engine = raw_eng
+
         try:
-            repaired, fixed_code, attempts = self.repairer.run(
-                intent=str(action.args.get("description", "") or self.state.goal),
-                code=str(action.args.get("code", "") or ""),
-                observation=observation,
-                catalog_digest=catalog_digest,
-                recipes_digest=recipes_digest,
-                timeout=budget,
-                workspace=str(self.workspace),
-                on_attempt=_on_attempt,
-                deadline=deadline,
-            )
+            repair_kwargs: dict[str, Any] = {
+                "intent": str(action.args.get("description", "") or self.state.goal),
+                "code": str(action.args.get("code", "") or ""),
+                "observation": observation,
+                "catalog_digest": catalog_digest,
+                "recipes_digest": recipes_digest,
+                "timeout": budget,
+                "workspace": str(self.workspace),
+                "on_attempt": _on_attempt,
+                "deadline": deadline,
+                "preferred_engine": initial_engine,
+                "gis_agent_frozen": bool(getattr(self.context, "gis_agent_frozen", False)),
+                "recorder": self.recorder,
+            }
+            try:
+                repaired, fixed_code, attempts = self.repairer.run(**repair_kwargs)
+            except TypeError:
+                # 兼容仅声明旧签名的单测桩对象
+                for extra_k in ("preferred_engine", "gis_agent_frozen", "recorder"):
+                    repair_kwargs.pop(extra_k, None)
+                repaired, fixed_code, attempts = self.repairer.run(**repair_kwargs)
         except Exception as exc:
             # 修复本身出错（最典型的是修复时模型网关断了）不能把整个 run 拖死：
             # 以前 LLMError 会一路冒到 runner，整次运行记成 runner_error、产物作废。
@@ -1513,6 +2118,56 @@ class AgentLoop:
         if repaired.ok:
             for path in repaired.artifacts:
                 self.state.add_artifact(path)
+            # DAIR-583 P0-1 & P0-3：自动修复成功后同样补记执行血缘并封存 decisions.json 取证哈希
+            try:
+                from ..forensics.profiler import load_forensics_report
+                from ..runtime.provenance import (
+                    ProvenanceTracker,
+                    seal_decisions_evidence,
+                    verify_and_bind_provenance,
+                )
+
+                tracker = self.provenance_tracker or getattr(self.context, "provenance", None)
+                if tracker is None:
+                    tracker = ProvenanceTracker(self.workspace)
+                    self.provenance_tracker = tracker
+                    if self.context is not None:
+                        self.context.provenance = tracker
+                eng_raw = str(
+                    (repaired.data.get("engine") if isinstance(repaired.data, dict) else "")
+                    or getattr(self.code_runner, "last_backend", "")
+                    or "fast_geo"
+                )
+                eng_lit = "arcpy" if "arcpy" in eng_raw.lower() else "fast_geo"
+                forensics_rep = load_forensics_report(self.workspace)
+                tracker.record_execution(
+                    fixed_code or str(action.args.get("code", "") or ""),
+                    engine=eng_lit,
+                    ok=True,
+                    artifacts=repaired.artifacts,
+                    forensics=forensics_rep,
+                )
+                if (self.workspace / "output" / "decisions.json").is_file():
+                    if self.recorder is not None and hasattr(self.recorder, "flush"):
+                        self.recorder.flush()
+                    trace_p = getattr(self.recorder, "jsonl_path", None)
+                    if getattr(self.config, "provenance_autofill_missing", False):
+                        verify_and_bind_provenance(
+                            self.workspace,
+                            tracker.snapshot,
+                            forensics_rep,
+                            mode="autofill_missing",
+                            seal_evidence=True,
+                            trace_path=trace_p,
+                        )
+                    else:
+                        seal_decisions_evidence(
+                            self.workspace,
+                            tracker.snapshot,
+                            trace_path=trace_p,
+                        )
+            except Exception as exc:
+                logger.debug("repaired execution provenance record failed: %s", exc)
             return Observation(
                 ok=True,
                 summary=f"{repaired.summary}（自动修复 {len(attempts)} 次）",
@@ -1541,7 +2196,40 @@ class AgentLoop:
         gate = self._finish_review_gate(observation)
         if gate is not None:
             return gate, False
-        verdict = self.verifier.verify(self.state) if self.verifier is not None else {"pass": True, "summary": "未配置验证器"}
+        if self.verifier is not None:
+            verdict = self.verifier.verify(self.state)
+        elif getattr(self.config, "invariant_gate_enabled", True):
+            # 即使未配置 LLM Verifier，确定性空间物理与守恒硬门禁依然必跑（DAIR-564 §3.1）
+            from ..review.invariants import run_invariant_audit
+
+            prov_snap = (
+                getattr(self.provenance_tracker, "snapshot", None)
+                if self.provenance_tracker is not None
+                else None
+            )
+            inv_rep = run_invariant_audit(
+                self.workspace,
+                forensics=self._get_forensics_report(run_if_missing=False),
+                provenance=prov_snap,
+                provenance_mode="autofill_missing" if getattr(self.config, "provenance_autofill_missing", False) else "verify",
+            )
+            verdict = {
+                "pass": inv_rep.passed,
+                "summary": inv_rep.summary,
+                "invariant_audit": inv_rep.to_dict(),
+                "gis_contract_block": inv_rep.gis_contract_block,
+                "hard_block": inv_rep.hard_block,
+                "problems": [f"{f.code}: {f.message}" for f in inv_rep.blocking_failures],
+                "missing": [],
+                "repair_hint": "；".join(f.detail or f.message for f in inv_rep.blocking_failures[:3]),
+            }
+        else:
+            verdict = {"pass": True, "summary": "未配置验证器"}
+        # T1 触发器：首验未全绿 → 记录 N=4 升级决策（只增不减，A 道不触发）。
+        self._record_ttc_escalation(verdict)
+        # DAIR-617 Phase 3d 真执行接线：B 道确定性反证 / C 道异构 Critic。
+        # A 道（model_proof 两项均 False 或无 proof）原样返回：零额外调用、零行为变化。
+        verdict = self._apply_phase3d_verification(verdict)
         # 双复核结论进验收数据（成果包/溯源/UI 都能看到）；没开启时不塞空字段。
         review = dict(getattr(self.state, "review", {}) or {})
         if getattr(self.config, "review_enabled", False) and review:
@@ -1553,9 +2241,10 @@ class AgentLoop:
         artifacts_now = self._artifact_signature()
         repeated = bool(
             not verdict.get("pass")
-            # 合规阻断不降级：版面/语义问题可以先放行后人工补，未审图的国界图不行。
-            # 允许降级等于“同一个阻断理由连拒三次就把图发出去”，比误报危险得多。
+            # 合规阻断与 5 类 GIS 合约硬门禁（DAIR-564 §3.1）永久禁止走同理由重复降级放行：
+            # 宁可明确 status="failed" 暴露物理/守恒/溯源错误，绝不静默洗白为 C/D。
             and not verdict.get("hard_block")
+            and not verdict.get("gis_contract_block")
             # 签名全空 = 没拿到任何具体理由，那就不存在“同一理由”，不许降级
             and any(signature)
             and self._last_rejection is not None
@@ -1570,10 +2259,55 @@ class AgentLoop:
         self.recorder.record("verification", verdict)
         self._emit("verification", verdict)
 
+        # DAIR-583 P1-4：把显式语义验收状态写入 TaskState.verification，确保落盘 run JSON 与报告可见
+        sem_obj = verdict.get("semantic") if isinstance(verdict.get("semantic"), dict) else {}
+        sem_status = str(verdict.get("semantic_status") or sem_obj.get("status") or "")
+        if not sem_status:
+            if sem_obj.get("unavailable"):
+                sem_status = "unavailable"
+            elif sem_obj.get("skipped"):
+                sem_status = "skipped"
+            elif sem_obj.get("pass") is True:
+                sem_status = "passed"
+            elif sem_obj.get("pass") is False:
+                sem_status = "failed"
+            else:
+                sem_status = "skipped"
+        sem_verified = bool(
+            verdict.get("semantic_verified")
+            if "semantic_verified" in verdict
+            else (sem_status == "passed" and sem_obj.get("pass") is True)
+        )
+        sem_unavail = bool(
+            verdict.get("semantic_unavailable")
+            if "semantic_unavailable" in verdict
+            else (sem_status == "unavailable" or bool(sem_obj.get("unavailable")))
+        )
+        ver_level = str(
+            verdict.get("verification_level")
+            or ("full" if (verdict.get("pass") and sem_verified) else ("deterministic_only" if verdict.get("pass") else "failed"))
+        )
+        if self.state is not None:
+            self.state.verification = {
+                "pass": bool(verdict.get("pass")),
+                "degraded": bool(verdict.get("degraded", False)),
+                "semantic_status": sem_status,
+                "semantic_verified": sem_verified,
+                "semantic_unavailable": sem_unavail,
+                "verification_level": ver_level,
+                "semantic_note": str(sem_obj.get("error") or sem_obj.get("note") or "")[:300],
+                "summary": str(verdict.get("summary") or "")[:500],
+            }
+
         if verdict.get("pass"):
             self.state.status = "completed"
             self._build_deliverables(verdict)
-            prefix = "验收降级通过" if verdict.get("degraded") else "验收通过"
+            if verdict.get("degraded"):
+                prefix = "验收降级通过"
+            elif sem_unavail:
+                prefix = f"确定性检查通过（语义验收{sem_status}，未计入完整验收通过）"
+            else:
+                prefix = "验收通过"
             return (
                 Observation(
                     ok=True,
@@ -1581,6 +2315,18 @@ class AgentLoop:
                     data=verdict,
                 ),
                 True,
+            )
+
+        # DAIR-583 P0-3：finish 验收未通过后同样冻结 `.gis_agent/` 为只读，防止模型反写取证
+        from .forensic_guard import freeze_gis_agent_dir
+
+        if self.context is not None:
+            self.context.gis_agent_frozen = True
+        frozen_files = freeze_gis_agent_dir(self.workspace)
+        if self.recorder is not None:
+            self.recorder.record(
+                "gis_agent_frozen",
+                {"trigger": "finish_verification_failed", "files": len(frozen_files)},
             )
 
         self._finish_rejections += 1
@@ -1960,7 +2706,7 @@ class AgentLoop:
                 f"先用 run_recipe {recipe_id}；若确不用，重新提交同一段 execute_code 即直接执行"
                 "（同一 recipe 每 run 只拦一次）。"
             )
-        return head + "下次同类操作先用 run_recipe，失败两次再自写代码。"
+        return head + "下次同类操作可优先用 run_recipe；不适用就直接自写代码。"
 
     def _build_plan_card(self, goal: str, *,
                          requirements: list[Requirement] | None = None,
@@ -2166,7 +2912,8 @@ class AgentLoop:
             f"- 工作区: {self.workspace}\n"
             f"- 输入数据目录: {self.workspace / 'input'}\n"
             f"- 输出目录: {output_dir}（所有产出必须写到这里或其后代路径）\n"
-            "- 执行环境: ArcGIS Pro 3.6（arcpy 已在持久内核中就绪）\n\n"
+            "- 执行环境: 双引擎模式（默认 FastGeoRunner：geopandas/pyogrio/shapely/rasterio/pyproj/duckdb/scipy 零冷启；"
+            "ArcPy 仅用于 .gdb/.aprx 与 Network/Spatial Analyst 等独占工具，按需启动）\n\n"
             "## 工作原则\n"
             f"0. **输出位置（硬性）**：所有产出（.gdb/.shp/.tif/地图/表）必须写入 {output_dir} 下，"
             "例如 CreateFileGDB 的第一参数用输出目录，不要直接写到工作区根目录。\n"
@@ -2175,14 +2922,17 @@ class AgentLoop:
             "   **动手前先判断这步属于哪类操作**：投影/坐标系、缓冲、叠加、分区统计、"
             "栅格重采样、空间统计、属性连接、拓扑修复。\n"
             "   → 查下文「操作目录」里该类目有没有配方。\n"
-            "   → 有则先 run_recipe；配方执行失败 2 次以内不许改用 execute_code。\n"
-            "   → 确实没有该类配方，或连续 2 次失败，才用 execute_code，并在 description 里写明失败原因。\n"
+            "   → 有则优先 run_recipe（更稳、自带校验）；但配方不是硬性前置，不适用就直接写代码。\n"
+            "   → 常规矢量/栅格/表格计算直接用 execute_code（优先 geopandas/pyogrio/shapely/rasterio/pyproj）；\n"
+            "     仅复杂专业流程与出版级制图（create_map）按需调用高阶专家原语/配方。\n"
             "3. **代码即行动**：具体 GIS 操作通过 execute_code 完成。代码失败时系统会自动修复；你应关注错误是否属于需求理解偏差。\n"
             "4. **投影正确**：距离/面积/密度分析必须先投影到合适的投影坐标系（全国用 Albers，局部用高斯-克吕格/UTM）；仅展示可用 Web Mercator。\n"
             "5. **制图完整**：专题图必须包含图名、图例、比例尺、指北针，并确保地图框已绑定数据图层。"
             "出图优先用 `create_map`（一次性传图层 + 意图，自动做版面与体检并回写可编辑 .aprx）；"
             "多张图要共用一套图例时，每张都传**同一个** explicit_bounds。\n"
-            "6. **自检交付**：交付前调用 verify_outputs；确认产物满足需求后再调用 finish。\n"
+            "6. **自检交付**：写完 `output/decisions.json` 后系统会自动执行前置决策与守恒校验；"
+            "若当轮提示未通过请立即修正，确认产出满足需求后再调用 verify_outputs（最多 1 次，勿在尾部反复调用）与 finish。"
+            "`ops` 是数组：保留已有条目原样，只把新步骤 append 到末尾（元素用字符串或 `{op, detail}` 对象），禁止整段重写。\n"
             "7. **少问多做**：能从数据目录/文档推断的信息不要问用户；只在关键信息确实缺失时用 ask_user。\n"
             "8. **中文输出**：与用户交流、任务清单、方法论说明全部用中文。\n\n"
             + self._delegate_hint()
@@ -2207,15 +2957,17 @@ class AgentLoop:
             "- **方法可复现**：结论里写清公式与口径（数据源、筛选条件、统计范围），让第三者能重跑。\n"
             "- **按规范命名**：分类编码的类别名一律用任务给定的代码表（如土地覆盖 1=水域 2=林地 5=耕地 7=建筑区 8=裸地 11=牧场），"
             "报告与图例都不能只给编码或自创名称。\n"
-            "- **交付前清点**：过程库只留必要中间件——同一个名称前缀出现多个版本（如 dem_mosaic_wgs84 / dem_mosaic_utm / dem_mosaic）"
-            "是重做残留，必须删；`output/` 里不留 .pkl/.tmp/.bak 过程文件（可先移入过程库）。"
-            "清理用 `cleanup_gdb`（先 dry_run 预览再执行），并保证结果库里的成果层一个不少。\n"
+            "- **输出防锁（write-once）**：`output/` 下正式交付产物默认 write-once，禁止运行中用 `os.remove` 删写同名 shapefile（易触发 ArcPy 锁死）；"
+            "确需覆盖已有产物时必须在 `execute_code` 中显式传 `overwrite=true`（系统会先释放句柄）。"
+            "下划线开头的临时件/过程目录（如 `output/_work/`）留待 run 收尾自动清理即可，无需中途删除。\n"
             "- **坑要记下**：踩到的工具/API/数据坑写进 finish 说明，系统会记入项目日志供后续任务使用。\n\n"
             f"## 数据目录摘要\n{self._catalog_digest()}\n\n"
-            f"## 需求清单\n{self.state.requirements_digest() or '（由你从用户需求中提炼，并用 update_tasklist 呈现）'}\n\n"
+            + self._forensics_alerts_section()
+            + self._primitives_hint_section()
+            + f"## 需求清单\n{self.state.requirements_digest() or '（由你从用户需求中提炼，并用 update_tasklist 呈现）'}\n\n"
             + self._recipe_plan_section()
             + f"## 操作目录（可用配方，共 {len(self.recipes.all()) if self.recipes is not None else 0} 个；"
-            "优先用配方，配方不适用再用 execute_code）\n"
+            "按需选用配方或高阶原语，常规操作直接用 execute_code）\n"
             f"{self._recipe_catalog()}"
             + self._skills_section()
         )
@@ -2572,6 +3324,1041 @@ class AgentLoop:
             return "（摘要生成失败，保留最近消息）"
 
     # ---------------------------------------------------------------- helpers
+    def _get_forensics_report(self, *, run_if_missing: bool = False) -> Any | None:
+        """读取工作区空间数据体检报告（优先已落盘缓存；必要时按需生成并缓存）。"""
+        cached = getattr(self, "_forensics_report_cache", None)
+        if cached is not None:
+            self._record_ttc_plan(cached)
+            return cached
+        try:
+            from ..forensics.profiler import load_forensics_report, run_workspace_forensics
+
+            report = load_forensics_report(self.workspace)
+            if report is None and run_if_missing and (self.workspace / "input").is_dir():
+                report = run_workspace_forensics(self.workspace, save=True)
+            if report is not None:
+                self._forensics_report_cache = report
+            self._record_ttc_plan(report)
+            return report
+        except Exception as exc:  # pragma: no cover - 体检异常不阻断主循环
+            logger.debug("forensics report load failed: %s", exc)
+            return None
+
+    def _record_ttc_plan(self, report: Any) -> None:
+        """按体检事实产出 TTC 计划并落进 run 元数据（DAIR-618 起由多路径编排消费）。"""
+        scheduler = getattr(self, "_ttc_scheduler", None)
+        if scheduler is None or self.state is None or report is None:
+            return
+        if "ttc_plan" in self.state.metadata:
+            return
+        try:
+            plan = scheduler.plan(report)
+            self._ttc_plan = plan
+            payload = plan.to_dict()
+            self.state.metadata["ttc_plan"] = payload
+            self.recorder.record("ttc_plan", payload)
+            self._emit("ttc_plan", payload)
+        except Exception as exc:  # pragma: no cover - 计划失败不阻断主循环
+            logger.debug("ttc plan failed: %s", exc)
+
+    def _record_ttc_escalation(self, verdict: Mapping[str, Any] | None) -> None:
+        """首验 gate 结果喂给 T1 触发器；升级记录只增不减。"""
+        scheduler = getattr(self, "_ttc_scheduler", None)
+        audit = (verdict or {}).get("invariant_audit") if isinstance(verdict, Mapping) else None
+        if scheduler is None or self.state is None or not isinstance(audit, Mapping):
+            return
+        gates = list(audit.get("blocking_failures") or [])
+        # 只有溯源冲突才记 T1_PROVENANCE_SPLIT；其他 GIS 合约阻断走 T1_NOT_GREEN。
+        provenance_conflict = any(
+            "PROVENANCE" in str((gate or {}).get("code") or "") for gate in gates
+        )
+        try:
+            record = scheduler.on_gate_results(
+                "main", gates, provenance_conflict=provenance_conflict
+            )
+            if record:
+                self.state.metadata.setdefault("ttc_escalation", []).append(record)
+                self.recorder.record("ttc_escalation", record)
+                self._emit("ttc_escalation", record)
+        except Exception as exc:  # pragma: no cover
+            logger.debug("ttc escalation failed: %s", exc)
+
+    # ------------------------------- Phase 3d 真执行接线 B（DAIR-618 TTC 多路径）
+    def _ttc_multipath_ready(self) -> bool:
+        """lane C（best_of_n>=2）且体检计划产出 >=2 条策略路径时才进入多路径。
+
+        A/B 道（best_of_n==1）与未触发 T0 的 C 道（n_paths==1）必须零多路径执行。
+        """
+        scheduler = getattr(self, "_ttc_scheduler", None)
+        plan = getattr(self, "_ttc_plan", None)
+        if scheduler is None or plan is None or self.state is None:
+            return False
+        proof = getattr(self.config, "model_proof", None)
+        if not isinstance(proof, Mapping):
+            return False
+        try:
+            best_of_n = int(proof.get("best_of_n") or 1)
+        except (TypeError, ValueError):
+            return False
+        lane = str(proof.get("lane") or getattr(scheduler, "lane", "") or "")
+        if lane != "C" or best_of_n < 2:
+            return False
+        strategies = getattr(plan, "strategies", ()) or ()
+        return int(getattr(plan, "n_paths", 0) or 0) >= 2 and len(strategies) >= 2
+
+    def _ttc_remaining_deadline_s(self) -> float | None:
+        deadline = getattr(self, "_deadline", None)
+        if deadline is None:
+            return None
+        return max(0.0, float(deadline) - time.monotonic())
+
+    def _maybe_run_ttc_multipath(self, goal: str, doc_paths: list[str] | None) -> bool:
+        """主流程钩子：满足条件时执行多路径 TTC 并在选解后直接收口。
+
+        返回 True = 已由多路径分支决定终态（主循环跳过）；False = 保持原单路主循环。
+        编排自身故障降级回单路主循环，绝不拖垮整轮。
+        """
+        if not self._ttc_multipath_ready():
+            return False
+        try:
+            return self._run_ttc_multipath(goal, doc_paths)
+        except Exception as exc:  # pragma: no cover - 编排异常降级回单路
+            logger.warning("TTC multipath orchestration failed: %s", exc)
+            if self.recorder is not None:
+                self.recorder.record(
+                    "ttc_multipath_error", {"error": f"{type(exc).__name__}: {exc}"[:500]}
+                )
+            self._emit("ttc_multipath_error", {"error": str(exc)[:300]})
+            if self.state is not None:
+                self.state.status = "running"
+            return False
+
+    def _run_ttc_multipath(self, goal: str, doc_paths: list[str] | None) -> bool:
+        """lane C 多路径：execute（隔离输出根）→ select（三阶段固定顺序）→ 发布被选路径。"""
+        from .ttc import prepare_output_roots
+
+        scheduler = self._ttc_scheduler
+        plan = self._ttc_plan
+        strategies = list(plan.strategies)
+        # 每条路径固定 output/path_{i}/ 隔离根（互不共享写）。
+        prepare_output_roots(self.workspace, strategies)
+
+        path_states: dict[str, dict[str, Any]] = {}
+        remaining = self._ttc_remaining_deadline_s()
+        deadline_s = float(remaining) if remaining is not None else 0.0
+        executor = self._make_ttc_path_executor(
+            path_states,
+            deadline_s=deadline_s,
+            goal=goal,
+            doc_paths=doc_paths,
+        )
+        # 路径是完整 agent 解（共享 LLM 客户端与持久内核）：串行执行最安全；
+        # TTCScheduler.execute 自身仍负责 ArcPy/GDAL 串行与预算/共识早停。
+        results, stop_reason = scheduler.execute(
+            strategies,
+            executor,
+            deadline_s=deadline_s,
+            max_workers=1,
+            llm_calls=0,
+        )
+        # 异常路径不得被当作“无 gate 的幸存者”：补一条硬门禁。
+        for item in results:
+            if item.error and not item.blocking_failures():
+                item.gates.append(
+                    {
+                        "check_id": "TTC_PATH_ERROR",
+                        "level": "blocking",
+                        "ok": False,
+                        "message": str(item.error)[:300],
+                    }
+                )
+
+        selection = scheduler.select(results, task_type=plan.task_type)
+        payload = selection.to_dict()
+        if self.state is not None:
+            self.state.metadata["ttc_selection"] = payload
+            self.state.metadata["ttc_execution"] = {
+                "stop_reason": stop_reason,
+                "task_type": plan.task_type,
+                "n_paths_planned": int(getattr(plan, "n_paths", 0) or 0),
+                "results": [
+                    {
+                        "path_id": item.path_id,
+                        "wall_clock_s": round(float(item.wall_clock_s), 3),
+                        "advisory_count": int(item.advisory_count),
+                        "blocking": len(item.blocking_failures()),
+                        "error": str(item.error)[:300],
+                    }
+                    for item in results
+                ],
+            }
+        if self.recorder is not None:
+            self.recorder.record("ttc_selection", payload)
+        self._emit("ttc_selection", payload)
+
+        if selection.status == "UNRESOLVED" or not selection.selected_path:
+            if self.state is not None:
+                self.state.status = "failed"
+                self.state.error = (
+                    "TTC 多路径选解 UNRESOLVED：所有候选路径均未通过硬门禁"
+                    "（禁止用平均/投票伪造解）"
+                )
+                self.state.verification = {
+                    "pass": False,
+                    "verification_level": "failed",
+                    "summary": self.state.error,
+                }
+            return True
+
+        selected_spec = next(
+            (spec for spec in strategies if spec.path_id == selection.selected_path), None
+        )
+        entry = path_states.get(selection.selected_path) or {}
+        child_state = entry.get("state")
+        published: list[str] = []
+        if selected_spec is not None:
+            published = self._publish_ttc_selection(
+                selected_spec, child_state, path_ws=entry.get("path_ws")
+            )
+        self._adopt_ttc_selected_state(child_state, path_states, published)
+        return True
+
+    def _make_ttc_path_executor(
+        self,
+        path_states: dict[str, dict[str, Any]],
+        *,
+        deadline_s: float = 0.0,
+        goal: str = "",
+        doc_paths: list[str] | None = None,
+    ) -> Callable[[Any], Any]:
+        """构造 ``executor(spec) -> PathResult``：隔离执行单路径并采集硬门禁/指标。"""
+        from .ttc import PathResult, _gate_blocks
+
+        def executor(spec: Any) -> Any:
+            started = time.monotonic()
+            path_id = str(getattr(spec, "path_id", "path"))
+            try:
+                state, path_ws = self._solve_ttc_path(
+                    spec,
+                    deadline_s=deadline_s,
+                    goal=goal,
+                    doc_paths=doc_paths,
+                )
+            except Exception as exc:
+                # 单条路径崩溃隔离：不拖垮整轮，记阻断结果交给硬筛淘汰。
+                logger.warning("TTC path %s crashed: %s", path_id, exc)
+                message = f"{type(exc).__name__}: {exc}"[:300]
+                result = PathResult(
+                    path_id=path_id,
+                    gates=[
+                        {
+                            "check_id": "TTC_PATH_ERROR",
+                            "level": "blocking",
+                            "ok": False,
+                            "message": message,
+                        }
+                    ],
+                    wall_clock_s=time.monotonic() - started,
+                    error=message,
+                )
+                self._record_ttc_path_result(result, state=None)
+                return result
+
+            gates, advisory_count = self._collect_ttc_path_gates(path_ws)
+            metrics = self._collect_ttc_path_metrics(Path(path_ws) / "output")
+            error = ""
+            if str(getattr(state, "status", "")) != "completed":
+                error = str(
+                    getattr(state, "error", "") or getattr(state, "status", "") or "not completed"
+                )[:300]
+                if not any(_gate_blocks(gate) for gate in gates):
+                    gates = list(gates) + [
+                        {
+                            "check_id": "TTC_PATH_NOT_COMPLETED",
+                            "level": "blocking",
+                            "ok": False,
+                            "message": error,
+                        }
+                    ]
+            result = PathResult(
+                path_id=path_id,
+                gates=list(gates),
+                metrics=metrics,
+                wall_clock_s=time.monotonic() - started,
+                advisory_count=int(advisory_count),
+                error=error,
+            )
+            path_states[path_id] = {"state": state, "path_ws": path_ws}
+            self._record_ttc_path_result(result, state=state)
+            return result
+
+        return executor
+
+    def _record_ttc_path_result(self, result: Any, *, state: Any) -> None:
+        payload = {
+            "path_id": str(getattr(result, "path_id", "")),
+            "status": str(
+                getattr(state, "status", "")
+                or ("crashed" if getattr(result, "error", "") else "")
+            ),
+            "wall_clock_s": round(float(getattr(result, "wall_clock_s", 0.0) or 0.0), 3),
+            "blocking": len(result.blocking_failures()),
+            "advisory_count": int(getattr(result, "advisory_count", 0) or 0),
+            "error": str(getattr(result, "error", "") or "")[:300],
+            "metrics_keys": sorted(result.metrics)[:12],
+        }
+        if self.recorder is not None:
+            self.recorder.record("ttc_path_result", payload)
+        self._emit("ttc_path_result", payload)
+
+    @staticmethod
+    def _ttc_path_preamble(spec: Any) -> str:
+        """把策略 5 元组（hypothesis/algorithm 等）注入该路径的 system prompt。"""
+        hyp = dict(getattr(spec, "hypothesis", None) or {})
+        params = dict(getattr(spec, "params", None) or {})
+        lines = [
+            f"## TTC 策略路径（{getattr(spec, 'path_id', 'path')}）",
+            "- 你是高算力多路径求解的一条独立策略路径；只在本路径隔离输出根写产物，不要读写其它路径目录。",
+            f"- 面积/口径(area_basis): {getattr(spec, 'area_basis', '')}",
+            f"- 引擎(engine): {getattr(spec, 'engine', '')}",
+            f"- 算法(algorithm): {getattr(spec, 'algorithm', '')}",
+            f"- 假设(hypothesis): {json.dumps(hyp, ensure_ascii=False, sort_keys=True, default=str)}",
+            f"- 参数(params): {json.dumps(params, ensure_ascii=False, sort_keys=True, default=str)}",
+            f"- 本路径输出根(output_root): {getattr(spec, 'output_root', '')}",
+            "",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _is_ttc_dir_link(path: Path) -> bool:
+        try:
+            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                return True
+            return path.exists() and path.resolve() != Path(os.path.abspath(str(path)))
+        except OSError:
+            return False
+
+    @classmethod
+    def _bind_ttc_output_root(cls, out_root: Path, real_output: Path) -> None:
+        """把正式隔离根 ``output/path_{i}/`` 绑定到该路径的真实隔离写目录。"""
+        out_root = Path(out_root)
+        real_output = Path(real_output)
+        try:
+            if out_root.exists() or os.path.lexists(str(out_root)):
+                if cls._is_ttc_dir_link(out_root):
+                    try:
+                        if out_root.resolve() == real_output.resolve():
+                            return
+                    except OSError:
+                        pass
+                    os.rmdir(str(out_root))
+                elif out_root.is_dir():
+                    try:
+                        out_root.rmdir()  # prepare_output_roots 建的空目录
+                    except OSError:
+                        return
+        except OSError:
+            return
+        cls._link_ttc_workspace_dir(real_output, out_root)
+
+    @staticmethod
+    def _link_ttc_workspace_dir(source: Path, link: Path, *, empty_dir: bool = False) -> None:
+        """为路径隔离工作区建目录映射（Windows junction / POSIX symlink）。"""
+        source = Path(source).resolve()
+        link = Path(link)
+        try:
+            if link.exists():
+                return
+            if os.path.lexists(str(link)):
+                # 悬空旧链接（目标已被发布/移除）：先安全移除链接本身，绝不动目标。
+                try:
+                    os.rmdir(str(link))
+                except OSError:
+                    return
+        except OSError:
+            return
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not source.exists():
+            if empty_dir:
+                link.mkdir(parents=True, exist_ok=True)
+            return
+        try:
+            if os.name == "nt":
+                import _winapi
+
+                _winapi.CreateJunction(str(source), str(link.resolve()))
+            else:
+                os.symlink(str(source), str(link), target_is_directory=True)
+        except OSError as exc:
+            logger.debug("TTC workspace link failed %s -> %s: %s", link, source, exc)
+            if empty_dir:
+                try:
+                    link.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
+
+    def _solve_ttc_path(
+        self,
+        spec: Any,
+        *,
+        deadline_s: float = 0.0,
+        goal: str = "",
+        doc_paths: list[str] | None = None,
+    ) -> tuple[TaskState, Path]:
+        """在隔离工作区/隔离输出根下运行单条策略路径的完整 agent 解。"""
+        from ..runtime.provenance import ProvenanceTracker
+        from .tools import EngineContext
+
+        path_id = str(getattr(spec, "path_id", "path"))
+        out_root = self.workspace / str(
+            getattr(spec, "output_root", "") or f"output/{path_id}"
+        )
+        path_ws = self.workspace / ".ttc" / path_id
+        path_ws.mkdir(parents=True, exist_ok=True)
+        # 路径 workspace/output 是真实目录（所有 resolve/relative_to 审计都在路径自身写域内），
+        # 正式隔离根 output/path_{i}/ 链接到它：在 spec.output_root 可直接看到该路径产物。
+        real_output = path_ws / "output"
+        real_output.mkdir(parents=True, exist_ok=True)
+        self._bind_ttc_output_root(out_root, real_output)
+        self._link_ttc_workspace_dir(
+            self.workspace / "input", path_ws / "input", empty_dir=True
+        )
+        if (self.workspace / "config").is_dir():
+            self._link_ttc_workspace_dir(self.workspace / "config", path_ws / "config")
+
+        # 体检事实与父工作区同源（同一输入数据），但路径写域互不共享。
+        report = getattr(self, "_forensics_report_cache", None)
+        if report is None:
+            report = self._get_forensics_report(run_if_missing=False)
+        if report is not None:
+            gis_dir = path_ws / ".gis_agent"
+            gis_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
+                (gis_dir / "forensics.json").write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n",
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                logger.debug("copy forensics to TTC path failed: %s", exc)
+
+        proof = getattr(self.config, "model_proof", None)
+        child_proof = dict(proof) if isinstance(proof, Mapping) else None
+        if child_proof is not None:
+            # 子路径不再递归触发多路径；其余车道开关（反证/Critic）保持原档位。
+            child_proof["best_of_n"] = 1
+        overrides: dict[str, Any] = {
+            "plan_card": False,
+            "report_enabled": False,
+            "distill_after_success": "off",
+            "review_enabled": False,
+            "review_require_before_finish": False,
+            "model_proof": child_proof,
+            "role_preamble": self._ttc_path_preamble(spec),
+        }
+        child_deadline = self._ttc_remaining_deadline_s()
+        if child_deadline is not None:
+            overrides["run_deadline_seconds"] = max(1.0, float(child_deadline))
+        child_config = replace(self.config, **overrides)
+
+        child_registry = self.registry
+        try:
+            keep = [
+                name
+                for name in self.registry.names()
+                if name not in ("delegate", "ask_user", "review_result")
+            ]
+            if keep:
+                child_registry = self.registry.subset(keep)
+        except Exception:
+            pass
+
+        if isinstance(self.context, EngineContext):
+            child_context = replace(self.context)
+            child_context.workspace = path_ws
+            child_context.state = None
+            child_context.recorder = None
+            child_context.code_runner = self.code_runner
+            child_context.catalog = self.catalog
+            child_context.recipes = self.recipes
+            child_context.llm = self.llm
+            child_context.gis_agent_frozen = False
+            child_context.output_dir = out_root
+            child_context.backup_dir = path_ws / ".gis_agent" / "backups"
+            try:
+                child_context.extra = dict(child_context.extra or {})
+            except Exception:
+                pass
+        else:
+            child_context = self.context
+        tracker = ProvenanceTracker(path_ws)
+        child_context.provenance = tracker
+
+        requirements: list[Any] = []
+        for req in self.state.requirements if self.state is not None else []:
+            try:
+                requirements.append(Requirement.from_dict(req.to_dict()))
+            except Exception:
+                requirements.append(req)
+
+        child = AgentLoop(
+            workspace=path_ws,
+            llm_client=self.llm,
+            registry=child_registry,
+            context=child_context,
+            code_runner=self.code_runner,
+            catalog=self.catalog,
+            verifier=None,
+            recipes=self.recipes,
+            recorder=None,
+            config=child_config,
+            on_event=None,
+            auto_extract_requirements=False,
+            use_error_memory=self.use_error_memory,
+            use_project_log=False,
+            catalog_prewarmer=None,
+            should_stop=self.should_stop,
+            plan_gate=None,
+            provenance_tracker=tracker,
+        )
+        state = child.run(
+            goal or (self.state.goal if self.state is not None else ""),
+            requirements=requirements,
+            doc_paths=doc_paths,
+            reset_runner=False,
+            persist_state=False,
+        )
+        return state, path_ws
+
+    def _collect_ttc_path_gates(self, path_ws: Path) -> tuple[list[dict[str, Any]], int]:
+        """采集单路径硬门禁（模块 B 不变量 + advisory 提示）。"""
+        from ..review.invariants import run_invariant_audit
+
+        try:
+            report = run_invariant_audit(
+                path_ws,
+                forensics=self._get_forensics_report(run_if_missing=False),
+                provenance=None,
+                provenance_mode=(
+                    "autofill_missing"
+                    if getattr(self.config, "provenance_autofill_missing", False)
+                    else "verify"
+                ),
+                max_topo_seconds=2.0,
+            )
+        except Exception as exc:
+            return (
+                [
+                    {
+                        "check_id": "TTC_INVARIANT_AUDIT_ERROR",
+                        "level": "blocking",
+                        "ok": False,
+                        "message": str(exc)[:300],
+                    }
+                ],
+                0,
+            )
+        gates = [finding.to_dict() for finding in report.blocking_failures]
+        gates += [finding.to_dict() for finding in report.advisory_warnings]
+        return gates, len(report.advisory_warnings)
+
+    def _collect_ttc_path_metrics(self, out_root: Path) -> dict[str, float]:
+        """路径关键指标：decisions.json 数值字段 + 输出 shapefile 确定性汇总。"""
+        metrics: dict[str, float] = {}
+        if not out_root.is_dir():
+            return metrics
+
+        def _put(key: str, value: Any) -> None:
+            if isinstance(value, bool) or value is None:
+                return
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return
+            if math.isfinite(number):
+                metrics[str(key)] = number
+
+        decision_path = out_root / "decisions.json"
+        if decision_path.is_file():
+            try:
+                data = json.loads(decision_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                data = None
+
+            def _walk(node: Mapping[str, Any], prefix: str = "") -> None:
+                for key, value in node.items():
+                    name = str(key)
+                    if name.startswith("_"):
+                        continue
+                    full = f"{prefix}.{name}" if prefix else name
+                    if isinstance(value, Mapping):
+                        _walk(value, full)
+                    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                        _put(full, value)
+
+            if isinstance(data, Mapping):
+                _walk(data)
+
+        try:
+            from .cheap_facts import read_shapefile_summary
+
+            shps = sorted(
+                path
+                for path in out_root.rglob("*.shp")
+                if not any(
+                    part.startswith("_") for part in path.relative_to(out_root).parts
+                )
+            )
+        except Exception:
+            shps = []
+        for shp in shps[:12]:
+            try:
+                summary = read_shapefile_summary(shp)
+            except Exception:
+                summary = None
+            if not isinstance(summary, Mapping):
+                continue
+            rel = shp.relative_to(out_root).as_posix()
+            _put(f"{rel}.feature_count", summary.get("feature_count"))
+            _put(f"{rel}.area_total_m2", summary.get("area_total_m2"))
+            field_stats = summary.get("field_stats")
+            if isinstance(field_stats, Mapping):
+                for field, stat in field_stats.items():
+                    if isinstance(stat, Mapping):
+                        _put(f"{rel}.{field}.sum", stat.get("sum"))
+                        _put(f"{rel}.{field}.mean", stat.get("mean"))
+        return metrics
+
+    @staticmethod
+    def _merge_move_ttc_path(src: Path, dst: Path) -> None:
+        if src.is_dir() and not src.is_symlink() and dst.is_dir() and not dst.is_symlink():
+            for child in list(src.iterdir()):
+                AgentLoop._merge_move_ttc_path(child, dst / child.name)
+            try:
+                src.rmdir()
+            except OSError:
+                pass
+            return
+        try:
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            elif dst.exists() or dst.is_symlink():
+                dst.unlink()
+        except OSError:
+            pass
+        shutil.move(str(src), str(dst))
+
+    def _publish_ttc_selection(
+        self, spec: Any, child_state: Any, *, path_ws: Path | None = None
+    ) -> list[str]:
+        """仅把被选路径产物发布到正式 ``output/``；非选路径留在 ``output/path_{i}/``。"""
+        formal = self.workspace / "output"
+        formal.mkdir(parents=True, exist_ok=True)
+        path_id = str(getattr(spec, "path_id", "path"))
+        out_root = self.workspace / str(
+            getattr(spec, "output_root", "") or f"output/{path_id}"
+        )
+        source = (
+            Path(path_ws) / "output"
+            if path_ws is not None and (Path(path_ws) / "output").is_dir()
+            else out_root
+        )
+        rel_files: list[str] = []
+        if source.is_dir() and source.resolve() != formal.resolve():
+            for path in sorted(source.rglob("*")):
+                if path.is_file():
+                    try:
+                        rel_files.append(path.relative_to(source).as_posix())
+                    except ValueError:
+                        pass
+            for entry in list(source.iterdir()):
+                self._merge_move_ttc_path(entry, formal / entry.name)
+        # 被选路径已被发布：移除其正式隔离根链接/空目录（非选路径的 output/path_{i}/ 保留留证）。
+        if out_root.resolve() != formal.resolve():
+            try:
+                if self._is_ttc_dir_link(out_root):
+                    os.rmdir(str(out_root))
+                elif out_root.is_dir():
+                    out_root.rmdir()
+            except OSError:
+                pass
+        published: list[str] = []
+        for rel in rel_files:
+            target = formal / rel
+            if target.exists():
+                published.append(str(target))
+        return published
+
+    def _adopt_ttc_selected_state(
+        self,
+        child_state: Any,
+        path_states: Mapping[str, Mapping[str, Any]],
+        published: list[str],
+    ) -> None:
+        if self.state is None:
+            return
+        if child_state is not None:
+            self.state.final_summary = str(getattr(child_state, "final_summary", "") or "")
+            self.state.methodology = str(getattr(child_state, "methodology", "") or "")
+            self.state.verification = dict(getattr(child_state, "verification", None) or {})
+            self.state.status = str(getattr(child_state, "status", "") or "failed")
+            self.state.error = str(getattr(child_state, "error", "") or "")
+        else:
+            self.state.status = "completed"
+        turns = 0
+        for entry in path_states.values():
+            st = entry.get("state") if isinstance(entry, Mapping) else None
+            turns += int(getattr(st, "turn", 0) or 0)
+        self.state.turn = turns
+        for path in published:
+            self.state.add_artifact(path)
+
+    # ------------------------------------------- Phase 3d 真执行接线（DAIR-617）
+    def _apply_phase3d_verification(self, verdict: Mapping[str, Any]) -> dict[str, Any]:
+        """按 ``model_proof`` 车道执行确定性反证 / 异构 Critic（A 道零额外调用）。
+
+        调用顺序：先 B/C 道共用的确定性反证（``refutation=True``），确定性检查
+        （含反证）通过后 C 道才调用异构 Critic（``hetero_critic=True``）。
+        任何异常都不拖垮主循环，但失败 / inconclusive / 同族回退绝不当作通过。
+        """
+        out = dict(verdict or {})
+        proof = getattr(self.config, "model_proof", None)
+        if not isinstance(proof, Mapping):
+            return out
+        refutation_on = bool(proof.get("refutation"))
+        critic_on = bool(proof.get("hetero_critic"))
+        if not refutation_on and not critic_on:
+            return out
+        if refutation_on:
+            try:
+                out = self._run_refutation_gate(out)
+            except Exception as exc:  # pragma: no cover - 异常也必须按不通过处理
+                out = self._phase3d_block(
+                    out,
+                    code="REFUTATION_GATE_ERROR",
+                    detail=f"确定性反证执行异常（不得视为通过）：{exc}",
+                    hint="反证执行异常，不得放行；修复反证通道/工作区事实后重新 finish。",
+                    advisory=True,
+                )
+        if critic_on and out.get("pass"):
+            try:
+                out = self._run_hetero_critic_gate(out)
+            except Exception as exc:  # pragma: no cover - 异常也必须按不通过处理
+                out = self._phase3d_block(
+                    out,
+                    code="HETERO_CRITIC_ERROR",
+                    detail=f"异构 Critic 执行异常（不得视为通过）：{exc}",
+                    hint="异构 Critic 异常，不得放行；修复 Critic 通道后重新 finish。",
+                    advisory=True,
+                )
+        return out
+
+    def _phase3d_block(
+        self,
+        verdict: Mapping[str, Any],
+        *,
+        code: str,
+        detail: str,
+        hint: str,
+        advisory: bool = False,
+    ) -> dict[str, Any]:
+        """把 Phase 3d 检查失败写进 verdict：不放行 + 永久禁止同理由降级洗白。"""
+        out = dict(verdict)
+        out["pass"] = False
+        # 与 5 类 GIS 合约硬门禁同口径：走 _rejection_signature 的 repeated 降级豁免，
+        # 绝不因“同一理由连拒”被静默洗成通过。
+        out["gis_contract_block"] = True
+        problems = list(out.get("problems") or [])
+        msg = f"{code}: {detail}"
+        if msg not in problems:
+            problems.append(msg)
+        out["problems"] = problems
+        old_hint = str(out.get("repair_hint") or "")
+        out["repair_hint"] = f"{old_hint}；{hint}" if old_hint else hint
+        if advisory:
+            adv = list(out.get("advisory") or [])
+            adv.append(msg)
+            out["advisory"] = adv
+        base_summary = str(out.get("summary") or "")
+        out["summary"] = f"{base_summary}；{detail}" if base_summary else detail
+        return out
+
+    def _run_refutation_gate(self, verdict: Mapping[str, Any]) -> dict[str, Any]:
+        """B 道：对当前工作区跑确定性反证模板（0 次模型调用）。"""
+        from ..review.refutation import collect_refutation_tasks
+
+        out = dict(verdict)
+        forensics = self._get_forensics_report(run_if_missing=False)
+        tracker = getattr(self, "provenance_tracker", None)
+        snapshot = getattr(tracker, "snapshot", None) if tracker is not None else None
+        tasks = collect_refutation_tasks(self.workspace, forensics=forensics, provenance=snapshot)
+        runner = getattr(self.code_runner, "fast", None) or self.code_runner
+        results: list[dict[str, Any]] = []
+        for task in tasks:
+            template = str(task.get("template") or "")
+            params = dict(task.get("params") or {})
+            target = str(task.get("target") or "")
+            if runner is not None and hasattr(runner, "refute"):
+                try:
+                    raw = runner.refute(template, params, timeout=60.0)
+                    item = dict(raw) if isinstance(raw, Mapping) else {
+                        "verdict": None,
+                        "reason": "反证返回非结构化结果",
+                    }
+                except Exception as exc:
+                    item = {"verdict": None, "reason": f"反证执行异常：{exc}"}
+            else:
+                item = {"verdict": None, "reason": "无可用反证执行通道（code_runner 缺失）"}
+            raw_verdict = item.get("verdict")
+            if raw_verdict is not True and raw_verdict is not False:
+                item["verdict"] = None
+            item["template"] = str(item.get("template") or template)
+            item["target"] = target
+            item["status"] = (
+                "refuted"
+                if item["verdict"] is True
+                else ("not_refuted" if item["verdict"] is False else "inconclusive")
+            )
+            results.append(item)
+
+        refuted = [item for item in results if item.get("verdict") is True]
+        inconclusive = [item for item in results if item.get("verdict") is None]
+        payload = {
+            "enabled": True, "tasks": len(tasks), "results": results,
+            "refuted": len(refuted), "inconclusive": len(inconclusive),
+            "ok": not refuted and not inconclusive,
+        }
+        out["refutation"] = payload
+        if self.state is not None:
+            self.state.metadata["refutation"] = payload
+        if self.recorder is not None:
+            self.recorder.record("refutation", payload)
+        self._emit("refutation", payload)
+
+        for item in refuted:
+            evidence = item.get("evidence")
+            reason = ""
+            if isinstance(evidence, Mapping):
+                reason = str(evidence.get("reason") or "")
+            reason = reason or str(item.get("reason") or item.get("summary") or "")
+            detail = (
+                f"反证模板 {item.get('template')} 推翻原假设"
+                f"（{item.get('target') or 'workspace'}）"
+            )
+            if reason:
+                detail = f"{detail}：{reason}"
+            out = self._phase3d_block(
+                out,
+                code="REFUTATION_REFUTED",
+                detail=detail,
+                hint=f"按反证证据修正 {item.get('target') or '工作区'} 的口径/做法后重新 finish。",
+            )
+        if not refuted:
+            for item in inconclusive:
+                evidence = item.get("evidence")
+                reason = ""
+                if isinstance(evidence, Mapping):
+                    reason = str(evidence.get("reason") or "")
+                reason = reason or str(item.get("reason") or "证据不足")
+                out = self._phase3d_block(
+                    out,
+                    code="REFUTATION_INCONCLUSIVE",
+                    detail=(
+                        f"反证模板 {item.get('template')} 无法判定"
+                        f"（inconclusive，不得当通过）：{reason}"
+                    ),
+                    hint="补齐可取证的实测事实后重新 finish；inconclusive 不得当通过。",
+                    advisory=True,
+                )
+        return out
+
+    def _run_hetero_critic_gate(self, verdict: Mapping[str, Any]) -> dict[str, Any]:
+        """C 道：确定性检查通过后调用异构 Critic（glm-5.2）；只有干净的 pass 才放行。"""
+        from ..review.hetero_critic import HeteroCritic
+
+        out = dict(verdict)
+        llm = getattr(self, "llm", None)
+        solver_model = str(getattr(getattr(llm, "config", None), "model", "") or "")
+        critic_model = "glm-5.2"
+        critic = HeteroCritic(
+            llm_client=llm,
+            solver_model=solver_model,
+            critic_model=critic_model,
+        )
+        refutation_payload = (
+            out.get("refutation") if isinstance(out.get("refutation"), Mapping) else {}
+        )
+        refutations = [
+            dict(item)
+            for item in (refutation_payload.get("results") or [])
+            if isinstance(item, Mapping)
+        ]
+        claim = {
+            "summary": str(out.get("summary") or self._finish_summary or "")[:1200],
+            "goal": str(getattr(self.state, "goal", "") or "")[:600],
+            "artifacts": [str(a) for a in (getattr(self.state, "artifacts", None) or [])][:20],
+        }
+        facts = {
+            "verdict_pass": bool(out.get("pass")),
+            "problems": [str(x) for x in (out.get("problems") or [])][:10],
+            "invariant_audit": _phase3d_compact_audit(out.get("invariant_audit")),
+            "refutation": {
+                "tasks": refutation_payload.get("tasks", 0),
+                "refuted": refutation_payload.get("refuted", 0),
+                "inconclusive": refutation_payload.get("inconclusive", 0),
+            },
+        }
+        try:
+            raw_result = critic.review(claim, facts, refutations=refutations)
+        except Exception as exc:
+            raw_result = {
+                "ok": None, "verdict": "inconclusive", "accepted": False,
+                "rejected": ["critic_exception"], "error": str(exc),
+                "solver_model": solver_model, "critic_model": critic_model,
+                "requested_critic_model": critic_model, "isolation_level": "unknown",
+                "findings": [], "refutations": [],
+            }
+        payload = _phase3d_compact_critic(
+            raw_result if isinstance(raw_result, Mapping) else {"verdict": "inconclusive", "accepted": False}
+        )
+        payload["solver_model"] = solver_model
+        out["hetero_critic"] = payload
+        if self.state is not None:
+            self.state.metadata["hetero_critic"] = payload
+        if self.recorder is not None:
+            self.recorder.record("hetero_critic", payload)
+        self._emit("hetero_critic", payload)
+
+        critic_verdict = str(payload.get("verdict") or "inconclusive").strip().lower()
+        isolation = str(payload.get("isolation_level") or "")
+        rejected = [str(x) for x in (payload.get("rejected") or [])]
+        findings = payload.get("findings") or []
+        finding_text = "；".join(
+            str((item or {}).get("message") or (item or {}).get("code") or "")
+            for item in findings
+            if isinstance(item, Mapping)
+        ).strip("；")
+
+        clean_pass = (
+            critic_verdict == "pass"
+            and bool(payload.get("accepted"))
+            and isolation == "hetero_model"
+            and not bool(payload.get("fallback_to_solver"))
+            and not bool(payload.get("model_swapped"))
+        )
+        if clean_pass:
+            return out
+        if critic_verdict == "fail":
+            detail = "异构 Critic 判 fail"
+            extra = finding_text or "；".join(rejected)
+            if extra:
+                detail = f"{detail}：{extra}"
+            out = self._phase3d_block(
+                out,
+                code="HETERO_CRITIC_FAIL",
+                detail=detail,
+                hint="按异构 Critic findings 修正结论/产物后重新 finish。",
+            )
+            return out
+        reason = str(payload.get("error") or "") or "；".join(rejected) or "inconclusive"
+        if bool(payload.get("fallback_to_solver")) or isolation != "hetero_model":
+            reason = f"同族回退/模型隔离失效（isolation={isolation or 'unknown'}）：{reason}"
+        out = self._phase3d_block(
+            out,
+            code="HETERO_CRITIC_INCONCLUSIVE",
+            detail=f"异构 Critic 未给出可用 pass（verdict={critic_verdict}）：{reason}",
+            hint="异构 Critic inconclusive 不得当通过；补齐证据或修复 Critic 通道后重新 finish。",
+            advisory=True,
+        )
+        return out
+
+    def _forensics_alerts_section(self) -> str:
+        """系统提示中的空间数据体检告警段：仅在存在 CRITICAL/WARNING 时渲染，无告警零污染。"""
+        try:
+            from ..datacatalog.summary import build_forensics_alerts
+
+            report = self._get_forensics_report(run_if_missing=True)
+            alerts = build_forensics_alerts(report, max_items=12)
+            if not alerts:
+                return ""
+            return f"## 空间数据体检告警（硬事实）\n{alerts}\n\n"
+        except Exception as exc:  # pragma: no cover
+            logger.debug("forensics alerts section failed: %s", exc)
+            return ""
+
+    def _primitives_hint_section(self) -> str:
+        """渐进式模块 C 专家原语速查表（常驻 <=240 token + 按数据后缀/体检信号增量追加）。"""
+        if not getattr(self.config, "primitives_enabled", True):
+            return ""
+        try:
+            from ..primitives.registry import format_compact_cheatsheet
+
+            sheet = format_compact_cheatsheet()
+        except Exception as exc:  # pragma: no cover
+            logger.debug("primitives cheatsheet failed: %s", exc)
+            return ""
+
+        lines = [
+            "## GIS 专家原语（按需选用；常规操作直接用 execute_code）",
+            sheet,
+        ]
+
+        # 数据触发增量提示（纯按文件后缀与模块 A 体检信号，零题名硬编码）
+        triggers: list[str] = []
+        in_dir = self.workspace / "input"
+        if in_dir.is_dir():
+            exts: set[str] = set()
+            try:
+                for root_s, dirs, files in os.walk(in_dir):
+                    rel_depth = len(Path(root_s).relative_to(in_dir).parts)
+                    for d in list(dirs):
+                        if d.lower().endswith(".gdb"):
+                            exts.add(".gdb")
+                    for fn in files:
+                        exts.add(Path(fn).suffix.lower())
+                    if rel_depth >= 2:
+                        dirs[:] = []
+            except OSError:
+                pass
+            hetero_hits = sorted(exts & {".nc", ".gdb", ".dxf"})
+            if hetero_hits:
+                triggers.append(
+                    f"检测到异构专业格式 {'/'.join(hetero_hits)}：优先用 C6（normalize_netcdf_cf / read_gdb_with_domains / ingest_cad_dxf）。"
+                )
+
+        report = self._get_forensics_report(run_if_missing=False)
+        if report is not None and isinstance(getattr(report, "datasets", None), dict):
+            has_crs_issue = False
+            has_cat_or_misaligned = False
+            for ds in report.datasets.values():
+                crs_f = getattr(ds, "crs", None)
+                if crs_f is not None and (
+                    getattr(crs_f, "crs_verdict", "") in ("CONTRADICTED_LIE", "MISSING")
+                    or bool(getattr(crs_f, "datum_shift_suspect", False))
+                ):
+                    has_crs_issue = True
+                ras_f = getattr(ds, "raster", None)
+                if ras_f is not None and getattr(ras_f, "data_nature", "") in ("CATEGORICAL", "BINARY_MASK"):
+                    has_cat_or_misaligned = True
+            for alert in getattr(report, "cross_layer_alerts", None) or ():
+                code = str(alert.get("code") or "") if isinstance(alert, dict) else ""
+                if "ORIGIN" in code or "ALIGN" in code or "GRID" in code:
+                    has_cat_or_misaligned = True
+            if has_crs_issue:
+                triggers.append("体检检出 CRS 谎报/缺失或偏移嫌疑：按需调用 C5（detect_and_fix_china_crs / gcj02_bd09_rectify）。")
+            if has_cat_or_misaligned:
+                # DAIR-597：只对「分类栅格重采样」加强制约束；其余原语保持按需，
+                # Stage 9 的「配方非硬性前置」措辞与 ≤240 token 常驻速查表不变。
+                triggers.append(
+                    "体检检出分类栅格或格网错位：分类栅格重采样必须先调 "
+                    "c4.align_and_resample_raster（整型/分类一律 NEAREST），禁止用 execute_code 直接重采样；"
+                    "其余 C4 原语按需调用。"
+                )
+
+        if triggers:
+            lines.append("数据触发提示：" + " ".join(triggers))
+        return "\n".join(lines) + "\n\n"
+
     def _catalog_digest(self) -> str:
         if self.catalog is None:
             return "（未配置数据目录）"
@@ -2683,9 +4470,102 @@ class AgentLoop:
             except Exception:
                 pass
 
+    def _graceful_deadline_flush(self) -> None:
+        """触发 run_deadline 时优雅收尾：flush provenance.json + 跑 <2s 确定性硬门禁 + 写 _interrupted.json。"""
+        try:
+            if self.provenance_tracker is not None and hasattr(self.provenance_tracker, "flush"):
+                self.provenance_tracker.flush()
+        except Exception:
+            pass
+        inv_payload: dict[str, Any] | None = None
+        if getattr(self.config, "invariant_gate_enabled", True):
+            try:
+                from ..review.invariants import run_invariant_audit
+
+                prov_snap = (
+                    getattr(self.provenance_tracker, "snapshot", None)
+                    if self.provenance_tracker is not None
+                    else None
+                )
+                inv_payload = run_invariant_audit(
+                    self.workspace,
+                    forensics=self._get_forensics_report(run_if_missing=False),
+                    provenance=prov_snap,
+                    max_topo_seconds=1.0,
+                    allow_fast_python=False,
+                ).to_dict()
+            except Exception:
+                inv_payload = None
+        try:
+            state_dir = self.workspace / ".gis_agent"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "_interrupted.json").write_text(
+                json.dumps(
+                    {
+                        "reason": "deadline_exceeded",
+                        "turn": int(getattr(self.state, "turn", 0) or 0),
+                        "run_deadline_seconds": self.config.run_deadline_seconds,
+                        "artifacts": list(getattr(self.state, "artifacts", []) or []),
+                        "invariant_audit": inv_payload,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _cleanup_temp_outputs(self) -> None:
+        """DAIR-562 F4：临时件/过程目录仅在 run 收尾执行清理（先释放内核锁，绝不碰正式交付物）。"""
+        import shutil
+
+        out_dir = self.workspace / "output"
+        if not out_dir.is_dir():
+            return
+        # 仅在 run 正常完成时清理临时过程目录/文件；异常退出时保留现场便于排障
+        if self.state is None or self.state.status != "completed":
+            return
+        # 先温和释放 ArcPy 工作区缓存（若内核仍在运行）
+        if self.code_runner is not None and getattr(self.code_runner, "kernel_state", "idle") == "ready":
+            try:
+                self.code_runner.run(
+                    "import gc\ngc.collect()\ntry:\n    import arcpy\n    arcpy.management.ClearWorkspaceCache()\nexcept Exception:\n    pass\n",
+                    timeout=15.0,
+                    workspace=str(self.workspace),
+                )
+            except Exception:
+                pass
+        cleaned: list[str] = []
+        try:
+            for entry in list(out_dir.iterdir()):
+                name = entry.name
+                low = name.lower()
+                is_temp_dir = entry.is_dir() and not low.endswith(".gdb") and (
+                    name.startswith("_") or low.startswith(("tmp_", "temp_", "scratch_"))
+                )
+                is_temp_file = entry.is_file() and (
+                    name.startswith("_") or low.endswith((".tmp", ".bak"))
+                )
+                if is_temp_dir:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    cleaned.append(name + "/")
+                elif is_temp_file:
+                    try:
+                        entry.unlink()
+                        cleaned.append(name)
+                    except OSError:
+                        pass
+        except OSError:
+            return
+        if cleaned and self.recorder is not None:
+            self.recorder.record("final_temp_cleanup", {"removed": cleaned[:20]})
+
     def _finalize(self) -> None:
         if self.state is None:
             return
+        self._cleanup_temp_outputs()
         if self._persist_state:
             try:
                 self.state.save(str(self.workspace / ".gis_agent" / "runs" / f"{self.state.run_id}.json"))
@@ -2695,9 +4575,11 @@ class AgentLoop:
             # 单独一个文件：messages 可能上百 KB，别把状态文件撞成日志。
             try:
                 import json as _json
+                from .forensic_guard import harness_writable
 
                 target = self.workspace / ".gis_agent" / "runs" / f"{self.state.run_id}.messages.json"
-                target.write_text(_json.dumps(self._messages, ensure_ascii=False), encoding="utf-8")
+                with harness_writable(target):
+                    target.write_text(_json.dumps(self._messages, ensure_ascii=False), encoding="utf-8")
             except Exception as exc:
                 logger.warning("failed to save messages: %s", exc)
         if self.recorder is not None:
@@ -2710,6 +4592,8 @@ class AgentLoop:
                     # 停止原因（“用户停止（跳过后续工具 N 个）”）要进 trace 的 run_end，
                     # 否则事后只能看到 status=stopped，不知道为什么停。
                     "error": self.state.error,
+                    # 显式语义验收状态（DAIR-583 P1-4）
+                    "verification": dict(getattr(self.state, "verification", None) or {}),
                     # token 用量与缓存命中率：以前只在日志后缀里一闪而过，
                     # 跑完就无法回答“这次花了多少 / 缓存命中率如何”。
                     "usage": self._usage_summary(),

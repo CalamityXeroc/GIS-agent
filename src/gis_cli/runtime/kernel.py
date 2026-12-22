@@ -180,7 +180,9 @@ class ExecResult:
     error: dict[str, Any] | None = None
     duration_ms: int = 0
     interrupted: bool = False
+    kernel_wedged: bool = False
     display_images: list[str] = field(default_factory=list)
+    tamper_attempts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -191,7 +193,9 @@ class ExecResult:
             "error": self.error,
             "duration_ms": self.duration_ms,
             "interrupted": self.interrupted,
+            "kernel_wedged": self.kernel_wedged,
             "display_images": self.display_images,
+            "tamper_attempts": list(self.tamper_attempts),
         }
 
 
@@ -546,7 +550,7 @@ class ArcpyKernel:
         self,
         code: str,
         *,
-        timeout: float = 600.0,
+        timeout: float = 120.0,
         workspace: str | None = None,
     ) -> ExecResult:
         """Execute user code in the persistent namespace.
@@ -710,12 +714,30 @@ class ArcpyKernel:
         except Exception:
             pass
 
+        kernel_wedged = False
+        if interrupted:
+            # 超时触发了 interrupt：即便内核在宽限期内响应了 KeyboardInterrupt，
+            # 对外也按超时熔断口径统一记为 TimeoutExpired + kernel_wedged=True，
+            # 防止上游误判成普通代码错误而反复进入 repair 重跑（DAIR-562 F3）。
+            kernel_wedged = True
+            prev_msg = str((error or {}).get("message") or "")
+            error = {
+                "type": "TimeoutExpired",
+                "message": (
+                    f"Execution exceeded {timeout}s and was interrupted"
+                    + (f" ({prev_msg})" if prev_msg else "")
+                ),
+                "traceback": str((error or {}).get("traceback") or ""),
+                "kernel_wedged": True,
+            }
+
         return ExecResult(
             ok=error is None,
             stdout="".join(stdout),
             stderr="".join(stderr),
             error=error,
             interrupted=interrupted,
+            kernel_wedged=kernel_wedged,
             display_images=images,
         )
 
@@ -752,6 +774,6 @@ class ArcpyKernel:
         self._run_prelude()
         self._namespace_dirty = False
 
-    def run_arcpy(self, code: str, *, timeout: float = 600.0, workspace: str | None = None) -> ExecResult:
+    def run_arcpy(self, code: str, *, timeout: float = 120.0, workspace: str | None = None) -> ExecResult:
         """Convenience wrapper requiring arcpy to be importable."""
         return self.execute(code, timeout=timeout, workspace=workspace)

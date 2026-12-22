@@ -236,3 +236,15 @@ benchmark/reports/src_escape_*/*/added/
 
 # 终端会话转录样例（含 ANSI 转义，非交付物；DAIR-493 清理时确认）
 运行示例.txt
+
+# S7-H P0 构建产物（由 benchmark/tasks/build_adv_inputs.py 确定性重建，约 40MB）
+benchmark/tasks/adv_inputs/
+benchmark/tasks/adv_refs/
+
+# ----------------------
+# DAIR-594：临时排查目录与 benchmark 过程产物（已跟踪的历史文件与受控基线目录不受影响）
+# ----------------------
+/.tmp_*/
+/.tmp_*
+benchmark/reports/*.json
+benchmark/reports/compare_*/

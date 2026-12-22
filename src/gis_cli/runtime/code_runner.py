@@ -26,7 +26,7 @@ class CodeRunner:
         workspace: str | Path,
         python_executable: str | None = None,
         state_dir: str | Path | None = None,
-        exec_timeout: float = 600.0,
+        exec_timeout: float = 120.0,
         allow_subprocess_fallback: bool = True,
     ):
         self.workspace = Path(workspace)
@@ -173,11 +173,24 @@ class CodeRunner:
         kernel = self._ensure_kernel()
         if kernel is not None:
             try:
-                return kernel.execute(code, timeout=timeout, workspace=ws)
+                outcome = kernel.execute(code, timeout=timeout, workspace=ws)
+                if getattr(outcome, "interrupted", False) or (
+                    isinstance(outcome.error, dict) and outcome.error.get("type") == "TimeoutExpired"
+                ):
+                    outcome.kernel_wedged = True
+                    if isinstance(outcome.error, dict):
+                        outcome.error["kernel_wedged"] = True
+                return outcome
             except KernelTimeout as exc:
                 return ExecResult(
                     ok=False,
-                    error={"type": "TimeoutExpired", "message": str(exc), "traceback": ""},
+                    error={
+                        "type": "TimeoutExpired",
+                        "message": str(exc),
+                        "traceback": "",
+                        "kernel_wedged": True,
+                    },
+                    kernel_wedged=True,
                 )
             except KernelError as exc:
                 logger.warning("kernel execution failed: %s", exc)
@@ -192,7 +205,7 @@ class CodeRunner:
             )
         return self._run_subprocess(code, timeout=timeout, workspace=ws)
 
-    def execute(self, code: str, *, timeout: float = 600.0, workspace: str | None = None) -> ExecResult:
+    def execute(self, code: str, *, timeout: float = 120.0, workspace: str | None = None) -> ExecResult:
         """Kernel-compatible alias used by the catalog scanner."""
         return self.run(code, timeout=timeout, workspace=workspace)
 
@@ -207,13 +220,18 @@ class CodeRunner:
             python_executable=self.python_executable,
         )
         self.last_backend = "subprocess"
+        err = dict(result.error) if isinstance(result.error, dict) else result.error
+        wedged = isinstance(err, dict) and err.get("type") == "TimeoutExpired"
+        if wedged and isinstance(err, dict):
+            err["kernel_wedged"] = True
         return ExecResult(
             ok=result.status == "success",
             stdout=result.stdout or "",
             stderr=result.stderr or "",
             result=result.data,
-            error=result.error,
+            error=err,
             duration_ms=int((time.time() - started) * 1000),
+            kernel_wedged=wedged,
         )
 
     def reset(self) -> None:
@@ -296,6 +314,14 @@ def looks_destructive(code: str) -> bool:
 #: 这里只收录“输出位置明确”的工具；拿不准的一律不收（宁可漏备份，也不误判）。
 _OUTPUT_ARG_POSITIONS: dict[str, tuple[int, ...]] = {
     # 转换 / 复制：输出常在倒数第 1 或第 2 个位置
+    "copyfeatures": (1,),
+    "copyfeatures_management": (1,),
+    "copy": (1,),
+    "copy_management": (1,),
+    "copyrows": (1,),
+    "copyrows_management": (1,),
+    "copyraster": (1,),
+    "copyraster_management": (1,),
     "featureclasstofeatureclass": (1, 2),
     "featureclasstoshapefile": (1,),
     "copytoraster": (1,),
@@ -303,6 +329,8 @@ _OUTPUT_ARG_POSITIONS: dict[str, tuple[int, ...]] = {
     "rastertootherformat": (1,),
     "tabletotable": (1,),
     "exportfeatureattributestoascii": (1,),
+    "to_file": (0,),
+    "to_csv": (0,),
     # 分析：Buffer(in, out, dist)；Clip(in, clip, out)；Intersect(in, out)
     "buffer": (1,),
     "buffer_analysis": (1,),
@@ -618,6 +646,210 @@ def backup_targets(code: str, workspace: str | Path, *, ignore_exists: bool = Fa
     if looks_destructive(code):
         for match in re.finditer(r"[rRbBuU]?(['\"])(.*?)\1", code, re.DOTALL):
             _consider(match.group(2))
+
+    return found
+
+
+#: write-once 保护下视为「写/覆写/删除」的调用与输出参数位（排除就地只读/属性更新以外的创建与删除）。
+_WRITE_ONCE_TOOL_POSITIONS: dict[str, tuple[int, ...]] = {
+    k: v
+    for k, v in _OUTPUT_ARG_POSITIONS.items()
+    if k not in {
+        "addfield", "addfield_management", "calculatefield", "calculatefield_management",
+        "deletefield", "deletefield_management", "alterfield", "alterfield_management",
+    }
+}
+_DELETE_CALL_NAMES = frozenset(
+    {"delete", "delete_management", "remove", "unlink", "rmtree", "rmdir"}
+)
+
+
+def _is_temp_output_path(resolved: Path, out_root: Path) -> bool:
+    """判断路径是否属于 output/ 下的过程/临时目录或文件（write-once 豁免）。"""
+    try:
+        rel = resolved.relative_to(out_root)
+    except ValueError:
+        return True
+    for part in rel.parts:
+        low = part.lower()
+        if (
+            low.startswith("_")
+            or low.startswith(("tmp", "temp", "scratch"))
+            or low.endswith((".tmp", ".bak", ".log", ".lock"))
+        ):
+            return True
+    return False
+
+
+def _ast_eval_paths(node: Any, env: dict[str, set[str]], workspace: Path) -> set[str]:
+    import ast as _ast
+
+    if isinstance(node, _ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, _ast.Name):
+        return set(env.get(node.id, ()))
+    if isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Add):
+        left = _ast_eval_paths(node.left, env, workspace)
+        right = _ast_eval_paths(node.right, env, workspace)
+        return {a + b for a in left for b in right} if left and right else set()
+    if isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Div):
+        left = _ast_eval_paths(node.left, env, workspace)
+        right = _ast_eval_paths(node.right, env, workspace)
+        return {a.rstrip("/\\") + "/" + b for a in left for b in right} if left and right else set()
+    if isinstance(node, _ast.Call):
+        fname = (
+            node.func.attr
+            if isinstance(node.func, _ast.Attribute)
+            else (node.func.id if isinstance(node.func, _ast.Name) else "")
+        )
+        if fname in {"abspath", "normpath", "realpath", "str", "Path", "fspath"} and len(node.args) == 1:
+            vals = _ast_eval_paths(node.args[0], env, workspace)
+            if vals == {"."}:
+                return {str(workspace)}
+            return vals
+        if fname == "getcwd" and not node.args:
+            return {str(workspace)}
+        if fname == "join" and node.args:
+            parts = [_ast_eval_paths(a, env, workspace) for a in node.args]
+            out = {""}
+            for alts in parts:
+                if not alts:
+                    return set()
+                out = {f"{p.rstrip('/\\\\')}/{a}" if p else a for p in out for a in alts}
+                if len(out) > 16:
+                    break
+            return out
+    return set()
+
+
+def output_write_targets(code: str, workspace: str | Path) -> list[str]:
+    """找出代码会覆盖或删除的、**已存在于 output/ 下**的正式交付路径（DAIR-562 F4）。
+
+    与 ``backup_targets`` 的区别：
+    - 追踪 AST 赋值变量（如 ``area_shp = os.path.join(out, "county_area.shp")``）以及
+      自定义删除包装函数（如 ``def wipe(p): os.remove(...)``）；
+    - 豁免临时/过程路径（``output/_work/``、``tmp_*``、下划线前缀）、假 ``.gdb``（需允许
+      清理假库）以及 ``decisions.json``（由 F2 的 append-only diff 校验专责守护）。
+    """
+    import ast as _ast
+    from .gdb import is_fake_gdb
+
+    ws = Path(workspace)
+    out_root = (ws / "output").resolve()
+    found: list[str] = []
+
+    def _record(raw: str) -> None:
+        text = str(raw or "").strip()
+        if not text:
+            return
+        cand = Path(text)
+        if not cand.is_absolute():
+            if not any(sep in text for sep in ("/", "\\")):
+                return
+            cand = ws / text
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        low = str(resolved).lower()
+        root_low = str(out_root).lower()
+        if not (low == root_low or low.startswith(root_low + "\\") or low.startswith(root_low + "/")):
+            return
+        if resolved == out_root:
+            return
+        if _is_temp_output_path(resolved, out_root):
+            return
+        if resolved.name.lower() == "decisions.json":
+            return
+        if is_fake_gdb(resolved):
+            return
+        if not _gdb_exists(resolved):
+            return
+        key = str(resolved)
+        if key not in found:
+            found.append(key)
+
+    try:
+        tree = _ast.parse(code or "")
+    except SyntaxError:
+        # 仅在代码无法 AST 解析时退回正则扫描；正常代码由 AST 精确区分读写参数，
+        # 避免 Delete(output/_work/tmp.shp) + 只读 SearchCursor/Project(output/county_area.shp) 误报。
+        for path in backup_targets(code, ws):
+            _record(path)
+        return found
+
+    env: dict[str, set[str]] = {}
+    # 识别用户自定义的删除/清空包装函数（如 seq 78 的 def wipe(p): os.remove(...)）
+    wipe_funcs: set[str] = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.FunctionDef):
+            body_has_delete = False
+            for sub in _ast.walk(node):
+                if isinstance(sub, _ast.Call):
+                    fn = (
+                        sub.func.attr
+                        if isinstance(sub.func, _ast.Attribute)
+                        else (sub.func.id if isinstance(sub.func, _ast.Name) else "")
+                    )
+                    if fn.lower() in _DELETE_CALL_NAMES:
+                        body_has_delete = True
+                        break
+            if body_has_delete:
+                wipe_funcs.add(node.name.lower())
+
+    for _ in range(4):
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Assign):
+                vals = _ast_eval_paths(node.value, env, ws)
+                if vals:
+                    for tgt in node.targets:
+                        if isinstance(tgt, _ast.Name):
+                            env.setdefault(tgt.id, set()).update(vals)
+            elif isinstance(node, _ast.AnnAssign) and node.value is not None and isinstance(node.target, _ast.Name):
+                vals = _ast_eval_paths(node.value, env, ws)
+                if vals:
+                    env.setdefault(node.target.id, set()).update(vals)
+
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.Call):
+            continue
+        fn = (
+            node.func.attr
+            if isinstance(node.func, _ast.Attribute)
+            else (node.func.id if isinstance(node.func, _ast.Name) else "")
+        )
+        fn_low = fn.lower()
+        # 1) 写工具输出参数
+        positions = _WRITE_ONCE_TOOL_POSITIONS.get(fn_low)
+        if positions:
+            for pos in positions:
+                if pos < len(node.args):
+                    for base in _ast_eval_paths(node.args[pos], env, ws):
+                        if pos + 1 < len(node.args):
+                            next_vals = _ast_eval_paths(node.args[pos + 1], env, ws)
+                            names = [v for v in next_vals if _looks_like_name(v)]
+                            if names:
+                                for name in names:
+                                    _record(str(Path(base) / name))
+                                continue
+                        _record(base)
+        # 2) 删除/清空调用（含自定义 wipe(p)）
+        if fn_low in _DELETE_CALL_NAMES or fn_low in wipe_funcs:
+            if node.args:
+                for p in _ast_eval_paths(node.args[0], env, ws):
+                    _record(p)
+            elif isinstance(node.func, _ast.Attribute) and fn_low == "unlink":
+                for p in _ast_eval_paths(node.func.value, env, ws):
+                    _record(p)
+        # 3) open(path, 'w'/'wb') / Path.write_text / Path.write_bytes
+        if fn_low == "open" and len(node.args) >= 2:
+            modes = _ast_eval_paths(node.args[1], env, ws)
+            if any("w" in m for m in modes):
+                for p in _ast_eval_paths(node.args[0], env, ws):
+                    _record(p)
+        if fn_low in {"write_text", "write_bytes"} and isinstance(node.func, _ast.Attribute):
+            for p in _ast_eval_paths(node.func.value, env, ws):
+                _record(p)
 
     return found
 

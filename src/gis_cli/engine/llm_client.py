@@ -49,6 +49,57 @@ class LLMError(RuntimeError):
         self.provider_wide = provider_wide
 
 
+class LLMTimeoutError(LLMError):
+    """单次请求超过墙钟上限（上游卡死，流式看门狗也打断不了）。
+
+    DAIR-593 实测：一次 agent 调用挂死 22 分钟，期间 trace 零事件，直到外层
+    ``timeout 1800`` 硬杀。仅靠「到点关流」不可靠——SDK 的 SSE 解析器在收心跳
+    注释行时不会把控制权交回 chunk 循环，跨线程 ``stream.close()`` 也不保证能
+    唤醒阻塞中的 socket 读。所以由调用方用线程 join 硬性放弃本次调用，让引擎
+    至少落一条 ``llm_timeout`` 事件并按失败重试。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        timeout_seconds: float = 0.0,
+        model: str = "",
+        provider_wide: bool = False,
+    ) -> None:
+        super().__init__(message, status_code=None, provider_wide=provider_wide)
+        self.timeout_seconds = float(timeout_seconds or 0.0)
+        self.model = str(model or "")
+
+
+def _call_with_hard_deadline(fn: Any, timeout: float, *, model: str = "") -> Any:
+    """在守护线程里跑一次阻塞请求；到点仍未返回就抛 ``LLMTimeoutError``。
+
+    放弃的 worker 是 daemon 线程，不阻塞进程退出；信号量由调用方（主线程）持有，
+    所以被放弃的调用不会卡死后续请求。
+    """
+    box: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - 原样转抛给主线程
+            box["error"] = exc
+
+    worker = threading.Thread(target=_target, name="llm-call", daemon=True)
+    worker.start()
+    worker.join(max(0.05, float(timeout)))
+    if worker.is_alive():
+        raise LLMTimeoutError(
+            f"LLM 请求超过 {float(timeout):.0f}s 未返回（上游疑似卡死），已放弃本次调用",
+            timeout_seconds=float(timeout),
+            model=model,
+        )
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
 @dataclass
 class ToolCall:
     """A normalized tool call emitted by the model."""
@@ -530,12 +581,25 @@ class EngineLLMClient:
             )
         candidates = self._order_by_health(candidates)
 
+        overall_deadline = (
+            time.monotonic() + float(budget_seconds)
+            if budget_seconds and budget_seconds > 0
+            else time.monotonic() + float(self.config.total_timeout)
+        )
         last_error: Exception | None = None
         gateway_failures = 0
         gateway_since: float | None = None
         gateway_down = False
         stopped_early = False
+        attempted = False
         for candidate in candidates:
+            call_budget = overall_deadline - time.monotonic()
+            # 第一个候选必须真的试一次：总预算本来就很小时（如 total_timeout=0.4s），
+            # 在这里提前 break 会得到 "Last error: None" 的空失败。
+            if attempted and call_budget <= 0.5:
+                stopped_early = True
+                break
+            attempted = True
             try:
                 response = self._chat_once(
                     messages,
@@ -547,7 +611,7 @@ class EngineLLMClient:
                     response_format=response_format,
                     on_delta=on_delta,
                     task_type=task_type,
-                    budget_seconds=budget_seconds,
+                    budget_seconds=call_budget,
                 )
                 self._record_success(candidate)
                 self._record_usage(candidate, response)
@@ -579,6 +643,14 @@ class EngineLLMClient:
         if not stopped_early and candidates and gateway_failures >= len(candidates):
             # 每个候选都撞上 5xx：不是某个模型坏了，是整条链路（单模型配置也算）。
             gateway_down = True
+        if isinstance(last_error, LLMTimeoutError):
+            # 保留超时类型：引擎据此落 llm_timeout 事件并重试，而不是当链路故障收尾。
+            raise LLMTimeoutError(
+                f"All models timed out. Last error: {last_error}",
+                timeout_seconds=last_error.timeout_seconds,
+                model=last_error.model,
+                provider_wide=False,
+            )
         raise LLMError(
             f"All models failed. Last error: {last_error}",
             status_code=_status_code(last_error),
@@ -703,6 +775,17 @@ class EngineLLMClient:
         if response_format:
             payload["response_format"] = response_format
         effort = self.config.effort_for(task_type)
+        explicit_budget = bool(budget_seconds and budget_seconds > 0)
+        if (
+            explicit_budget
+            and float(budget_seconds) <= 20.0
+            and (task_type or "").strip().lower() == "verify"
+            and "verify" not in (self.config.reasoning_effort_by_task or {})
+            and effort.lower() in {"medium", "high"}
+        ):
+            # 验收预算紧张（如 F7/DAIR-569 默认 15s）且未显式指定 verify 思考档位时降为 low，
+            # 避免推理模型将整份预算耗尽在长思考上导致语义验收超时降级。
+            effort = "low"
         if effort:
             # 走 extra_body 而不是顶层：OpenAI SDK 对未知顶层字段会直接拒绝，
             # 而各家 OpenAI 兼容网关都从 body 里读这个字段。
@@ -711,8 +794,8 @@ class EngineLLMClient:
         last_error: Exception | None = None
         conn_failures = 0
         budget = float(self.config.total_timeout)
-        if budget_seconds and budget_seconds > 0:
-            # 调用方显式封顶（如自动修复）：见 chat() 的说明
+        if explicit_budget:
+            # 调用方显式封顶（如自动修复 / F7 验收预算）：见 chat() 的说明
             budget = min(budget, float(budget_seconds))
         if self._cooldown_strikes.get(model):
             # 该模型本回合已经超时/断连过 → 缩短单次尝试预算，快速失败换下一个模型
@@ -727,26 +810,43 @@ class EngineLLMClient:
                 budget_exhausted = True
                 break
             attempts_made = attempt
+            min_call_timeout = min(2.0, budget) if explicit_budget else 30.0
             with self._semaphore:
                 try:
                     started = time.perf_counter()
+                    # 本次尝试的真实剩余预算：min_call_timeout 只是「至少给多久」，
+                    # 硬墙钟必须按剩余预算算，否则 total_timeout 会被 min_call_timeout 撑破。
+                    attempt_left = max(0.05, deadline - time.monotonic())
+                    hard_timeout = attempt_left + (1.0 if explicit_budget else 5.0)
                     if self._use_anthropic():
                         # Anthropic 官方是 Messages API，与 OpenAI 形状不同：
                         # 交给适配层做消息/工具/流式转换，重试仍由本方法负责。
-                        response = self._anthropic_once(
-                            messages,
+                        response = _call_with_hard_deadline(
+                            lambda: self._anthropic_once(
+                                messages,
+                                model=model,
+                                tools=tools,
+                                tool_choice=tool_choice,
+                                temperature=payload["temperature"],
+                                max_tokens=payload["max_tokens"],
+                                on_delta=on_delta,
+                                timeout=max(min_call_timeout, remaining_budget),
+                            ),
+                            hard_timeout,
                             model=model,
-                            tools=tools,
-                            tool_choice=tool_choice,
-                            temperature=payload["temperature"],
-                            max_tokens=payload["max_tokens"],
-                            on_delta=on_delta,
-                            timeout=max(30.0, remaining_budget),
                         )
                     elif self.config.stream and not self._stream_unsupported:
                         try:
-                            response = self._stream_once(
-                                payload, model, deadline=deadline, on_delta=on_delta
+                            response = _call_with_hard_deadline(
+                                lambda: self._stream_once(
+                                    payload,
+                                    model,
+                                    deadline=deadline,
+                                    on_delta=on_delta,
+                                    explicit_budget=explicit_budget,
+                                ),
+                                hard_timeout,
+                                model=model,
                             )
                         except _StreamUnsupported as exc:
                             # 网关不支持流式（有些代理直接忽略 stream 参数或报错）：
@@ -759,11 +859,15 @@ class EngineLLMClient:
                             )
                             continue
                     else:
-                        response = self._normalize(
-                            self.client.chat.completions.create(
-                                **payload, timeout=max(30.0, remaining_budget)
+                        response = _call_with_hard_deadline(
+                            lambda: self._normalize(
+                                self.client.chat.completions.create(
+                                    **payload, timeout=max(min_call_timeout, remaining_budget)
+                                ),
+                                model,
                             ),
-                            model,
+                            hard_timeout,
+                            model=model,
                         )
                     self._consecutive_429 = 0
                     logger.info(
@@ -848,7 +952,11 @@ class EngineLLMClient:
                     ):
                         # 网关级 5xx：别在同一个模型上把 8 次退避全烧完
                         break
-                    time.sleep(delay)
+                    left_before_sleep = deadline - time.monotonic()
+                    if left_before_sleep <= 0:
+                        budget_exhausted = True
+                        break
+                    time.sleep(min(delay, left_before_sleep) if explicit_budget else delay)
         reason = (
             f"超过全局超时 {budget:.0f}s" if budget_exhausted
             else f"{attempts_made or self.config.retry_count} 次尝试"
@@ -946,6 +1054,7 @@ class EngineLLMClient:
         *,
         deadline: float,
         on_delta: Any = None,
+        explicit_budget: bool = False,
     ) -> LLMResponse:
         """流式请求，边收边回调，最终组装成与非流式等价的 LLMResponse。
 
@@ -958,7 +1067,8 @@ class EngineLLMClient:
         上游忽略 ``stream`` 参数（当成非流式返回）时抬 ``_StreamUnsupported``，
         由调用方回退到非流式重试。
         """
-        remaining = max(self.config.min_stream_budget_seconds, deadline - time.monotonic())
+        floor_s = 0.25 if explicit_budget else self.config.min_stream_budget_seconds
+        remaining = max(floor_s, deadline - time.monotonic())
         # httpx 的 read timeout 是“每次读”的超时：上游只要持续发心跳或慢速吐字，
         # 它永远不会触发。实测 workbuddy 反代卡死时，420s 预算的调用挂了 2700s+，
         # 整个任务就此静默（14 届任务二a 实测）。注意在 chunk 循环里检查时间

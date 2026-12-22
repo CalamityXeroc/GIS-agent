@@ -23,6 +23,7 @@ from .backends import (
     unavailable_message,
 )
 from .gdal_checks import gdal_raster_check, gdal_vector_check
+from .s8_assertions import run_s8_assertion
 from .schema import WORKSPACE_SENTINEL, Recipe
 
 logger = logging.getLogger(__name__)
@@ -429,7 +430,7 @@ class RecipeLibrary:
                 expected = [_resolve(str(v), slots) for v in expected]
             target = self._absolutize(target, workspace)
             try:
-                out.append(self._check(kind, target, expected, raw, result, backend=backend, runner=runner))
+                out.append(self._check(kind, target, expected, raw, result, backend=backend, runner=runner, workspace=workspace))
             except Exception as exc:
                 out.append(ValidationResult(kind, target, False, f"断言执行异常: {exc}"))
         return out
@@ -460,7 +461,16 @@ class RecipeLibrary:
         *,
         backend: str = DEFAULT_BACKEND,
         runner: Any = None,
+        workspace: str | Path | None = None,
     ) -> ValidationResult:
+        # S8 纯 Python 断言优先：backend="s8_python" 时全量接管；新增 kind 与带
+        # S8 扩展参数的老 kind（tol_m / median_rel_residual / CSV field_values_subset）
+        # 也在这里接住。返回 None 说明不由它接管，下面 arcpy/gdal 口径 0 变更。
+        s8_verdict = run_s8_assertion(
+            kind, target, expected, raw, workspace=workspace, backend=backend
+        )
+        if s8_verdict is not None:
+            return s8_verdict
         # 后端专属实现优先：登记了就用它，没登记走下面的内置实现（arcpy 口径）。
         impl = backend_assertion(backend, kind)
         if impl is not None:
@@ -712,6 +722,24 @@ class RecipeLibrary:
             else:
                 detail += ": " + "; ".join(f"{k}={v}" for k, v in list(bounds_map.items())[:4])
             return ValidationResult(kind, target, ok, detail)
+
+        if kind == "raster_cell_size_between":
+            # 产物级像元尺寸：按栅格**自己的坐标系**把像元边长换算成米再判区间。
+            # 为什么不用 yaml 里声明的 resample_cell_m：声明可以瞎写（S7-H 文献复核 R7），
+            # 只有读回产物才抓得住「0.001° 冒充 1 km」和「1000 度」这两种硬错。
+            try:
+                lo, hi = float(expected[0]), float(expected[1])
+            except Exception:
+                return ValidationResult(kind, target, False, f"非法区间: {expected}")
+            info = self._raster_cell_size_m(target)
+            if not info:
+                return ValidationResult(kind, target, False, "像元尺寸读取失败（栅格不存在或内核不可用）")
+            bad = [axis for axis in ("x", "y") if not (lo <= info[axis] <= hi)]
+            detail = (
+                f"cell_m x={info['x']:.2f} y={info['y']:.2f} crs={info.get('crs')} "
+                f"expected in [{lo:g},{hi:g}]"
+            )
+            return ValidationResult(kind, target, not bad, detail)
 
         if kind == "raster_class_counts_between":
             # 分类栅格的按值像元数区间（土地覆盖更新类任务：水域/建筑区面积是否落在合理区间）
@@ -1006,6 +1034,55 @@ class RecipeLibrary:
         except Exception:
             return None
         return None
+
+    def _raster_cell_size_m(self, path: str) -> dict[str, float] | None:
+        """栅格像元边长（米）。地理坐标系按栅格中心纬度换算（经向 cosφ、纬向 110574 m/°）。
+
+        内核优先、进程内兜底，与 `_raster_cell_area_m2` 同一套降级思路。
+        """
+        code = "\n".join(
+            [
+                "import arcpy, math",
+                f"_p = {path!r}",
+                "try:",
+                "    _d = arcpy.Describe(_p)",
+                "    _cx = abs(float(_d.meanCellWidth)); _cy = abs(float(_d.meanCellHeight))",
+                "    _sr = _d.spatialReference",
+                "    _geographic = bool(getattr(_sr, 'geographic', False)) or not getattr(_sr, 'projectionCode', 0)",
+                "    if _geographic:",
+                "        _e = _d.extent",
+                "        _lat = (_e.YMin + _e.YMax) / 2.0",
+                "        _cx = _cx * 111320.0 * math.cos(math.radians(_lat))",
+                "        _cy = _cy * 110574.0",
+                "    set_result({'x': _cx, 'y': _cy, 'crs': getattr(_sr, 'factoryCode', None)})",
+                "except Exception as _e:",
+                "    set_result({'error': str(_e)[:150]})",
+            ]
+        )
+        if self.code_runner is not None:
+            try:
+                outcome = self.code_runner.run(code, timeout=120)
+                payload = outcome.result if outcome.ok and isinstance(outcome.result, dict) else None
+                if payload and payload.get("x"):
+                    return {"x": float(payload["x"]), "y": float(payload["y"]), "crs": payload.get("crs")}
+            except Exception:
+                pass
+        try:
+            import arcpy  # type: ignore
+            import math
+
+            desc = arcpy.Describe(path)
+            cx = abs(float(desc.meanCellWidth))
+            cy = abs(float(desc.meanCellHeight))
+            sr = desc.spatialReference
+            geographic = bool(getattr(sr, "geographic", False)) or not getattr(sr, "projectionCode", 0)
+            if geographic:
+                lat = (desc.extent.YMin + desc.extent.YMax) / 2.0
+                cx = cx * 111320.0 * math.cos(math.radians(lat))
+                cy = cy * 110574.0
+            return {"x": cx, "y": cy, "crs": getattr(sr, "factoryCode", None)}
+        except Exception:
+            return None
 
     def _raster_find_values(self, path: str, values: list[int]) -> tuple[dict[str, int] | None, str]:
         """统计栅格中指定取值各有多少像元（用 numpy 全量读取；超大数据拒绝判定）。"""

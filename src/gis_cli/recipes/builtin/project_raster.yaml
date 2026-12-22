@@ -23,6 +23,10 @@ params:
     type: number
     default: 0
     description: 输出像元大小（米）；0 表示自动保持输入像元大小
+  resampling_type:
+    type: string
+    default: "AUTO"
+    description: 重采样方法；AUTO 按栅格语义自动选（整型像素一律 NEAREST，浮点 BILINEAR），也可显式指定 NEAREST/BILINEAR/CUBIC/MAJORITY
 steps:
   - 校验输入与目标坐标系
   - ProjectRaster（可指定像元大小）
@@ -35,6 +39,7 @@ code_template: |
   output_path = {{output_path}}
   target_srid = int({{target_srid}})
   cell_size = float({{cell_size}})
+  resampling_type = str({{resampling_type}} or "AUTO").upper()
 
   if not arcpy.Exists(input_path):
       raise ValueError(f"输入栅格不存在: {input_path}")
@@ -54,19 +59,28 @@ code_template: |
           os.makedirs(out_folder, exist_ok=True)
       if arcpy.Exists(output_path):
           arcpy.management.Delete(output_path)
+      if resampling_type == "AUTO":
+          # 整型像素一律 NEAREST：分类栅格（不论多少类）用 BILINEAR 会插值出
+          # 原数据里不存在的类别码，下游统计静默出错（DAIR-560）。连续整型
+          # （如整型 DEM）确有平滑需求时，由调用方显式传 BILINEAR/CUBIC。
+          # 不依赖 UNIQUEVALUECOUNT：大栅格上它常取不到，取不到就回落 BILINEAR
+          # 等于把分类栅格重新放回污染路径（DAIR-567 审查打回）。
+          pixel_type = str(arcpy.Describe(input_path).pixelType or "").upper()
+          resampling_type = "NEAREST" if pixel_type[:1] in ("U", "S") else "BILINEAR"
       arcpy.management.ProjectRaster(
           in_raster=input_path,
           out_raster=output_path,
           out_coor_system=tgt_sr,
-          resampling_type="BILINEAR",
+          resampling_type=resampling_type,
           cell_size=cell_size if cell_size > 0 else None,
       )
 
   r = arcpy.Raster(output_path)
   set_result({"output": output_path, "source_wkid": src_sr.factoryCode, "target_wkid": target_srid,
-              "cell_size": r.meanCellWidth, "min": r.minimum, "max": r.maximum,
+              "cell_size": r.meanCellWidth, "resampling_type": resampling_type,
+              "min": r.minimum, "max": r.maximum,
               "size": [r.width, r.height]})
-  print(f"ProjectRaster done: wkid {src_sr.factoryCode} -> {target_srid}, cell={r.meanCellWidth:.3f}")
+  print(f"ProjectRaster done: wkid {src_sr.factoryCode} -> {target_srid}, cell={r.meanCellWidth:.3f}, resampling={resampling_type}")
 validation:
   - type: raster_exists
     path: "{{output_path}}"

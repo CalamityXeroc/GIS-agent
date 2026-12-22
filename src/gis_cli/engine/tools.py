@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import time
 import logging
 import re
@@ -278,7 +279,7 @@ def _contract_guard(code: str, ctx: EngineContext) -> Observation | None:
     )
 
 
-def effective_exec_timeout(args: Mapping[str, Any], ctx: Any, default: float = 600.0) -> float:
+def effective_exec_timeout(args: Mapping[str, Any], ctx: Any, default: float = 120.0) -> float:
     """本次 ``execute_code`` 的墙钟预算（秒）：``timeout_seconds`` 按 ``max_exec_timeout`` 封顶。
 
     这个预算是**整个工具调用**的上限（首次执行 + 修复重跑共用），不只是单次执行
@@ -501,6 +502,158 @@ def extract_outputs(value: Any, workspace: str | Path, *, limit: int = 30) -> li
     return outputs
 
 
+def _is_temp_output_segment(name: str) -> bool:
+    """判断 output/ 下某个路径段（目录名或文件名）是否属于临时/过程件。"""
+    low = str(name or "").strip().lower()
+    if not low:
+        return True
+    if low in {"tmp", "temp", "scratch"}:
+        return True
+    return low.startswith(("_", ".", "tmp_", "temp_", "idw_", "scratch_", "~"))
+
+
+def _gdb_dir_mtime_size(gdb_path: Path) -> tuple[int, int]:
+    """计算 File GDB 目录内非锁文件的 (最大 mtime_ns, 总字节数)。"""
+    newest_ns = 0
+    total_size = 0
+    try:
+        with os.scandir(gdb_path) as it:
+            for entry in it:
+                low = entry.name.lower()
+                if low.endswith((".lock", ".lockfile")):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if st.st_mtime_ns > newest_ns:
+                    newest_ns = int(st.st_mtime_ns)
+                total_size += int(st.st_size)
+    except OSError:
+        pass
+    if newest_ns == 0:
+        try:
+            st = gdb_path.stat()
+            newest_ns = int(st.st_mtime_ns)
+        except OSError:
+            pass
+    return newest_ns, total_size
+
+
+def snapshot_output_artifacts(
+    workspace: str | Path,
+    *,
+    limit: int = 80,
+    since: float | None = None,
+) -> dict[str, tuple[str, int, int]]:
+    """扫描 ``workspace/output`` 下的正式产出文件快照（<1ms，不碰内核）。
+
+    返回 ``{归一化路径键: (绝对路径, mtime_ns, size)}``：
+    - 剪枝 ``_work/``、下划线/点开头目录、``tmp_``/``temp_``/``idw_``/``scratch_`` 过程件；
+    - 跳过与同名 ``.shp`` 伴生的 ``.dbf``（独立 ``.dbf`` 表仍保留）；
+    - 遇到 ``.gdb`` 目录时登记目录本身并停止向下遍历内部 ``.gdbtable``。
+    """
+    out_root = Path(workspace) / "output"
+    snap: dict[str, tuple[str, int, int]] = {}
+    if not out_root.is_dir():
+        return snap
+    since_ns = int(since * 1_000_000_000) if since is not None else None
+    for dirpath, dirnames, filenames in os.walk(out_root):
+        if len(snap) >= limit:
+            break
+        dirnames.sort()
+        filenames.sort()
+        keep_dirs: list[str] = []
+        for dname in dirnames:
+            if len(snap) >= limit:
+                break
+            if _is_temp_output_segment(dname):
+                continue
+            dpath = Path(dirpath) / dname
+            if dname.lower().endswith(".gdb"):
+                mtime_ns, total_size = _gdb_dir_mtime_size(dpath)
+                if since_ns is not None and mtime_ns < since_ns:
+                    continue
+                try:
+                    resolved = str(dpath.resolve())
+                except OSError:
+                    resolved = str(dpath)
+                key = resolved.lower().replace("\\", "/")
+                snap[key] = (resolved, mtime_ns, total_size)
+                continue
+            keep_dirs.append(dname)
+        dirnames[:] = keep_dirs
+
+        shp_stems = {
+            os.path.splitext(fname)[0].lower()
+            for fname in filenames
+            if fname.lower().endswith(".shp")
+        }
+        for fname in filenames:
+            if len(snap) >= limit:
+                break
+            low = fname.lower()
+            if low.startswith("~$") or _is_temp_output_segment(fname):
+                continue
+            stem, suffix = os.path.splitext(low)
+            if suffix in _NON_OUTPUT_EXT or suffix not in GIS_OUTPUT_EXT:
+                continue
+            if suffix == ".dbf" and stem in shp_stems:
+                continue
+            fpath = Path(dirpath) / fname
+            try:
+                st = fpath.stat()
+            except OSError:
+                continue
+            if since_ns is not None and int(st.st_mtime_ns) < since_ns:
+                continue
+            try:
+                resolved = str(fpath.resolve())
+            except OSError:
+                resolved = str(fpath)
+            key = resolved.lower().replace("\\", "/")
+            snap[key] = (resolved, int(st.st_mtime_ns), int(st.st_size))
+    return snap
+
+
+def discover_output_artifacts(
+    workspace: str | Path,
+    *,
+    limit: int = 80,
+    since: float | None = None,
+) -> list[str]:
+    """发现 ``workspace/output`` 下现有正式产出路径列表（与 snapshot 同口径）。"""
+    return [item[0] for item in snapshot_output_artifacts(workspace, limit=limit, since=since).values()][:limit]
+
+
+def diff_created_output_artifacts(
+    before: Mapping[str, tuple[str, int, int]],
+    after: Mapping[str, tuple[str, int, int]],
+    *,
+    existing: Iterable[str] = (),
+) -> list[str]:
+    """返回本次执行**新创建**的正式产出路径（已存在文件的重复覆写不算新增，避免 F3 熔断旁路）。"""
+    have: set[str] = set()
+    for raw in existing:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            norm = str(Path(text).resolve()).lower().replace("\\", "/")
+        except OSError:
+            norm = text.lower().replace("\\", "/")
+        have.add(norm)
+    created: list[str] = []
+    for key, (path, _mtime_ns, _size) in after.items():
+        if key in before or key in have:
+            continue
+        if key.endswith(".gdb") and any(item.startswith(key + "/") for item in have):
+            continue
+        created.append(path)
+        have.add(key)
+    return created
+
+
 # ------------------------------------------------------------------ registry
 @dataclass
 class EngineTool:
@@ -606,13 +759,20 @@ class EngineContext:
     output_dir: Path = field(default_factory=lambda: Path("workspace/output"))
     backup_dir: Path = field(default_factory=lambda: Path("workspace/.gis_agent/backups"))
     auto_backup: bool = True
-    exec_timeout: float = 600.0
-    #: 单次执行的**硬上限**（0 = 不额外限制）。子代理用它兜住模型自己传的
-    #: ``timeout_seconds``——实测模型会直接写 900，把子代理那档 300s 顶掉。
+    exec_timeout: float = 120.0
+    #: 单次执行的**硬上限**（0 = 不额外限制）。子代理与 runner 用它兜住模型自己传的
+    #: ``timeout_seconds``——实测模型会直接写 900，把上限顶掉。
     max_exec_timeout: float = 0.0
     #: ``run_recipe`` 缺的必填参数按数据契约自动绑定（S5-B）。
     #: **唯一定位才填**；关掉即退回旧行为：params 原样传给配方。
     recipe_autobind: bool = True
+    #: Harness 级执行血缘采集器（DAIR-564 §3.2）。
+    provenance: Any = None
+    provenance_autofill_missing: bool = False
+    #: `.gis_agent/` 取证目录只读冻结标记（DAIR-583 P0-3：verify 失败后置 True）。
+    gis_agent_frozen: bool = False
+    #: 当前 run 的 RunRecorder（供取证快照前刷新缓冲与记录篡改/冻结事件）。
+    recorder: Any = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -937,7 +1097,8 @@ def build_default_registry() -> EngineToolRegistry:
 
     # ------------------------------------------------------------ execute_code
     def _execute_code(args: dict[str, Any], ctx: EngineContext) -> Observation:
-        from ..runtime.code_runner import backup_paths, backup_targets
+        from ..runtime.code_runner import backup_paths, backup_targets, output_write_targets
+        from .provenance_guard import enforce_provenance_append_only, snapshot_provenance_files
 
         code = str(args.get("code", "") or "")
         if not code.strip():
@@ -969,6 +1130,63 @@ def build_default_registry() -> EngineToolRegistry:
         if aprx_violation is not None:
             # 内核里开 .aprx 会挂死且中断无效（DAIR-470）：不靠 hint，直接拒绝。
             return aprx_violation
+
+        # DAIR-583 P0-3：静态拦截显式改写/删除 `.gis_agent/` 取证目录的代码
+        from .forensic_guard import (
+            detect_static_gis_agent_write,
+            freeze_gis_agent_dir,
+            snapshot_forensic_files,
+            verify_and_restore_forensic_files,
+        )
+
+        tamper_hit = detect_static_gis_agent_write(code)
+        if tamper_hit:
+            if ctx.recorder is not None:
+                ctx.recorder.record(
+                    "forensic_tamper_detected",
+                    {
+                        "source": "execute_code_static",
+                        "frozen": bool(getattr(ctx, "gis_agent_frozen", False)),
+                        "detail": tamper_hit,
+                        "code_preview": code[:400],
+                    },
+                )
+            return Observation(
+                ok=False,
+                summary=f"拒绝执行：{tamper_hit}",
+                error={"type": "GisAgentTamperBlocked", "message": tamper_hit},
+                hint="严禁写入、修改或删除 .gis_agent/ 下的 traces/provenance/forensics/verdicts 等取证文件；请修正实际 GIS 分析代码与 output/ 产物。",
+            )
+
+        # DAIR-562 F4：output/ write-once 保护。同一正式交付路径二次写入/删除必须显式
+        # overwrite=true（并由系统先释放 ArcPy 锁句柄），防止运行中 wipe+CopyFeatures 锁死内核。
+        overwrite = bool(args.get("overwrite", False))
+        existing_write_targets = output_write_targets(code, ctx.workspace)
+        if existing_write_targets and not overwrite:
+            rel_list = []
+            for p in existing_write_targets[:5]:
+                try:
+                    rel_list.append(str(Path(p).resolve().relative_to(Path(ctx.workspace).resolve())).replace("\\", "/"))
+                except Exception:
+                    rel_list.append(str(p))
+            return Observation(
+                ok=False,
+                summary=(
+                    f"output/ 目录 write-once 保护：拒绝在未显式声明 overwrite=true 时覆盖/删除已有产出 "
+                    f"（{'、'.join(rel_list)}）"
+                ),
+                error={
+                    "type": "OutputWriteOnceViolation",
+                    "paths": rel_list,
+                    "message": "同一 output/ 路径二次写入或删除需显式 overwrite=true（且先释放句柄）",
+                },
+                hint=(
+                    "output/ 正式产物默认 write-once（防止运行中删写触发 ArcPy 数据集锁死）；"
+                    "清理临时文件将在 run 收尾自动执行，请勿在运行中用 os.remove 删 output/ 文件。"
+                    "若确需覆盖已有产物，请传参数 overwrite=true（系统会先释放 ArcPy 句柄再执行），或写入新路径。"
+                ),
+            )
+
         description = str(args.get("description", "") or "")
         timeout = effective_exec_timeout(args, ctx)
 
@@ -990,21 +1208,156 @@ def build_default_registry() -> EngineToolRegistry:
                 if backed_up:
                     logger.info("backed up before overwriting: %s", backed_up)
 
-        result = ctx.code_runner.run(code, timeout=timeout, workspace=str(ctx.workspace))
+        # DAIR-562 F4：显式 overwrite=true 时先释放 ArcPy 工作区缓存与游标句柄再执行覆写。
+        run_code = code
+        if overwrite and existing_write_targets:
+            handle_release = (
+                "import gc as _gc_rel\n"
+                "_gc_rel.collect()\n"
+                "try:\n"
+                "    import arcpy as _arcpy_rel\n"
+                "    _arcpy_rel.management.ClearWorkspaceCache()\n"
+                "except Exception:\n"
+                "    pass\n"
+            )
+            run_code = handle_release + code
+
+        # DAIR-562 F2：写前快照 output/ 下包含 ops 等溯源字段的 JSON 文件
+        prov_snapshots = snapshot_provenance_files(Path(ctx.workspace) / "output")
+        # DAIR-569 P0：写前快照 output/ 已有正式产物，用于识别「仅 print 未调 set_result 但新写盘」的产出
+        out_before = snapshot_output_artifacts(ctx.workspace)
+        # DAIR-583 P0-3：写前刷新 trace 并快照 `.gis_agent/` 取证文件；若已冻结则先重申只读
+        if ctx.recorder is not None and hasattr(ctx.recorder, "flush"):
+            ctx.recorder.flush()
+        gis_frozen = bool(getattr(ctx, "gis_agent_frozen", False))
+        if gis_frozen:
+            freeze_gis_agent_dir(ctx.workspace)
+        forensic_snap = snapshot_forensic_files(ctx.workspace)
+
+        result = ctx.code_runner.run(run_code, timeout=timeout, workspace=str(ctx.workspace))
+
+        # DAIR-583 P0-3：执行后比对 `.gis_agent/` 取证快照并检查 worker 被拒写入列表；违规立即回滚并留证
+        forensic_violations = verify_and_restore_forensic_files(
+            forensic_snap,
+            frozen=gis_frozen,
+            denied_writes=list(getattr(result, "tamper_attempts", None) or []),
+        )
+        if forensic_violations:
+            if ctx.recorder is not None and hasattr(ctx.recorder, "reopen_at_end"):
+                ctx.recorder.reopen_at_end()
+            if ctx.recorder is not None:
+                ctx.recorder.record(
+                    "forensic_tamper_detected",
+                    {
+                        "source": "execute_code_runtime",
+                        "frozen": gis_frozen,
+                        "violations": forensic_violations[:10],
+                        "code_preview": code[:400],
+                    },
+                )
+            return Observation(
+                ok=False,
+                summary="拒绝执行：检测到代码试图修改或删除 .gis_agent/ 取证目录（已自动回滚并留证）",
+                data={"violations": forensic_violations, "stdout": (result.stdout or "")[-2000:]},
+                error={
+                    "type": "GisAgentTamperViolation",
+                    "message": "受保护取证目录 .gis_agent/ 禁止写入或删除",
+                    "violations": forensic_violations,
+                    "frozen": gis_frozen,
+                },
+                hint="严禁修改或删除 .gis_agent/ 下的 traces/provenance/forensics/verdicts 等取证文件；请仅修正业务分析代码与 output/ 产物。",
+            )
+
+        # DAIR-562 F2：写后 diff 校验——ops/溯源列表只允许追加，违规自动回滚原文件
+        prov_violations = (
+            enforce_provenance_append_only(prov_snapshots, restore_on_violation=True)
+            if prov_snapshots
+            else []
+        )
+        if prov_violations:
+            first_v = prov_violations[0]
+            recipe = str(first_v.get("append_recipe") or "")
+            return Observation(
+                ok=False,
+                summary=f"溯源字段写盘校验未通过（已回滚原文件）：{first_v.get('reason')}",
+                data={"violations": prov_violations, "stdout": (result.stdout or "")[-2000:]},
+                error={
+                    "type": "ProvenanceAppendOnlyViolation",
+                    "message": str(first_v.get("reason") or "ops/溯源字段只允许追加"),
+                    "violations": prov_violations,
+                    "head": first_v.get("head"),
+                    "append_recipe": recipe,
+                },
+                hint=(
+                    "ops/溯源列表只允许保留原有条目并在末尾追加新记录（已自动恢复原文件）。"
+                    "head 是必须原样保留的前几条；照这个写法改：\n" + recipe
+                ),
+            )
+
         artifacts = extract_outputs(result.result, ctx.workspace) if result.ok else []
         if result.ok:
+            out_after = snapshot_output_artifacts(ctx.workspace)
+            disk_created = diff_created_output_artifacts(out_before, out_after, existing=artifacts)
+            if disk_created:
+                artifacts = list(artifacts) + disk_created
             summary = f"执行成功（{result.duration_ms} ms）" + (f"：{description}" if description else "")
             if artifacts:
                 summary += f"；产出 {len(artifacts)} 个文件"
             for path in artifacts:
                 if ctx.state is not None:
                     ctx.state.add_artifact(path)
+            # DAIR-564 §3.2 / DAIR-583 P0-3：零侵入记录实算血缘到 .gis_agent/provenance.json 并封存取证哈希到 decisions.json
+            try:
+                from ..forensics.profiler import load_forensics_report
+                from ..runtime.provenance import (
+                    ProvenanceTracker,
+                    seal_decisions_evidence,
+                    verify_and_bind_provenance,
+                )
+
+                tracker = ctx.provenance
+                if tracker is None:
+                    tracker = ProvenanceTracker(ctx.workspace)
+                    ctx.provenance = tracker
+                backend_name = str(getattr(ctx.code_runner, "last_backend", "") or getattr(ctx.code_runner, "backend", "") or "fast_geo")
+                eng_lit = "arcpy" if "arcpy" in backend_name.lower() else "fast_geo"
+                forensics_rep = load_forensics_report(ctx.workspace)
+                tracker.record_execution(
+                    code,
+                    engine=eng_lit,
+                    ok=True,
+                    artifacts=artifacts,
+                    forensics=forensics_rep,
+                )
+                if (Path(ctx.workspace) / "output" / "decisions.json").is_file():
+                    if ctx.recorder is not None and hasattr(ctx.recorder, "flush"):
+                        ctx.recorder.flush()
+                    trace_p = getattr(ctx.recorder, "jsonl_path", None)
+                    if getattr(ctx, "provenance_autofill_missing", False):
+                        verify_and_bind_provenance(
+                            ctx.workspace,
+                            tracker.snapshot,
+                            forensics_rep,
+                            mode="autofill_missing",
+                            seal_evidence=True,
+                            trace_path=trace_p,
+                        )
+                    else:
+                        seal_decisions_evidence(
+                            ctx.workspace,
+                            tracker.snapshot,
+                            trace_path=trace_p,
+                        )
+            except Exception as exc:
+                logger.debug("provenance record failed: %s", exc)
             soft_hint = _recipe_soft_hint(ctx, description, code)
             data: dict[str, Any] = {"stdout": result.stdout[-4000:], "result": result.result}
             # 覆盖前做了备份要让模型知道：它才知道自己刚改掉了什么、
             # 以及需要时可以怎么回滚。
             if backed_up:
                 data["backed_up"] = backed_up
+            if overwrite and existing_write_targets:
+                data["handles_released"] = True
             # 预警也要能看见：matplotlib 缺字形、UserWarning 之类只写 stderr，
             # 之前成功路径只回传 stdout，导致“中文全变方框”的图一路通过验收。
             warning_hint = ""
@@ -1023,17 +1376,64 @@ def build_default_registry() -> EngineToolRegistry:
                 images=result.display_images[:3],
                 hint=hint,
             )
-        error = result.error or {"type": "Unknown", "message": "execution failed"}
-        hint = "请根据 traceback 修正代码后重试；优先检查字段名/坐标系/路径是否存在。"
+        error = dict(result.error) if isinstance(result.error, dict) else {"type": "Unknown", "message": "execution failed"}
+        is_degraded_refusal = (
+            error.get("type") == "ArcpyDegradedBlocked" or bool(error.get("degraded_refusal"))
+        )
+        is_budget_exhausted = (
+            error.get("type") == "StepBudgetExhausted" or bool(error.get("budget_exhausted"))
+        )
+        wedged = (
+            not is_degraded_refusal
+            and not is_budget_exhausted
+            and bool(
+                getattr(result, "kernel_wedged", False)
+                or getattr(result, "interrupted", False)
+                or error.get("type") == "TimeoutExpired"
+                or error.get("kernel_wedged")
+            )
+        )
+        if wedged:
+            error["kernel_wedged"] = True
+        elif is_degraded_refusal or is_budget_exhausted:
+            error["kernel_wedged"] = False
+        if is_degraded_refusal:
+            hint = "ArcPy 通道本轮已降级（非新的 kernel_wedged），请改用 geopandas/pyogrio/shapely/rasterio/pyproj 实现并移除 import arcpy。"
+        elif wedged:
+            hint = "内核超时/挂死（kernel_wedged=true）已中断；严禁重试同一动作，请改为轻量方法或总结当前状态。"
+        else:
+            hint = "请根据 traceback 修正代码后重试；优先检查字段名/坐标系/路径是否存在。"
         recipe_hint = _recipe_hint(ctx, description, code)
         summary = f"代码执行失败: [{error.get('type')}] {error.get('message')}"
-        if recipe_hint:
+        if recipe_hint and not wedged and not is_degraded_refusal:
             hint = recipe_hint + " 其次：" + hint
             summary += f"；{recipe_hint}"
+        backend_raw = str(
+            getattr(ctx.code_runner, "last_backend", "")
+            or getattr(ctx.code_runner, "backend", "")
+            or ""
+        ).lower()
+        engine_used = (
+            "fast_geo"
+            if "fast" in backend_raw
+            else ("arcpy" if "arcpy" in backend_raw or backend_raw in ("kernel", "subprocess") else "")
+        )
+        fail_data: dict[str, Any] = {
+            "stdout": (result.stdout or "")[-3000:],
+            "stderr": (result.stderr or "")[-2000:],
+        }
+        if engine_used:
+            fail_data["engine"] = engine_used
+        if wedged:
+            fail_data["kernel_wedged"] = True
+        if is_degraded_refusal:
+            fail_data["degraded_refusal"] = True
+        if is_budget_exhausted:
+            fail_data["budget_exhausted"] = True
         return Observation(
             ok=False,
             summary=summary,
-            data={"stdout": (result.stdout or "")[-3000:], "stderr": (result.stderr or "")[-2000:]},
+            data=fail_data,
             error=error,
             hint=hint,
         )
@@ -1042,10 +1442,11 @@ def build_default_registry() -> EngineToolRegistry:
         EngineTool(
             name="execute_code",
             description=(
-                "在 ArcGIS Pro 的持久 Python 内核中执行 ArcPy 代码。代码里可直接 import arcpy，"
-                "并用 set_result(字典) 返回结果（建议包含 output 路径）。失败会返回完整错误与 traceback，"
-                "应据此修正代码重试。这是完成 GIS 分析/制图的主要手段。"
-                "所有产出必须写入 workspace/output 目录（可用工具上下文里的 workspace 拼出）。"
+                "在双引擎 Python 通道（默认零冷启 FastGeoRunner：geopandas/pyogrio/shapely/rasterio/pyproj/scipy/networkx/whitebox；"
+                "按需启动 ArcPy 内核处理 .gdb/.aprx 与独占工具）中执行代码。高难专业分析可直接 "
+                "`from gis_cli.primitives import ...` 与自定义代码自由混编，并用 set_result(字典) 返回结果（建议包含 output 路径）。"
+                "失败会返回完整错误与 traceback，应据此修正代码重试。这是完成常规与定制 GIS 分析的主要手段。"
+                "所有产出必须写入 workspace/output 目录；output/ 正式产出默认 write-once，二次覆写需传 overwrite=true。"
             ),
             parameters={
                 "type": "object",
@@ -1054,12 +1455,348 @@ def build_default_registry() -> EngineToolRegistry:
                     "description": {"type": "string", "description": "这一步做什么（用于日志与报告）"},
                     "timeout_seconds": {
                         "type": "integer",
-                        "description": "本步总预算（秒，含自动修复重跑），默认 600；超时会硬杀内核进程",
+                        "description": "本步总预算（秒，含自动修复重跑），默认 120（上限 120）；超时会中断并记 kernel_wedged=true",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "若本步需覆盖或删除 output/ 下已存在的正式产出，必须显式设为 true（系统先释放句柄再执行）；默认 false",
                     },
                 },
                 "required": ["code"],
             },
             handler=_execute_code,
+        )
+    )
+
+    # ---------------------------------------------------------- run_primitive
+    _PRIMITIVE_OUTPUT_PREFIXES = ("out_", "dst_", "aligned_")
+
+    def _run_primitive(args: dict[str, Any], ctx: EngineContext) -> Observation:
+        """单一聚合工具：按名调用模块 C 专家原语，自动走 FastGeoRunner 并同步血缘至 provenance.json。"""
+        from ..primitives.registry import (
+            PRIMITIVE_SPECS,
+            format_primitive_help,
+            get_primitive_spec,
+        )
+
+        raw_name = str(args.get("name", "") or "").strip()
+        if not raw_name:
+            return Observation(
+                ok=False,
+                summary="缺少必填参数 name（可传 'list' 或原语名）",
+                error={"type": "BadArgs", "message": "name is required"},
+            )
+
+        # 1) 只读查询：list / help:<name> 零子进程快速返回
+        low_name = raw_name.lower()
+        if low_name == "list" or low_name.startswith("help:"):
+            help_text = format_primitive_help(raw_name)
+            return Observation(
+                ok=True,
+                summary=f"已返回原语说明（{raw_name}）",
+                data={
+                    "help": help_text,
+                    "primitives": [s.name for s in PRIMITIVE_SPECS],
+                },
+            )
+
+        spec = get_primitive_spec(raw_name)
+        if spec is None:
+            avail = ", ".join(s.name for s in PRIMITIVE_SPECS)
+            return Observation(
+                ok=False,
+                summary=f"未注册的 GIS 专家原语: {raw_name}",
+                error={"type": "UnknownPrimitive", "message": f"Unknown primitive: {raw_name}"},
+                hint=f"可用原语：{avail}；传 name='list' 或 'help:<原语名>' 查看参数签名。",
+            )
+
+        params = args.get("params")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            return Observation(
+                ok=False,
+                summary="params 必须是 JSON 对象（关键字参数字典）",
+                error={"type": "BadArgs", "message": "params must be a dict"},
+            )
+
+        cross_check = bool(args.get("cross_check", False))
+        engine_pref = str(args.get("engine", "auto") or "auto").strip().lower()
+        if engine_pref not in ("auto", "fast_geo", "arcpy", "scipy_pure"):
+            engine_pref = "auto"
+        overwrite = bool(args.get("overwrite", False))
+
+        # 2) 输出路径边界与 F4 write-once 校验
+        ws_root = Path(ctx.workspace).resolve()
+        out_root = (ws_root / "output").resolve()
+        existing_targets: list[str] = []
+        for k, v in params.items():
+            if not isinstance(v, str) or not v.strip():
+                continue
+            k_low = str(k).lower()
+            if not any(k_low.startswith(pref) for pref in _PRIMITIVE_OUTPUT_PREFIXES):
+                continue
+            p_raw = Path(v)
+            p_abs = p_raw.resolve() if p_raw.is_absolute() else (ws_root / p_raw).resolve()
+            if p_abs != out_root and out_root not in p_abs.parents:
+                return Observation(
+                    ok=False,
+                    summary=f"输出路径越界：参数 {k}={v!r} 必须落在 workspace/output 目录内",
+                    error={
+                        "type": "OutputPathViolation",
+                        "param": k,
+                        "path": v,
+                        "message": f"output path {v!r} must stay under workspace/output",
+                    },
+                    hint="所有原语产出路径（out_*/dst_*/aligned_*）必须写入 workspace/output/ 下。",
+                )
+            if not overwrite:
+                if k_low == "out_dir":
+                    if p_abs.is_dir() and p_abs != out_root and any(p_abs.iterdir()):
+                        existing_targets.append(p_abs.relative_to(ws_root).as_posix())
+                elif p_abs.exists():
+                    existing_targets.append(p_abs.relative_to(ws_root).as_posix())
+
+        if existing_targets and not overwrite:
+            return Observation(
+                ok=False,
+                summary=(
+                    f"output/ 目录 write-once 保护：拒绝在未显式声明 overwrite=true 时覆盖已有产出 "
+                    f"（{'、'.join(existing_targets[:5])}）"
+                ),
+                error={
+                    "type": "OutputWriteOnceViolation",
+                    "paths": existing_targets[:5],
+                    "message": "同一 output/ 路径二次写入需显式 overwrite=true",
+                },
+                hint="若确需覆盖已有产物，请传 overwrite=true，或更换新的 output/ 文件名。",
+            )
+
+        if ctx.code_runner is None:
+            return Observation(
+                ok=False,
+                summary="未配置代码执行通道（code_runner 为空）",
+                error={"type": "NoCodeRunner", "message": "code_runner is None"},
+            )
+
+        # 3) 写前快照 + .gis_agent 取证守护
+        from .forensic_guard import (
+            freeze_gis_agent_dir,
+            snapshot_forensic_files,
+            verify_and_restore_forensic_files,
+        )
+
+        out_before = snapshot_output_artifacts(ctx.workspace)
+        if ctx.recorder is not None and hasattr(ctx.recorder, "flush"):
+            ctx.recorder.flush()
+        gis_frozen = bool(getattr(ctx, "gis_agent_frozen", False))
+        if gis_frozen:
+            freeze_gis_agent_dir(ctx.workspace)
+        forensic_snap = snapshot_forensic_files(ctx.workspace)
+
+        # 4) 构造最小 JSON-in/JSON-out 调用脚本并按引擎路由执行（默认走 FastGeoRunner，零 ArcPy 冷启）
+        payload = {
+            "module": spec.module,
+            "func": spec.func_name,
+            "params": dict(params),
+            "workspace": str(ws_root),
+            "cross_check": cross_check,
+            "engine": engine_pref,
+        }
+        payload_literal = repr(json.dumps(payload, ensure_ascii=False))
+        invoke_code = (
+            "import importlib, inspect, json\n"
+            f"_p = json.loads({payload_literal})\n"
+            "_mod = importlib.import_module(_p['module'])\n"
+            "_fn = getattr(_mod, _p['func'])\n"
+            "_sig = inspect.signature(_fn).parameters\n"
+            "_kw = dict(_p['params'])\n"
+            "if 'workspace' in _sig and 'workspace' not in _kw:\n"
+            "    _kw['workspace'] = _p['workspace']\n"
+            "if 'cross_check' in _sig and 'cross_check' not in _kw:\n"
+            "    _kw['cross_check'] = bool(_p['cross_check'])\n"
+            "if 'engine' in _sig and 'engine' not in _kw and _p['engine'] in ('scipy_pure', 'arcpy'):\n"
+            "    _kw['engine'] = _p['engine']\n"
+            "_res = _fn(**_kw)\n"
+            "set_result(_res.to_dict() if hasattr(_res, 'to_dict') else _res)\n"
+        )
+
+        timeout = effective_exec_timeout(args, ctx)
+        runner = ctx.code_runner
+        if engine_pref in ("auto", "fast_geo", "scipy_pure") and hasattr(runner, "fast"):
+            exec_res = runner.fast.run(invoke_code, timeout=timeout, workspace=str(ws_root))
+        elif engine_pref == "arcpy" and hasattr(runner, "arcpy"):
+            exec_res = runner.arcpy.run(invoke_code, timeout=timeout, workspace=str(ws_root))
+        else:
+            exec_res = runner.run(invoke_code, timeout=timeout, workspace=str(ws_root))
+
+        forensic_violations = verify_and_restore_forensic_files(
+            forensic_snap,
+            frozen=gis_frozen,
+            denied_writes=list(getattr(exec_res, "tamper_attempts", None) or []),
+        )
+        if forensic_violations:
+            if ctx.recorder is not None and hasattr(ctx.recorder, "reopen_at_end"):
+                ctx.recorder.reopen_at_end()
+            return Observation(
+                ok=False,
+                summary="拒绝执行：检测到异常修改 .gis_agent/ 取证目录（已自动回滚）",
+                data={"violations": forensic_violations},
+                error={"type": "GisAgentTamperViolation", "violations": forensic_violations},
+            )
+
+        # 5) 无论成功或失败均同步 sidecar 血缘事件至 provenance.json（供 V-B6 审计与 decisions.json 绑定）
+        synced_events = 0
+        try:
+            from ..forensics.profiler import load_forensics_report
+            from ..runtime.provenance import (
+                ProvenanceTracker,
+                seal_decisions_evidence,
+                verify_and_bind_provenance,
+            )
+
+            tracker = ctx.provenance
+            if tracker is None:
+                tracker = ProvenanceTracker(ctx.workspace)
+                ctx.provenance = tracker
+            synced_events = tracker.sync_primitive_events()
+            if (ws_root / "output" / "decisions.json").is_file():
+                if ctx.recorder is not None and hasattr(ctx.recorder, "flush"):
+                    ctx.recorder.flush()
+                trace_p = getattr(ctx.recorder, "jsonl_path", None)
+                if getattr(ctx, "provenance_autofill_missing", False):
+                    verify_and_bind_provenance(
+                        ctx.workspace,
+                        tracker.snapshot,
+                        load_forensics_report(ctx.workspace),
+                        mode="autofill_missing",
+                        seal_evidence=True,
+                        trace_path=trace_p,
+                    )
+                else:
+                    seal_decisions_evidence(ctx.workspace, tracker.snapshot, trace_path=trace_p)
+        except Exception as exc:
+            logger.debug("run_primitive provenance sync failed: %s", exc)
+
+        if not exec_res.ok:
+            err = dict(exec_res.error) if isinstance(exec_res.error, dict) else {"type": "PrimitiveExecError", "message": "execution failed"}
+            return Observation(
+                ok=False,
+                summary=f"原语 {spec.name} 执行异常: [{err.get('type')}] {err.get('message')}",
+                data={
+                    "stdout": (exec_res.stdout or "")[-2000:],
+                    "stderr": (exec_res.stderr or "")[-1500:],
+                    "provenance_events_synced": synced_events,
+                },
+                error=err,
+                hint=f"请传 name='help:{spec.name}' 核对参数签名，或改用 execute_code 排查。",
+            )
+
+        prim_dict = exec_res.result if isinstance(exec_res.result, dict) else {}
+        prim_ok = bool(prim_dict.get("ok", False))
+        raw_outputs = prim_dict.get("outputs") if isinstance(prim_dict.get("outputs"), dict) else {}
+        artifacts = extract_outputs(raw_outputs, ctx.workspace) if raw_outputs else []
+        out_after = snapshot_output_artifacts(ctx.workspace)
+        disk_created = diff_created_output_artifacts(out_before, out_after, existing=artifacts)
+        if disk_created:
+            artifacts = list(artifacts) + disk_created
+        if prim_ok and ctx.state is not None:
+            for ap in artifacts:
+                ctx.state.add_artifact(ap)
+
+        invs = prim_dict.get("invariants_checked") or []
+        inv_pass = sum(1 for c in invs if isinstance(c, dict) and c.get("passed"))
+        cc_dict = prim_dict.get("cross_check") if isinstance(prim_dict.get("cross_check"), dict) else {}
+        cc_note = ""
+        if cc_dict.get("enabled"):
+            if cc_dict.get("skipped_reason"):
+                cc_note = f"；交叉校验跳过({cc_dict['skipped_reason']})"
+            else:
+                cc_note = f"；交叉校验{'通过' if cc_dict.get('passed') else '失败'}({cc_dict.get('detail') or cc_dict.get('metric_name')})"
+
+        if prim_ok:
+            summary = (
+                f"原语 {spec.name} 执行成功（{prim_dict.get('engine_used', 'fast_geo')}, "
+                f"{prim_dict.get('elapsed_ms', exec_res.duration_ms)} ms；不变量 {inv_pass}/{len(invs)} 通过"
+                f"{cc_note}）"
+            )
+            if artifacts:
+                summary += f"；产出 {len(artifacts)} 个文件"
+            return Observation(
+                ok=True,
+                summary=summary,
+                data={
+                    "primitive_id": prim_dict.get("primitive_id", spec.primitive_id),
+                    "engine_used": prim_dict.get("engine_used", ""),
+                    "outputs": raw_outputs,
+                    "diagnostics": prim_dict.get("diagnostics") or {},
+                    "invariants_checked": invs,
+                    "cross_check": cc_dict,
+                    "warnings": prim_dict.get("warnings") or [],
+                    "provenance_events_synced": synced_events,
+                },
+                artifacts=artifacts,
+            )
+
+        prim_err = prim_dict.get("error") if isinstance(prim_dict.get("error"), dict) else {
+            "type": "PrimitiveFailed",
+            "message": f"原语 {spec.name} 返回 ok=False",
+        }
+        return Observation(
+            ok=False,
+            summary=f"原语 {spec.name} 失败/不变量未通过: [{prim_err.get('type')}] {prim_err.get('message')}{cc_note}",
+            data={
+                "primitive_id": prim_dict.get("primitive_id", spec.primitive_id),
+                "engine_used": prim_dict.get("engine_used", ""),
+                "outputs": raw_outputs,
+                "diagnostics": prim_dict.get("diagnostics") or {},
+                "invariants_checked": invs,
+                "cross_check": cc_dict,
+                "warnings": prim_dict.get("warnings") or [],
+                "provenance_events_synced": synced_events,
+            },
+            error=prim_err,
+            hint=str(prim_err.get("hint") or "请根据 diagnostics 与 invariants_checked 修正输入参数或数据后重试。"),
+        )
+
+    registry.register(
+        EngineTool(
+            name="run_primitive",
+            description=(
+                "调用经过验证的确定性 GIS 高阶专家原语（覆盖 C1 水文地形、C2 路网/等时圈/E2SFCA、"
+                "C3 空间权重孤岛/FDR热点/克里金、C4 栅格对齐/转移矩阵/计数守恒升尺度、"
+                "C5 中国CRS反演/GCJ-02纠偏、C6 NetCDF/FileGDB域/CAD DXF接入）。"
+                "内置物理守恒不变量与可选双引擎交叉验证，自动记录血缘至 provenance.json。"
+                "常规简单矢量/表格操作请直接用 execute_code，勿滥用本工具。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "原语名，或传 'list' / 'help:<原语名>' 查看全部原语签名与参数说明",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "传递给原语函数的关键字参数字典",
+                    },
+                    "cross_check": {
+                        "type": "boolean",
+                        "description": "是否启用第二独立引擎交叉校验（默认 false；高价值/高风险指标建议 true）",
+                    },
+                    "engine": {
+                        "type": "string",
+                        "enum": ["auto", "fast_geo", "arcpy", "scipy_pure"],
+                        "description": "执行引擎偏好，默认 auto（优先零冷启 FastGeo 开源栈）",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "是否允许覆盖 output/ 下已存在产物（遵循 F4 write-once，默认 false）",
+                    },
+                },
+                "required": ["name"],
+            },
+            handler=_run_primitive,
         )
     )
 
@@ -1319,6 +2056,16 @@ def build_default_registry() -> EngineToolRegistry:
         if args.get("fields"):
             intent["fields"] = args["fields"]
 
+        backend = str(args.get("backend") or "auto").strip().lower()
+        if backend not in ("auto", "arcpy", "python"):
+            return Observation(
+                ok=False,
+                summary=f"不支持的 backend: {backend}（可选 auto/arcpy/python）",
+                error={"type": "BadArgs", "message": f"backend={backend!r} 不在 auto|arcpy|python 内"},
+                hint="backend 留空或传 auto：有 ArcPy 内核走 .aprx 路径，无 ArcPy 走模块 D 无头 Python 路径；"
+                "也可显式传 backend='python' 直接走无头出版级制图。",
+            )
+
         aprx_path = str(args.get("aprx_path", "") or "")
         # 数据目录里与本次图层相关的登记记录（来源/许可）。拿不到就是 None，
         # rule② 据此不下“来源未登记”的结论 —— 没证据不等于没登记。
@@ -1328,34 +2075,85 @@ def build_default_registry() -> EngineToolRegistry:
             catalog_rows = catalog_rows_for(ctx.catalog, layers)
         except Exception:
             catalog_rows = None
-        code = (
-            "from gis_cli.cartography import create_map\n"
-            f"_r = create_map({layers!r}, {intent!r}, output_path={output_path!r}, "
-            f"aprx_path={aprx_path!r}, catalog_rows={catalog_rows!r}, code_runner=None)\n"
-            # 设计规格边车（同名 .spec.json）：制图配方里有这一步，create_map 没有。
-            # 后果是同一个任务两条出图路径证据不一致：模型用 create_map 出图时
-            # 验收找不到 .spec.json，判“未统一图例”并把 agent 逼去反复重做
-            # （14 届任务四a 实测：89 轮、10 次 create_map、一个 spec 也没留下）。
-            "import json as _json, os as _os\n"
-            "try:\n"
-            "    _out = str(_r.get('output') or '')\n"
-            "    if _out:\n"
-            "        _sp = _os.path.splitext(_out)[0] + '.spec.json'\n"
-            "        _payload = {k: v for k, v in _r.items() if k != 'spec'}\n"
-            # 渲染器也要落盘：验收入口（recipes.store 的 map_layout_ok）读的就是这个边车，
-            # 少了 renderer 它就无法区分“分类图例”与“分级图例”，会对同一张图得出
-            # 与运行内体检相反的结论（DAIR-35：交付 .aprx 图例“193,834”被判“不整齐”）。
-            "        _payload['renderer'] = (_r.get('spec') or {}).get('renderer') or {}\n"
-            "        with open(_sp, 'w', encoding='utf-8') as _fh:\n"
-            "            _json.dump(_payload, _fh, ensure_ascii=False, indent=2)\n"
-            "        _r['spec_path'] = _sp\n"
-            "except Exception as _e:\n"
-            "    _r['spec_error'] = str(_e)[:200]\n"
-            "set_result(_r)\n"
+
+        runner = ctx.code_runner
+        if runner is None:
+            return Observation(
+                ok=False,
+                summary="未配置代码执行通道（code_runner 为空）",
+                error={"type": "NoCodeRunner", "message": "code_runner is None"},
+            )
+        # 路由：显式 python / auto 且 runner 无 arcpy 能力 → FastGeoRunner 上跑模块 D 无头制图；
+        # 其余保持既有 ArcPy 内核路径（backend="arcpy" 或不传 backend 时行为不变）。
+        try:
+            from ..recipes.backends import runner_backends
+
+            declared_backends = runner_backends(runner)
+        except Exception:
+            declared_backends = None
+        if declared_backends is not None:
+            has_arcpy = "arcpy" in declared_backends
+        else:
+            has_arcpy = hasattr(runner, "arcpy") or not hasattr(runner, "fast")
+        fast_channel = getattr(runner, "fast", None)
+        if fast_channel is None and not has_arcpy and hasattr(runner, "run"):
+            fast_channel = runner
+        use_python = (
+            (backend == "python" or (backend == "auto" and not has_arcpy))
+            and fast_channel is not None
         )
-        # 制图引擎自己要在 ArcGIS 解释器（内核）里跑，所以固定走 code_runner；
-        # 不要在这里直接用 create_map（benchmark/CLI 的 venv 没有 arcpy）。
-        result = ctx.code_runner.run(code, timeout=float(args.get("timeout_seconds") or 900), workspace=str(ctx.workspace))
+
+        timeout = float(args.get("timeout_seconds") or 900)
+        if use_python:
+            out_file = Path(output_path).expanduser()
+            if not out_file.is_absolute():
+                out_file = Path(ctx.workspace).expanduser() / out_file
+            out_path = str(out_file)
+            table_summary = (
+                args.get("table_summary") if isinstance(args.get("table_summary"), dict) else None
+            )
+            peer_specs = [dict(item) for item in (args.get("peer_specs") or []) if isinstance(item, dict)] or None
+            field_name = str(args.get("field") or intent.get("field") or "")
+            # llm_client 不跨进程：VLM 10 维盲评由 Verifier 在进程内（carto_critic_enabled）完成；
+            # .spec.json / .carto_audit.json 由 render_and_refine_map 自己落盘。
+            code = (
+                "from gis_cli.cartography import create_map\n"
+                f"_r = create_map({layers!r}, {intent!r}, output_path={out_path!r}, "
+                f"backend='python', field={field_name!r}, "
+                f"table_summary={table_summary!r}, peer_specs={peer_specs!r}, "
+                f"llm_client=None, catalog_rows={catalog_rows!r})\n"
+                "set_result(_r)\n"
+            )
+            result = fast_channel.run(code, timeout=timeout, workspace=str(ctx.workspace))
+        else:
+            code = (
+                "from gis_cli.cartography import create_map\n"
+                f"_r = create_map({layers!r}, {intent!r}, output_path={output_path!r}, "
+                f"aprx_path={aprx_path!r}, catalog_rows={catalog_rows!r}, code_runner=None)\n"
+                # 设计规格边车（同名 .spec.json）：制图配方里有这一步，create_map 没有。
+                # 后果是同一个任务两条出图路径证据不一致：模型用 create_map 出图时
+                # 验收找不到 .spec.json，判“未统一图例”并把 agent 逼去反复重做
+                # （14 届任务四a 实测：89 轮、10 次 create_map、一个 spec 也没留下）。
+                "import json as _json, os as _os\n"
+                "try:\n"
+                "    _out = str(_r.get('output') or '')\n"
+                "    if _out:\n"
+                "        _sp = _os.path.splitext(_out)[0] + '.spec.json'\n"
+                "        _payload = {k: v for k, v in _r.items() if k != 'spec'}\n"
+                # 渲染器也要落盘：验收入口（recipes.store 的 map_layout_ok）读的就是这个边车，
+                # 少了 renderer 它就无法区分“分类图例”与“分级图例”，会对同一张图得出
+                # 与运行内体检相反的结论（DAIR-35：交付 .aprx 图例“193,834”被判“不整齐”）。
+                "        _payload['renderer'] = (_r.get('spec') or {}).get('renderer') or {}\n"
+                "        with open(_sp, 'w', encoding='utf-8') as _fh:\n"
+                "            _json.dump(_payload, _fh, ensure_ascii=False, indent=2)\n"
+                "        _r['spec_path'] = _sp\n"
+                "except Exception as _e:\n"
+                "    _r['spec_error'] = str(_e)[:200]\n"
+                "set_result(_r)\n"
+            )
+            # 制图引擎自己要在 ArcGIS 解释器（内核）里跑，所以固定走 code_runner；
+            # 不要在这里直接用 create_map（benchmark/CLI 的 venv 没有 arcpy）。
+            result = runner.run(code, timeout=timeout, workspace=str(ctx.workspace))
         if not result.ok:
             detail = ""
             if isinstance(result.error, dict):
@@ -1371,23 +2169,80 @@ def build_default_registry() -> EngineToolRegistry:
         # 质量分（0–100 + 三维度 + 扣分明细）只是**信息**：挂在 data 上给人看，
         # 不参与下面的 ok 判定——闸门仍然是 qc_ok / map_layout，不新增硬失败。
         payload = dict(payload)
-        if isinstance(payload.get("qc"), dict):
-            from ..cartography.score import score_layout
+        if use_python:
+            artifacts = extract_outputs(
+                [output_path, out_path, payload.get("output"), payload.get("spec_path"), payload.get("audit_path")],
+                ctx.workspace,
+            )
+            if ctx.state is not None:
+                for path in artifacts:
+                    ctx.state.add_artifact(path)
+            passed = payload.get("status") in (None, "passed") and (
+                payload.get("passed") is True
+                or (payload.get("passed") is None and payload.get("status") == "passed")
+            )
+            if not passed:
+                hard_qc = payload.get("hard_qc") if isinstance(payload.get("hard_qc"), dict) else {}
+                hard_failed = [
+                    str(item)
+                    for item in (payload.get("hard_failed_ids") or hard_qc.get("failed_ids") or [])
+                ]
+                remaining = payload.get("remaining_defects") or []
+                reason = str(payload.get("early_stop_reason") or payload.get("status") or "carto_unresolved")
+                defect_texts: list[str] = []
+                for item in remaining[:8]:
+                    if isinstance(item, dict):
+                        text = " / ".join(
+                            str(item.get(key))
+                            for key in ("check_id", "name", "dim", "source", "detail", "defect")
+                            if item.get(key)
+                        )
+                        defect_texts.append(text or str(item))
+                    else:
+                        defect_texts.append(str(item))
+                msg = f"status={payload.get('status')!r} reason={reason}"
+                if hard_failed:
+                    msg += " hard_failed_ids=" + ",".join(hard_failed)
+                if defect_texts:
+                    msg += " remaining_defects=" + "；".join(defect_texts)
+                return Observation(
+                    ok=False,
+                    summary=f"制图门禁未通过（{reason}）：{output_path}",
+                    data=payload,
+                    artifacts=artifacts,
+                    error={
+                        "type": "CartoGateFailed",
+                        "message": msg,
+                        "hard_failed_ids": hard_failed,
+                        "remaining_defects": remaining,
+                    },
+                    hint=(
+                        "制图硬门禁/审图闭环未通过，不得交付。" + msg + "\n"
+                        "按 hard_failed_ids / remaining_defects 修正图层分类、图例、版式或数据后重新出图；"
+                        "不要带着未通过的图去 finish。"
+                    ),
+                )
+            qc_ok = None
+        else:
+            if isinstance(payload.get("qc"), dict):
+                from ..cartography.score import score_layout
 
-            payload["quality"] = score_layout(payload["qc"]).to_dict()
-        artifacts = extract_outputs(
-            [output_path, aprx_path, payload.get("spec"), payload.get("output"), payload.get("aprx")],
-            ctx.workspace,
-        )
-        if ctx.state is not None:
-            for path in artifacts:
-                ctx.state.add_artifact(path)
-        qc_ok = payload.get("qc_ok")
+                payload["quality"] = score_layout(payload["qc"]).to_dict()
+            artifacts = extract_outputs(
+                [output_path, aprx_path, payload.get("spec"), payload.get("output"), payload.get("aprx")],
+                ctx.workspace,
+            )
+            if ctx.state is not None:
+                for path in artifacts:
+                    ctx.state.add_artifact(path)
+            qc_ok = payload.get("qc_ok")
         compliance = payload.get("compliance") if isinstance(payload.get("compliance"), dict) else {}
         compliance_findings = compliance.get("findings") if isinstance(compliance.get("findings"), list) else []
         summary = f"出图完成：{output_path}"
         if qc_ok is not None:
             summary += f"（版面体检 {'通过' if qc_ok else '未通过'}）"
+        elif use_python and payload.get("status"):
+            summary += f"（{payload.get('status')}）"
         if compliance_findings:
             summary += f"（合规{'阻断' if compliance.get('blocked') else '提醒'} {len(compliance_findings)} 项）"
         if qc_ok is False:
@@ -1518,6 +2373,20 @@ def build_default_registry() -> EngineToolRegistry:
                         "description": "可选：public（对外图件，默认）/ internal（内部使用、送审前）",
                     },
                     "timeout_seconds": {"type": "number", "description": "可选：执行超时秒数"},
+                    "backend": {
+                        "type": "string",
+                        "enum": ["auto", "arcpy", "python"],
+                        "description": "可选：制图后端。auto（默认，有 ArcPy 走 .aprx；无 ArcPy 走无头 PNG）/ arcpy / python（PNG + .spec.json + .carto_audit.json，H1–H14 硬门禁）",
+                    },
+                    "table_summary": {
+                        "type": "object",
+                        "description": "可选：附表统计（如 value_min/value_max），供 H14 图例极值一致性校验",
+                    },
+                    "peer_specs": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "可选：同系列其它图的设计规格，供 H4 系列分级边界一致校验",
+                    },
                 },
                 "required": ["layers", "output_path"],
             },
@@ -1689,13 +2558,15 @@ def build_default_registry() -> EngineToolRegistry:
     )
 
     # --------------------------------------------------------- verify_outputs
-    def _persist_verdict(workspace: Path, verdict: dict[str, Any]) -> str:
+    def _persist_verdict(workspace: Path, verdict: dict[str, Any], *, refreeze: bool = False) -> str:
         """完整 verdict 落盘到 ``<workspace>/.gis_agent/verdicts/``，返回相对路径。
 
         返回给模型的是瘦身版（summary + missing/problems 各前 5 条），
         ``structural`` 全量记录与 ``semantic`` 逐条结论留在文件里按需再读。
         落盘失败不影响验收本身，只是没有完整件可查（回空路径）。
         """
+        from .forensic_guard import harness_writable
+
         try:
             directory = Path(workspace) / ".gis_agent" / "verdicts"
             directory.mkdir(parents=True, exist_ok=True)
@@ -1706,10 +2577,11 @@ def build_default_registry() -> EngineToolRegistry:
                 except (IndexError, ValueError):
                     continue
             target = directory / f"verdict_{seq + 1:04d}.json"
-            target.write_text(
-                json.dumps(verdict, ensure_ascii=False, indent=2, default=str),
-                encoding="utf-8",
-            )
+            with harness_writable(target, refreeze=refreeze):
+                target.write_text(
+                    json.dumps(verdict, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
             return str(target.relative_to(Path(workspace))).replace("\\", "/")
         except Exception as exc:  # pragma: no cover - 落盘失败不许把验收带崩
             logger.warning("完整 verdict 落盘失败: %s", exc)
@@ -1719,7 +2591,7 @@ def build_default_registry() -> EngineToolRegistry:
         """给模型看的验收摘要：只留可操作字段，全量记录已落盘。"""
         missing = [str(item) for item in (verdict.get("missing") or [])]
         problems = [str(item) for item in (verdict.get("problems") or [])]
-        return {
+        out: dict[str, Any] = {
             "pass": bool(verdict.get("pass")),
             "summary": str(verdict.get("summary", "")),
             "missing": missing[:5],
@@ -1729,17 +2601,36 @@ def build_default_registry() -> EngineToolRegistry:
             "repair_hint": str(verdict.get("repair_hint", "")),
             "verdict_path": verdict_path,
         }
+        if "semantic_status" in verdict:
+            out["semantic_status"] = str(verdict.get("semantic_status") or "")
+            out["semantic_verified"] = bool(verdict.get("semantic_verified", False))
+        return out
 
     def _verify_outputs(args: dict[str, Any], ctx: EngineContext) -> Observation:
+        from .forensic_guard import freeze_gis_agent_dir
+
         if ctx.verifier is None:
             return Observation(ok=False, summary="验证器不可用", error={"type": "NoVerifier"})
         verdict = ctx.verifier.verify(ctx.state)
+        passed = bool(verdict.get("pass"))
+        # DAIR-583 P0-3：verify 失败后立即将 `.gis_agent/` 冻结为只读，防止模型反写取证文件
+        if not passed:
+            ctx.gis_agent_frozen = True
+            frozen_files = freeze_gis_agent_dir(ctx.workspace)
+            if ctx.recorder is not None:
+                ctx.recorder.record(
+                    "gis_agent_frozen",
+                    {"trigger": "verify_outputs_failed", "files": len(frozen_files)},
+                )
         # 完整 verdict 里有 ``structural`` 全量记录与 ``semantic`` 逐条结论，
         # 直接塞回上下文是几千字（模型每轮都要重读）。瘦身版够它决定下一步，
         # 细节落盘按需再读。``finish`` 不走这里，返回结构不受影响。
-        slim = _slim_verdict(verdict, _persist_verdict(ctx.workspace, verdict))
+        slim = _slim_verdict(
+            verdict,
+            _persist_verdict(ctx.workspace, verdict, refreeze=bool(getattr(ctx, "gis_agent_frozen", False))),
+        )
         return Observation(
-            ok=bool(verdict.get("pass")),
+            ok=passed,
             summary=verdict.get("summary", ""),
             data=slim,
             hint=verdict.get("repair_hint", ""),

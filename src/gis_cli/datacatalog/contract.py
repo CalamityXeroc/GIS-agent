@@ -64,7 +64,7 @@ __all__ = [
 ]
 
 #: 明确是「地理坐标系」的 EPSG/WKID。**白名单而不是区间判断**：EPSG 4500–4999
-#: 里既有地理坐标系（4490 CGCS2000）也有投影坐标系（4547 CGCS2000 / GK CM 117E），
+#: 里既有地理坐标系（4490 CGCS2000）也有投影坐标系（4547 CGCS2000 / GK CM 114E），
 #: 按区间猜必然误报。不认识的一律当「未知」→ 不拦。
 _GEOGRAPHIC_WKIDS = frozenset(
     {
@@ -89,7 +89,7 @@ _GEOGRAPHIC_NAME_HINTS = ("gcs_", "geographic", "地理")
 
 #: 投影目标建议（错误提示要带**实际可用的值**，不能只说「先投影」）。
 _PROJECTED_SUGGEST = {
-    4490: "4547（CGCS2000 / 3-degree Gauss-Kruger CM 117E）",
+    4490: "4547（CGCS2000 / 3-degree Gauss-Kruger CM 114E；117E 用 4548）",
     4326: "对应 UTM 带（如 32650）",
     4214: "对应 Beijing 1954 3-degree GK 带",
     4610: "对应 Xian 1980 3-degree GK 带",
@@ -142,6 +142,8 @@ _ARG_KEYWORDS = {
     "SearchCursor": ("in_table", "field_names"),
     "JoinField": ("in_data", "in_field", "join_table", "join_field"),
     "AddJoin": ("in_layer_or_view", "in_field", "join_table", "join_field"),
+    "ProjectRaster": ("in_raster", "out_raster", "out_coor_system", "resampling_type"),
+    "Resample": ("in_raster", "out_raster", "cell_size", "resampling_type"),
 }
 
 _STR_TYPES = frozenset({"string", "text", "char", "varchar", "guid"})
@@ -453,9 +455,28 @@ class DatasetParams:
     cell_size: float | None = None
     #: 参数是否来自需求里点名的声明（计划卡上要标出来，别冒充实测）
     declared: bool = False
+    #: 模块 A 体检结果（DAIR-564 §2.2）：真伪 CRS 契约与分类栅格语义
+    inferred_wkid: int | None = None
+    crs_verdict: str = "CONSISTENT"
+    raster_nature: str = ""
 
     @property
     def is_geographic(self) -> bool:
+        # 模块 A 判定 .prj 谎报或缺失且已有高置信反推 EPSG 时，按真实推断坐标系判定，
+        # 绝不再把「假 4326 真 4547 米制数据」误当地理坐标系拦截（DAIR-564 §2.2）。
+        if self.crs_verdict in ("CONTRADICTED_LIE", "MISSING") and self.inferred_wkid is not None:
+            try:
+                inf = int(self.inferred_wkid)
+                if inf in _GEOGRAPHIC_WKIDS:
+                    return True
+                from ..forensics.china_crs import is_wkid_geographic
+
+                geo = is_wkid_geographic(inf)
+                if geo is not None:
+                    return geo
+                return False
+            except Exception:
+                return False
         if self.wkid is not None:
             try:
                 if int(self.wkid) in _GEOGRAPHIC_WKIDS:
@@ -500,7 +521,7 @@ class DatasetParams:
         return False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "path": self.path,
             "kind": self.kind,
             "crs_name": self.crs_name,
@@ -515,6 +536,13 @@ class DatasetParams:
             },
             "field_types": {info.get("name", key): info.get("type") for key, info in self.fields.items()},
         }
+        if self.inferred_wkid is not None:
+            payload["inferred_wkid"] = self.inferred_wkid
+        if self.crs_verdict and self.crs_verdict != "CONSISTENT":
+            payload["crs_verdict"] = self.crs_verdict
+        if self.raster_nature:
+            payload["raster_nature"] = self.raster_nature
+        return payload
 
 
 @dataclass
@@ -664,6 +692,15 @@ def _dataset_from_record(record: Any, workspace: Any) -> DatasetParams | None:
         wkid = int(wkid) if wkid not in (None, "") else None
     except (TypeError, ValueError):
         wkid = None
+    extra = getattr(record, "extra", None)
+    forensics = extra.get("forensics") if isinstance(extra, dict) and isinstance(extra.get("forensics"), dict) else {}
+    raw_inf = forensics.get("inferred_wkid")
+    try:
+        inferred_wkid = int(raw_inf) if raw_inf not in (None, "") else None
+    except (TypeError, ValueError):
+        inferred_wkid = None
+    crs_verdict = str(forensics.get("crs_verdict") or "CONSISTENT")
+    raster_nature = str(forensics.get("raster_nature") or "")
     return DatasetParams(
         path=path,
         kind=str(getattr(record, "kind", "") or ""),
@@ -671,6 +708,9 @@ def _dataset_from_record(record: Any, workspace: Any) -> DatasetParams | None:
         wkid=wkid,
         fields=_field_map(record),
         cell_size=_cell_size(record),
+        inferred_wkid=inferred_wkid,
+        crs_verdict=crs_verdict,
+        raster_nature=raster_nature,
     )
 
 
@@ -1269,8 +1309,102 @@ def _check_id_type(ctx: _Ctx) -> list[Violation]:
     return out
 
 
+_CONTINUOUS_RESAMPLING = frozenset({"bilinear", "cubic", "cubic_spline", "lanczos", "average"})
+
+
+def _resampling_value(node: Any, env: dict[str, set[str]]) -> str:
+    """提取重采样方法名（支持字符串字面量 ``"BILINEAR"`` 与 ``Resampling.bilinear`` 属性）。"""
+    text = _const_str(node, env)
+    if text:
+        return text.strip().lower()
+    if isinstance(node, ast.Attribute):
+        return str(node.attr or "").strip().lower()
+    if isinstance(node, ast.Name):
+        vals = env.get(node.id)
+        if vals and len(vals) == 1:
+            return next(iter(vals)).strip().lower()
+    return ""
+
+
+def _check_categorical_bilinear_guard(ctx: _Ctx) -> list[Violation]:
+    """分类/二值栅格严禁使用 BILINEAR/CUBIC 重采样（DAIR-564 §2.2）。"""
+    out: list[Violation] = []
+    # 代码里引用的所有分类栅格（给 rasterio.warp.reproject 等未直接传路径字符串的调用兜底定位）
+    cat_datasets = [
+        ds for ds in ctx.contract.datasets.values()
+        if str(ds.raster_nature or "").upper() in ("CATEGORICAL", "BINARY_MASK")
+    ]
+    if not cat_datasets:
+        return out
+
+    code_cat_refs = [
+        ds for ds in ctx.datasets_in(ctx.tree)
+        if str(ds.raster_nature or "").upper() in ("CATEGORICAL", "BINARY_MASK")
+    ]
+
+    for node in ast.walk(ctx.tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _canonical(_call_name(node.func))
+        if name in {"ProjectRaster", "Resample"}:
+            target = _arg(node, 0)
+            resamp_node = _arg(node, 3)
+            resamp = _resampling_value(resamp_node, ctx.env)
+            if resamp not in _CONTINUOUS_RESAMPLING:
+                continue
+            params = ctx.dataset(target)
+            if params is None or str(params.raster_nature or "").upper() not in ("CATEGORICAL", "BINARY_MASK"):
+                continue
+            out.append(
+                Violation(
+                    rule="categorical_bilinear_guard",
+                    dataset=params.path,
+                    line=getattr(node, "lineno", 0),
+                    message=(
+                        f"{params.path} 是分类栅格（{params.raster_nature}），"
+                        f"{name} 使用 resampling_type={resamp.upper()} 会静默插值制造虚假地类编码！"
+                    ),
+                    hint="分类/土地利用/掩膜栅格重投影或重采样必须改为 NEAREST（或 MAJORITY）。",
+                )
+            )
+            continue
+
+        # rasterio.warp.reproject(..., resampling=Resampling.bilinear/cubic)
+        if name in {"reproject", "read"}:
+            resamp_kw = next((kw.value for kw in node.keywords if kw.arg == "resampling"), None)
+            if resamp_kw is None:
+                continue
+            resamp = _resampling_value(resamp_kw, ctx.env)
+            if resamp not in _CONTINUOUS_RESAMPLING:
+                continue
+            # 先从调用参数找具体数据集，否则关联本脚本中明确打开的唯一分类栅格
+            params = None
+            for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                cand = ctx.dataset(arg)
+                if cand is not None and str(cand.raster_nature or "").upper() in ("CATEGORICAL", "BINARY_MASK"):
+                    params = cand
+                    break
+            if params is None and len(code_cat_refs) == 1:
+                params = code_cat_refs[0]
+            if params is None:
+                continue
+            out.append(
+                Violation(
+                    rule="categorical_bilinear_guard",
+                    dataset=params.path,
+                    line=getattr(node, "lineno", 0),
+                    message=(
+                        f"{params.path} 是分类栅格（{params.raster_nature}），"
+                        f"{name} 使用 Resampling.{resamp} 会静默插值污染分类编码！"
+                    ),
+                    hint="分类栅格请改为 Resampling.nearest（或 Resampling.mode）。",
+                )
+            )
+    return out
+
+
 def check_code(code: str, contract: DataContract, workspace: Any = None) -> list[Violation]:
-    """静态检查一段 ArcPy 代码是否违反契约（写之前判定，不碰磁盘）。
+    """静态检查一段 ArcPy/GeoPython 代码是否违反契约（写之前判定，不碰磁盘）。
 
     空契约、语法错、任何内部异常 → 返回空列表（不拦）。这是**故意的**：
     守卫的价值是零误报，拦不住正确代码比漏拦一条更贵。
@@ -1285,7 +1419,14 @@ def check_code(code: str, contract: DataContract, workspace: Any = None) -> list
     try:
         ctx = _Ctx(tree, contract, workspace)
         violations: list[Violation] = []
-        for rule in (_check_geo_area, _check_dbf_width, _check_null_stats, _check_grid_snap, _check_id_type):
+        for rule in (
+            _check_geo_area,
+            _check_dbf_width,
+            _check_null_stats,
+            _check_grid_snap,
+            _check_id_type,
+            _check_categorical_bilinear_guard,
+        ):
             violations.extend(rule(ctx))
         return _dedupe(violations)
     except Exception:  # 守卫自己出错绝不能拦正常代码

@@ -82,9 +82,33 @@ class RunRecorder:
         踩过的坑：``finish()`` 会 close 文件句柄，而 ask_user 暂停 → 用户回答 →
         ``resume()`` 是**同一个 run 的第二段**，此时再 record 就抛
         ``ValueError: I/O operation on closed file``，把续跑直接搞崩。
+        若 ``.gis_agent/`` 已被只读冻结（DAIR-583 P0-3），重新打开时短暂恢复可写再立刻锁回只读。
         """
         if getattr(self, "_fh", None) is None or getattr(self._fh, "closed", False):
-            self._fh = open(self.jsonl_path, "a", encoding="utf-8")
+            from ..engine.forensic_guard import harness_writable
+
+            with harness_writable(self.jsonl_path):
+                self._fh = open(self.jsonl_path, "a", encoding="utf-8")
+
+    def flush(self) -> None:
+        """强制刷新当前 trace 缓冲到磁盘（供执行前取证快照/哈希封存使用）。"""
+        fh = getattr(self, "_fh", None)
+        if fh is not None and not getattr(fh, "closed", True):
+            try:
+                fh.flush()
+            except Exception:
+                pass
+
+    def reopen_at_end(self) -> None:
+        """回滚篡改后的 trace 文件后重新以追加模式打开到文件末尾。"""
+        fh = getattr(self, "_fh", None)
+        if fh is not None and not getattr(fh, "closed", True):
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self._fh = None
+        self._ensure_open()
 
     def record(
         self,
@@ -177,7 +201,10 @@ class RunRecorder:
             pass
         lines += ["```", ""]
         try:
-            self.report_path.write_text("\n".join(lines), encoding="utf-8")
+            from ..engine.forensic_guard import harness_writable
+
+            with harness_writable(self.report_path):
+                self.report_path.write_text("\n".join(lines), encoding="utf-8")
         except Exception:
             pass
 

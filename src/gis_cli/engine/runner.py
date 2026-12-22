@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from .llm_client import EngineLLMClient, EngineLLMConfig, default_config_path
+from .ttc_config import apply_profile, resolve_profile
 from .loop import AgentLoop, LoopConfig
 from .tools import REVIEW_TOOL_NAMES, EngineContext, build_default_registry
 from .verifier import Verifier
@@ -215,6 +217,39 @@ def load_engine_config(workspace: str | Path, config_path: str | Path | None = N
     return llm_config, engine_dict
 
 
+def _resolve_run_deadline(
+    engine_cfg: dict[str, Any], engine_overrides: dict[str, Any] | None
+) -> float:
+    """引擎软截止：外层硬超时 ``outer_budget_seconds`` 的 85%。
+
+    兼容三种来源（优先级从高到低）：
+    1. ``engine_overrides["outer_budget_seconds"]``；
+    2. 环境变量 ``GIS_OUTER_BUDGET_SECONDS``（benchmark 子进程注入）；
+    3. 运行时 ``engine_overrides["run_deadline_seconds"]`` —— benchmark runner 用
+       任务 YAML 的 ``timeout_seconds`` 覆盖这个键，它的语义是**外层硬超时**，
+       所以同样按 outer 预算处理。
+
+    配置文件的 ``run_deadline_seconds`` 是显式软截止，不再打折。
+    """
+    overrides = engine_overrides or {}
+    explicit = engine_cfg.get("run_deadline_seconds")
+    outer = engine_cfg.get("outer_budget_seconds")
+    if outer is None:
+        env_value = os.getenv("GIS_OUTER_BUDGET_SECONDS")
+        if env_value:
+            try:
+                outer = float(env_value)
+            except ValueError:
+                outer = None
+    if outer is None and overrides.get("run_deadline_seconds") is not None:
+        outer = overrides.get("run_deadline_seconds")
+    if outer is not None and float(outer) > 0:
+        return max(1.0, float(outer) * 0.85)
+    if explicit is not None and float(explicit) > 0:
+        return float(explicit)
+    return 7200.0
+
+
 def build_engine(
     *,
     workspace: str | Path,
@@ -228,8 +263,9 @@ def build_engine(
 ) -> EngineBundle:
     """Assemble the engine and optionally warm the catalog.
 
-    ``engine_overrides`` 允许调用方（如 benchmark runner）按任务覆盖 engine 段配置，
-    例如用任务 YAML 的 ``timeout_seconds`` 覆盖 ``run_deadline_seconds``。
+    ``engine_overrides`` 允许调用方（如 benchmark runner）按任务覆盖 engine 段配置。
+    外层硬超时用 ``outer_budget_seconds``（或环境变量 ``GIS_OUTER_BUDGET_SECONDS``）
+    传入，引擎内部按 ``0.85 * outer`` 设软截止，给收尾校验与落盘留 15%。
     ``plan_gate`` 是执行前的计划卡闸门（``ui.plan_card.PlanGate``）：
     留 ``None`` = 只打印计划卡、不等输入（子代理 / benchmark 走这条路）。
     """
@@ -237,6 +273,8 @@ def build_engine(
     from ..datacatalog.store import Catalog
     from ..recipes.store import RecipeLibrary
     from ..runtime.code_runner import CodeRunner
+    from ..runtime.provenance import ProvenanceTracker
+    from ..runtime.router import DualEngineRunner
     from ..runtime.timing import StageTimer
     from ..templates.store import TemplateLibrary
 
@@ -246,17 +284,43 @@ def build_engine(
     state_dir.mkdir(parents=True, exist_ok=True)
 
     llm_config, engine_cfg = load_engine_config(ws, config_path)
+    # DAIR-565 §1.1：先解析三车道档位，再套任务级覆写。A 道（standard）锁
+    # best_of_n=1 / effort=low，C 道（high_assurance）锁 effort=max；口径混用
+    # 会让「领先 50%+」的基准数字作废，所以这一步必须早于 loop/LLM 构造。
+    profile = resolve_profile(engine_cfg)
+    engine_cfg = {
+        **engine_cfg,
+        **{k: v for k, v in profile.engine_overrides().items() if v is not None},
+    }
     if engine_overrides:
         engine_cfg = {**engine_cfg, **{k: v for k, v in engine_overrides.items() if v is not None}}
+    apply_profile(llm_config, profile)
     llm = EngineLLMClient(llm_config)
 
     catalog = Catalog(state_dir / "catalog.db")
-    code_runner = CodeRunner(
-        workspace=ws,
-        python_executable=python_executable,
-        state_dir=state_dir / "kernel",
-        exec_timeout=float(engine_cfg.get("kernel_exec_timeout_seconds", 600)),
-    )
+    # DAIR-562 F3：单工具执行硬上限 ≤120s（即使 config 仍写 600s 也按上限封顶）。
+    max_exec_timeout = float(engine_cfg.get("max_exec_timeout_seconds", 120.0) or 120.0)
+    raw_exec_timeout = float(engine_cfg.get("kernel_exec_timeout_seconds", 120.0) or 120.0)
+    exec_timeout = min(raw_exec_timeout, max_exec_timeout) if max_exec_timeout > 0 else raw_exec_timeout
+    # 双引擎（DAIR-567 5a）：默认 FastGeoRunner 主通道 + ArcPy 按需懒启动。
+    # ``dual_engine=False`` 完全退回旧的单 ArcPy 内核行为。
+    if bool(engine_cfg.get("dual_engine", True)):
+        code_runner = DualEngineRunner(
+            workspace=ws,
+            python_executable=python_executable,
+            state_dir=state_dir / "kernel",
+            exec_timeout=exec_timeout,
+            allow_subprocess_fallback=bool(engine_cfg.get("allow_subprocess_fallback", True)),
+            prefer_fast_geo=bool(engine_cfg.get("fast_geo_first", True)),
+            fast_python_executable=str(engine_cfg.get("fast_geo_python") or "") or None,
+        )
+    else:
+        code_runner = CodeRunner(
+            workspace=ws,
+            python_executable=python_executable,
+            state_dir=state_dir / "kernel",
+            exec_timeout=exec_timeout,
+        )
     _recipes_timer = StageTimer("recipes.load")
     recipes = RecipeLibrary(
         user_dir=ws / "recipes",
@@ -269,6 +333,11 @@ def build_engine(
     # 真正执行发生在 run_template 里，按模板自己的 backend 声明门禁。
     templates = TemplateLibrary(recipes=recipes, code_runner=code_runner)
     templates.load()
+    # DAIR-564 §3.1/3.2：确定性空间物理与守恒硬门禁默认开启（<2s，0 LLM token），
+    # 与高算力 LLM 双复核 review_enabled（默认 False）彻底解耦。
+    invariant_gate_enabled = bool(engine_cfg.get("invariant_gate_enabled", True))
+    provenance_autofill_missing = bool(engine_cfg.get("provenance_autofill_missing", False))
+    provenance_tracker = ProvenanceTracker(ws)
     verifier = Verifier(
         workspace=ws,
         code_runner=code_runner,
@@ -287,6 +356,12 @@ def build_engine(
             if str(item).strip()
         ]
         or None,
+        verify_budget_seconds=float(engine_cfg.get("verify_budget_seconds", 15.0) or 15.0),
+        invariant_gate_enabled=invariant_gate_enabled,
+        provenance_tracker=provenance_tracker,
+        provenance_autofill_missing=provenance_autofill_missing,
+        carto_gate_mode=str(engine_cfg.get("carto_gate_mode", "warn")),
+        carto_critic_enabled=bool(engine_cfg.get("carto_critic_enabled", False)),
     )
     registry = build_default_registry()
     # 子代理默认关：它是真金白银的 token，不该偷偷开。关掉时把工具从表里
@@ -299,6 +374,10 @@ def build_engine(
     review_enabled = bool(engine_cfg.get("review_enabled", False))
     if not review_enabled:
         registry = registry.subset([name for name in registry.names() if name not in REVIEW_TOOL_NAMES])
+    # 模块 C 专家原语聚合工具（默认开；关闭时从工具表剔除避免模型误调用）
+    primitives_enabled = bool(engine_cfg.get("primitives_enabled", True))
+    if not primitives_enabled:
+        registry = registry.subset([name for name in registry.names() if name != "run_primitive"])
 
     context = EngineContext(
         workspace=ws,
@@ -310,17 +389,28 @@ def build_engine(
         output_dir=ws / "output",
         backup_dir=Path(engine_cfg.get("backup_dir", ws / ".gis_agent" / "backups")),
         auto_backup=bool(engine_cfg.get("auto_backup_destructive", True)),
-        exec_timeout=float(engine_cfg.get("kernel_exec_timeout_seconds", 600)),
+        exec_timeout=exec_timeout,
+        max_exec_timeout=max_exec_timeout,
         # S5-B：run_recipe 缺的必填参数按契约自动绑定（唯一定位才填）。
         recipe_autobind=bool(engine_cfg.get("recipe_autobind", True)),
+        provenance=provenance_tracker,
+        provenance_autofill_missing=provenance_autofill_missing,
     )
 
     loop_config = LoopConfig(
         max_turns=int(engine_cfg.get("max_turns", 60)),
         max_repairs=int(engine_cfg.get("max_repairs", 4)),
-        max_repair_seconds=float(engine_cfg.get("max_repair_seconds", 600.0)),
+        max_repair_seconds=min(
+            float(engine_cfg.get("max_repair_seconds", 120.0) or 120.0),
+            exec_timeout,
+        ),
         distill_after_success=str(engine_cfg.get("distill_after_success", "suggest") or "suggest"),
-        exec_timeout=float(engine_cfg.get("kernel_exec_timeout_seconds", 600)),
+        exec_timeout=exec_timeout,
+        max_exec_timeout=max_exec_timeout,
+        stall_abort_rounds=int(engine_cfg.get("stall_abort_rounds", 3) or 3),
+        stall_novel_exec_grace=int(
+            8 if engine_cfg.get("stall_novel_exec_grace") is None else engine_cfg.get("stall_novel_exec_grace")
+        ),
         tool_protocol=str(engine_cfg.get("tool_protocol", "auto")),
         context_soft_limit_tokens=int(engine_cfg.get("context_soft_limit_tokens", 120_000)),
         image_token_cost=int(engine_cfg.get("image_token_cost", 1_500)),
@@ -328,8 +418,11 @@ def build_engine(
         compact_min_messages=int(engine_cfg.get("compact_min_messages", 8)),
         max_diagnosis_turns=int(engine_cfg.get("exploration_turn_budget", 3)),
         escalate_after_failures=int(engine_cfg.get("escalate_after_failures", 2)),
-        run_deadline_seconds=float(engine_cfg.get("run_deadline_seconds", 7200)),
+        run_deadline_seconds=_resolve_run_deadline(engine_cfg, engine_overrides),
         report_enabled=bool(engine_cfg.get("report_enabled", True)),
+        invariant_gate_enabled=invariant_gate_enabled,
+        provenance_autofill_missing=provenance_autofill_missing,
+        primitives_enabled=primitives_enabled,
         review_enabled=review_enabled,
         review_block_on_fail=bool(engine_cfg.get("review_block_on_fail", False)),
         review_require_before_finish=bool(engine_cfg.get("review_require_before_finish", True)),
@@ -340,6 +433,8 @@ def build_engine(
             str(item) for item in (engine_cfg.get("progress_ignore_patterns") or ())
         ),
         progress_ignore_defaults=bool(engine_cfg.get("progress_ignore_defaults", True)),
+        # DAIR-565 §1.5：model_proof 随 run 落盘（profile/lane/best_of_n/effort）。
+        model_proof=profile.model_proof(),
         verbose=verbose,
     )
 
@@ -366,6 +461,7 @@ def build_engine(
         auto_extract_requirements=bool(engine_cfg.get("auto_extract_requirements", True)),
         catalog_prewarmer=prewarmer,
         plan_gate=plan_gate,
+        provenance_tracker=provenance_tracker,
     )
     context.state = loop.state  # updated per run in loop.run
 

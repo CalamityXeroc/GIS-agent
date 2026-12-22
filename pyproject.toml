@@ -78,6 +78,37 @@ gdal = [
   "rasterio>=1.4",
   "matplotlib>=3.8",
 ]
+#: 模块 C GIS 专家原语可选地理栈（DAIR-579 / Stage 8a DAIR-581）。
+#: 全部按函数体内延迟导入，缺失时结构化降级或报 MissingDependency，绝不阻塞核心引擎。
+primitives = [
+  "numpy>=2.0,<3",
+  "pandas>=2.2",
+  "scipy>=1.14",
+  "geopandas>=1.0",
+  "pyogrio>=0.10",
+  "shapely>=2.0",
+  "rasterio>=1.4",
+  "pyproj>=3.6",
+  "xarray>=2024.1",
+  "netCDF4>=1.7",
+  "ezdxf>=1.3",
+  "openpyxl>=3.1",
+  "whitebox>=2.3",
+  "networkx>=3.3",
+  "libpysal>=4.12",
+  "esda>=2.6",
+  "statsmodels>=0.14",
+  "pykrige>=1.7",
+  "duckdb>=1.1",
+]
+#: 模块 D 出版级无头制图可选依赖（DAIR-589）。
+#: 全部延迟导入，缺失 cartopy/adjustText 时平滑回退纯 matplotlib + pyproj 渲染与内置避让求解器。
+cartography = [
+  "matplotlib>=3.8",
+  "pyproj>=3.6",
+  "cartopy>=0.23",
+  "adjustText>=1.2",
+]
 #: 锦上添花的可选依赖：缺了能跑，只是能力降级（代码里都是 try/except）。
 #:
 #: 为什么要显式声明：这几个包以前**一个都没写**在 pyproject 里，全靠

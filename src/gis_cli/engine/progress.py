@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .state import Observation, TaskState
@@ -86,6 +87,8 @@ class TurnEvidence:
     finish_called: bool = False
     #: 本轮新增但被判成过程件的路径数（只进 trace，不参与「有没有进展」）。
     ignored_artifacts: int = 0
+    #: 计入「探索预算」的新代码成功执行次数（DAIR-569 复验 P0：只读侦查在预算内算证据）。
+    exploration_credits: int = 0
 
     @property
     def productive(self) -> bool:
@@ -95,6 +98,7 @@ class TurnEvidence:
             or self.checked_delta
             or self.tasklist_changes
             or self.finish_called
+            or self.exploration_credits
         )
 
 
@@ -106,6 +110,7 @@ class ProgressLedger:
         extra_ignore_patterns: Iterable[str] = (),
         *,
         use_default_patterns: bool = True,
+        exploration_budget: int = 8,
     ) -> None:
         self.turn = 0
         self.stalled = False
@@ -126,6 +131,12 @@ class ProgressLedger:
         self._tasklist: dict[str, tuple[str, str, str]] = {}
         #: 本次 stall 是否已经提示过（恢复后再次 stall 会重新允许提示）
         self._prompted = False
+        #: 探索预算（DAIR-569 复验 P0）：每个「有真实进展」的周期内，最多把这么多次
+        #: 「新代码 + 执行成功 + 无产物」的只读侦查计为证据。它不改变熔断阈值
+        #: （仍是连续 ``stalled_rounds >= stall_abort_rounds`` 才熔断），只避免
+        #: 长侦查链后的第一次重复/失败代码立刻触发熔断。
+        self._exploration_budget = max(0, int(exploration_budget))
+        self._exploration_left = self._exploration_budget
 
     # ------------------------------------------------------------- 记账
     def observe(
@@ -135,11 +146,15 @@ class ProgressLedger:
         state: TaskState | Any,
         *,
         finish_called: bool = False,
+        novel_executions: int = 0,
     ) -> TurnEvidence:
         """记下第 ``turn`` 轮的新证据，返回这一轮的指纹。
 
         ``finish_called`` 由调用方传：``Observation`` 不带工具名，光看观察
         分不出「finish 被调用了」还是「某个工具产出了同样的数据」。
+        ``novel_executions`` 同样是调用方算的：本轮「首次出现的代码 + 执行成功」
+        次数。只读侦查没有产物，光看 ``Observation`` 认不出来；预算内计为证据，
+        预算耗尽后不再计（防「换个写法无限空转」）。
         """
         all_artifacts = _artifact_paths(state)
         ignored = {path for path in all_artifacts if is_noise_artifact(path, self._ignore)}
@@ -158,6 +173,20 @@ class ProgressLedger:
         self._tasklist = tasklist
 
         ok_executions, checked_delta = _observation_evidence(observations, self._ignore)
+        # 真实进展（产物/检查/清单/finish）重置探索预算；否则预算内的新代码侦查计为证据。
+        real_progress = bool(
+            new_artifacts
+            or ok_executions
+            or checked_delta
+            or tasklist_changes
+            or finish_called
+        )
+        credits = 0
+        if real_progress:
+            self._exploration_left = self._exploration_budget
+        elif novel_executions > 0 and self._exploration_left > 0:
+            credits = min(int(novel_executions), self._exploration_left)
+            self._exploration_left -= credits
         record = TurnEvidence(
             turn=int(turn),
             new_artifacts=new_artifacts,
@@ -166,6 +195,7 @@ class ProgressLedger:
             tasklist_changes=tasklist_changes,
             finish_called=bool(finish_called),
             ignored_artifacts=ignored_artifacts,
+            exploration_credits=credits,
         )
         self._history.append(record)
         self.turn = int(turn)
@@ -206,6 +236,8 @@ class ProgressLedger:
             "ok_executions": int(last.ok_executions) if last else 0,
             "tasklist_changes": int(last.tasklist_changes) if last else 0,
             "finish_called": bool(last.finish_called) if last else False,
+            "exploration_credits": int(last.exploration_credits) if last else 0,
+            "exploration_budget_left": int(self._exploration_left),
             "reason": self.reason,
         }
 
@@ -226,12 +258,41 @@ class ProgressLedger:
         self._prompted = True
 
 
+def _normalize_artifact_key(path: str, workspace: str = "") -> str:
+    """将工作区内产物的绝对/相对路径统一为同一归一化键，避免同一文件因路径写法不同被重复计为新产物。"""
+    text = str(path or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    ws = str(workspace or "").strip().replace("\\", "/").rstrip("/")
+    if ws:
+        low_text = text.lower()
+        low_ws = ws.lower()
+        if low_text.startswith(low_ws + "/"):
+            text = text[len(ws) + 1 :]
+        else:
+            try:
+                ws_res = str(Path(workspace).resolve()).replace("\\", "/").rstrip("/")
+                if low_text.startswith(ws_res.lower() + "/"):
+                    text = text[len(ws_res) + 1 :]
+            except Exception:
+                pass
+    return text.strip("/").lower()
+
+
 def _artifact_paths(state: Any) -> set[str]:
     try:
         raw = list(getattr(state, "artifacts", None) or [])
     except TypeError:  # 状态对象坏了也不该把主循环带崩
         return set()
-    return {str(item) for item in raw if item}
+    ws = str(getattr(state, "workspace", "") or "")
+    out: set[str] = set()
+    for item in raw:
+        if not item:
+            continue
+        key = _normalize_artifact_key(str(item), ws)
+        if key:
+            out.add(key)
+    return out
 
 
 def _tasklist_signature(state: Any) -> dict[str, tuple[str, str, str]]:

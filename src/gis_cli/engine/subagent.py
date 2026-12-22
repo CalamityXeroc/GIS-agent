@@ -441,9 +441,10 @@ class SubAgentRunner:
         context = replace(self.parent.context) if isinstance(self.parent.context, EngineContext) else self.parent.context
         # execute_code 的默认超时取的是 ctx.exec_timeout，不只是 config
         try:
-            context.exec_timeout = min(float(getattr(context, "exec_timeout", 600.0) or 600.0), exec_timeout)
+            context.exec_timeout = config.exec_timeout
             # 模型可以自己传 timeout_seconds，这里兜住：子代理不允许超过自己的上限
-            context.max_exec_timeout = exec_timeout
+            parent_cap = float(getattr(context, "max_exec_timeout", 0.0) or 0.0)
+            context.max_exec_timeout = min(exec_timeout, parent_cap) if parent_cap > 0 else exec_timeout
         except Exception:
             pass
 

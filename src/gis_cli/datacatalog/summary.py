@@ -88,6 +88,33 @@ def record_to_line(record: DatasetRecord, *, max_fields: int = 24, with_samples:
     if record.license and record.license != "unknown":
         parts.append(f"lic={record.license}")
     parts.append(f"path={record.path}")
+    # 模块 A 体检异常标记（仅在存在异常/关键属性时追加，无异常零噪声）
+    forensics = (record.extra or {}).get("forensics") if isinstance(record.extra, dict) else None
+    if isinstance(forensics, dict):
+        tags: list[str] = []
+        verdict = str(forensics.get("crs_verdict") or "")
+        inf_wkid = forensics.get("inferred_wkid")
+        if verdict == "CONTRADICTED_LIE":
+            tags.append(f"[CRS_LIE! inferred=EPSG:{inf_wkid}]" if inf_wkid else "[CRS_LIE!]")
+        elif verdict == "MISSING":
+            tags.append(f"[CRS_MISSING inferred=EPSG:{inf_wkid}]" if inf_wkid else "[CRS_MISSING]")
+        r_nature = str(forensics.get("raster_nature") or "")
+        r_resamp = str(forensics.get("recommended_resampling") or "NEAREST")
+        if r_nature in ("CATEGORICAL", "BINARY_MASK"):
+            tags.append(f"[{r_nature}->{r_resamp}]")
+        ov_ratio = forensics.get("overlap_ratio")
+        try:
+            if ov_ratio is not None and float(ov_ratio) >= 0.001:
+                tags.append(f"[OVERLAP={float(ov_ratio) * 100:.2f}%]")
+        except (TypeError, ValueError):
+            pass
+        jumps = forensics.get("batch_scale_jumps") or []
+        if isinstance(jumps, list) and jumps and isinstance(jumps[0], dict):
+            ratio = jumps[0].get("ratio")
+            if ratio is not None:
+                tags.append(f"[SCALE_JUMP={float(ratio):g}x]")
+        if tags:
+            parts.append(" ".join(tags))
 
     lines = ["  " + ", ".join(parts)]
     if record.fields:
@@ -110,6 +137,47 @@ def record_to_line(record: DatasetRecord, *, max_fields: int = 24, with_samples:
         if layouts:
             lines.append("    layouts: " + ", ".join(str(l.get("name", "")) for l in layouts[:10]))
     return "\n".join(lines)
+
+
+def build_forensics_alerts(report: Any | None, *, max_items: int = 12) -> str:
+    """将 ``GeoForensicsReport`` 中的 CRITICAL/WARNING 告警渲染为紧凑清单（无告警返回空串）。"""
+    if report is None:
+        return ""
+    criticals: list[str] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+
+    def _push(sev: str, code: str, msg: str) -> None:
+        text = str(msg or "").strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        prefix = f"[{sev}:{code}]" if code else f"[{sev}]"
+        line = f"- {prefix} {text}"
+        if sev.upper() == "CRITICAL":
+            criticals.append(line)
+        else:
+            warnings.append(line)
+
+    datasets = getattr(report, "datasets", None)
+    if isinstance(datasets, dict):
+        for ds in datasets.values():
+            for alert in (getattr(ds, "alerts", None) or []):
+                if isinstance(alert, dict):
+                    _push(
+                        str(alert.get("severity") or "WARNING"),
+                        str(alert.get("code") or ""),
+                        str(alert.get("message") or ""),
+                    )
+    for alert in (getattr(report, "cross_layer_alerts", None) or []):
+        if isinstance(alert, dict):
+            _push(
+                str(alert.get("severity") or "WARNING"),
+                str(alert.get("code") or ""),
+                str(alert.get("message") or ""),
+            )
+    ordered = (criticals + warnings)[: max(1, int(max_items))]
+    return "\n".join(ordered)
 
 
 def build_digest(

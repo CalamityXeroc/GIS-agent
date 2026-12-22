@@ -467,6 +467,67 @@ def _rel(spec: Mapping[str, Any], default: float) -> float:
 
 # ---------------------------------------------------------------- 守恒
 def _sum_equals(spec, facts, claim) -> list[Finding]:
+    tol = _rel(spec, 0.02 if spec.get("part_fields") or spec.get("reference_path") else 0.01)
+    abs_tol = float(spec.get("abs_tol", 0.0) or 0.0)
+
+    # 数据集级分量守恒模式（DAIR-562 F5）：直接用 facts 里的字段 sum 与参照面积/总量核对，
+    # 不强求主代理先在 claim.metrics 里手填。
+    if spec.get("part_fields") or spec.get("reference_path"):
+        dataset_key = str(spec.get("path") or spec.get("dataset") or "")
+        datasets = facts.get("datasets") if isinstance(facts, Mapping) else None
+        entry = datasets.get(dataset_key) if isinstance(datasets, Mapping) and dataset_key else None
+        if not isinstance(entry, Mapping):
+            raise AssertionSkipped(f"缺少数据集事实 {dataset_key}")
+        fields_map = entry.get("fields") or entry.get("field_stats") or {}
+        part_fields = [str(f) for f in (spec.get("part_fields") or []) if str(f).strip()]
+        if not part_fields:
+            raise AssertionSkipped("未指定 part_fields")
+        part_sum = 0.0
+        for fname in part_fields:
+            finfo = fields_map.get(fname)
+            if not isinstance(finfo, Mapping) or finfo.get("sum") is None:
+                raise AssertionSkipped(f"缺少字段 {fname} 的 sum 统计")
+            part_sum += _number(finfo["sum"], fname)
+        part_unit = _norm_unit(spec.get("unit") or "km2")
+        part_factor = _area_factor(part_unit) or 1.0
+
+        ref_path = spec.get("reference_path")
+        if ref_path is not None:
+            ref_val = _number(_fact(facts, ref_path, "reference_path"), "参照总量")
+            ref_unit = _norm_unit(spec.get("reference_unit") or "m2")
+            ref_factor = _area_factor(ref_unit) or 1.0
+            part_m2 = part_sum * part_factor
+            ref_m2 = ref_val * ref_factor
+            ok, rel = _closeness(part_m2, ref_m2, tol, abs_tol)
+            if ok:
+                return []
+            return [
+                _mismatch(
+                    "conservation.sum_mismatch",
+                    "conservation",
+                    f"分量和 Σ({'+'.join(part_fields)})={_fmt(part_sum)} {part_unit} "
+                    f"与参照整体 {_fmt(ref_m2 / part_factor)} {part_unit} 差 {_pct(rel)}（容差 {_pct(tol)}）",
+                    claimed=part_sum,
+                    measured=ref_m2 / part_factor,
+                )
+            ]
+        total_field = str(spec.get("total_field") or "")
+        if total_field and isinstance(fields_map.get(total_field), Mapping):
+            total_val = _number(fields_map[total_field].get("sum"), total_field)
+            ok, rel = _closeness(part_sum, total_val, tol, abs_tol)
+            if ok:
+                return []
+            return [
+                _mismatch(
+                    "conservation.sum_mismatch",
+                    "conservation",
+                    f"分量和 Σ({'+'.join(part_fields)})={_fmt(part_sum)} 与整体字段 {total_field}={_fmt(total_val)} 差 {_pct(rel)}（容差 {_pct(tol)}）",
+                    claimed=total_val,
+                    measured=part_sum,
+                )
+            ]
+        raise AssertionSkipped("缺少 reference_path 或 total_field")
+
     total = _number(_metric(claim, str(spec.get("total", "total") or "total")), "总量")
     raw_parts = _metric(claim, str(spec.get("parts", "parts") or "parts"))
     if isinstance(raw_parts, Mapping):
@@ -478,8 +539,6 @@ def _sum_equals(spec, facts, claim) -> list[Finding]:
     if not values:
         raise AssertionSkipped("分项为空")
     part_sum = sum(_number(item, "分项") for item in values)
-    tol = _rel(spec, 0.01)
-    abs_tol = float(spec.get("abs_tol", 0.0) or 0.0)
     ok, rel = _closeness(part_sum, total, tol, abs_tol)
     if ok:
         return []
@@ -1477,6 +1536,510 @@ def _raster_cell_area(spec, facts, claim) -> list[Finding]:
     ]
 
 
+#: 分组单位可行性枚举的标准候选面积单位（m²/单位）。
+CANDIDATE_AREA_UNITS: dict[str, float] = {
+    "m2": 1.0,
+    "mu": 2000.0 / 3.0,
+    "ha": 10_000.0,
+    "km2": 1_000_000.0,
+}
+
+
+def _declared_distinct_unit_families(
+    declared_unit_factors: Mapping[str, Any] | None,
+) -> set[str]:
+    """把 decisions.json 的 unit_factors 归一化成已使用的面积单位族集合（mu / ha / m2 / km2）。"""
+    if not isinstance(declared_unit_factors, Mapping):
+        return set()
+    families: set[str] = set()
+    for key, raw_val in declared_unit_factors.items():
+        k = _norm_unit(key)
+        if any(tok in k for tok in ("mu", "亩")):
+            families.add("mu")
+            continue
+        if any(tok in k for tok in ("ha", "公顷", "hectare")):
+            families.add("ha")
+            continue
+        if any(tok in k for tok in ("km2", "平方公里", "平方千米")):
+            families.add("km2")
+            continue
+        try:
+            v = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if v <= 0:
+            continue
+        # 同时兼容 m² 口径（666.667 / 10000）与 km² 口径（0.0006667 / 0.01）
+        if abs(v - 666.6667) / 666.6667 < 0.02 or abs(v - (2000.0 / 3.0) / 1e6) / ((2000.0 / 3.0) / 1e6) < 0.02:
+            families.add("mu")
+        elif abs(v - 10_000.0) / 10_000.0 < 0.02 or abs(v - 0.01) / 0.01 < 0.02:
+            families.add("ha")
+        elif abs(v - 1_000_000.0) / 1_000_000.0 < 0.02:
+            families.add("km2")
+        elif abs(v - 1.0) < 0.02 or abs(v - 1e-6) / 1e-6 < 0.02:
+            families.add("m2")
+    return families
+
+
+def evaluate_unit_feasibility(
+    batch_raw_sums: Mapping[str, float],
+    ref_area_m2: float,
+    *,
+    output_total_m2: float | None = None,
+    declared_unit_factors: Mapping[str, Any] | None = None,
+    candidate_units: Mapping[str, float] | None = None,
+    shift_threshold: float = 10.0,
+    rel_tol: float = 0.02,
+) -> dict[str, Any]:
+    """确定性分组量纲可行性检查（DAIR-562 F5）。
+
+    对每个分组（batch）枚举候选单位（m² / 亩 / 公顷 / km²），要求：
+    1. ``合计 × 单位 ÷ 参照面积 ∈ (0, 1 + rel_tol]``；
+    2. 若单一单位解释导致跨期/跨批次比值 ``>= shift_threshold``（默认 10×），
+       判定为「单位随批次切换」，并枚举各批次的最优可行单位组合；
+    3. 比对实际产出总量 ``output_total_m2``（及 ``declared_unit_factors``）：
+       - 产出超出参照面积（> 1 + rel_tol）→ 判红；
+       - 存在单位随批次切换但产出与混合单位期望偏差 > rel_tol 或仅用单一单位 → 判红；
+       - 产出与混合/单一可行单位一致且 ∈ (0, 1 + rel_tol] → 判绿。
+    """
+    units = dict(candidate_units or CANDIDATE_AREA_UNITS)
+    batches = {
+        str(k): float(v)
+        for k, v in (batch_raw_sums or {}).items()
+        if v is not None and float(v) > 0
+    }
+    if not batches or ref_area_m2 <= 0:
+        return {
+            "ok": True,
+            "skipped": True,
+            "unit_switched": False,
+            "cross_batch_raw_ratio": 1.0,
+            "feasible_by_batch": {},
+            "inferred_batch_units": {},
+            "inferred_total_km2": None,
+            "ref_area_km2": ref_area_m2 / 1e6 if ref_area_m2 > 0 else 0.0,
+            "output_total_km2": output_total_m2 / 1e6 if output_total_m2 is not None else None,
+            "code": "",
+            "detail": "缺少有效分组汇总或参照面积",
+        }
+
+    feasible_by_batch: dict[str, dict[str, float]] = {}
+    for batch, raw_val in sorted(batches.items()):
+        feasible: dict[str, float] = {}
+        for uname, factor in units.items():
+            ratio = (raw_val * factor) / ref_area_m2
+            if 0.0 < ratio <= 1.0 + rel_tol:
+                feasible[uname] = round(ratio, 6)
+        feasible_by_batch[batch] = feasible
+
+    raw_vals = list(batches.values())
+    cross_batch_raw_ratio = (max(raw_vals) / min(raw_vals)) if len(raw_vals) >= 2 else 1.0
+    unit_switched = len(batches) >= 2 and cross_batch_raw_ratio >= float(shift_threshold)
+
+    # 枚举跨批次单位组合（通常 2~6 批 × 2~4 可行单位，计算量极小）
+    batch_keys = sorted(batches.keys())
+    inferred_units: dict[str, str] = {}
+    inferred_total_m2: float | None = None
+
+    if len(batch_keys) <= 8 and all(feasible_by_batch[b] for b in batch_keys):
+        from itertools import product
+
+        best_score: tuple[int, float, float] | None = None
+        best_assign: dict[str, str] | None = None
+        best_sum_m2: float | None = None
+
+        option_lists = [list(feasible_by_batch[b].keys()) for b in batch_keys]
+        for combo in product(*option_lists):
+            conv = [batches[b] * units[u] for b, u in zip(batch_keys, combo)]
+            ratios = [c / ref_area_m2 for c in conv]
+            sum_ratio = sum(ratios)
+            if sum_ratio > 1.0 + rel_tol:
+                continue
+            cross = (max(conv) / min(conv)) if len(conv) >= 2 else 1.0
+            # 若存在 ≥10× 原始剧变，优先选跨期比 < shift_threshold 且总和最接近参照面积（且非退化极小值）的组合
+            shift_penalty = 0 if (not unit_switched or cross < float(shift_threshold)) else 1
+            tiny_penalty = sum(1 for r in ratios if r < 0.005)
+            dist_to_one = abs(1.0 - sum_ratio)
+            score = (shift_penalty + tiny_penalty, dist_to_one, cross)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_assign = dict(zip(batch_keys, combo))
+                best_sum_m2 = sum(conv)
+
+        if best_assign is not None and best_sum_m2 is not None:
+            inferred_units = best_assign
+            inferred_total_m2 = best_sum_m2
+
+    # 单一候选单位对各批次是否全部可行
+    common_single_units = [
+        u for u in units if all(u in feasible_by_batch[b] for b in batch_keys)
+    ]
+
+    ref_km2 = ref_area_m2 / 1e6
+    out_km2 = (output_total_m2 / 1e6) if output_total_m2 is not None else None
+    inf_km2 = (inferred_total_m2 / 1e6) if inferred_total_m2 is not None else None
+    assign_desc = "，".join(
+        f"batch={b}→{u}（占比 {feasible_by_batch[b][u]*100:.1f}%）"
+        for b, u in inferred_units.items()
+        if u in feasible_by_batch.get(b, {})
+    )
+
+    result_base = {
+        "ok": True,
+        "skipped": False,
+        "unit_switched": unit_switched,
+        "cross_batch_raw_ratio": round(cross_batch_raw_ratio, 4),
+        "feasible_by_batch": feasible_by_batch,
+        "inferred_batch_units": inferred_units,
+        "inferred_total_km2": round(inf_km2, 4) if inf_km2 is not None else None,
+        "ref_area_km2": round(ref_km2, 4),
+        "output_total_km2": round(out_km2, 4) if out_km2 is not None else None,
+        "code": "",
+        "detail": "",
+    }
+
+    # 1) 若某批次没有任何候选单位落在 (0, 1] 可行域
+    empty_batches = [b for b in batch_keys if not feasible_by_batch[b]]
+    if empty_batches:
+        return {
+            **result_base,
+            "ok": False,
+            "code": "dimension.unit_infeasible",
+            "detail": (
+                f"分组 {empty_batches} 在全部候选单位 {list(units)} 下均不满足「合计×单位÷参照面积 ∈ (0,1]」"
+                f"（参照面积 {ref_km2:,.2f} km²）"
+            ),
+        }
+
+    # 2) 实际产出超过参照面积（> 1 + rel_tol）：物理不可能
+    if output_total_m2 is not None and output_total_m2 / ref_area_m2 > 1.0 + rel_tol:
+        ratio = output_total_m2 / ref_area_m2
+        extra = f"；推断各批次单位：{assign_desc}（预期合计 {inf_km2:,.2f} km²）" if assign_desc and inf_km2 else ""
+        return {
+            **result_base,
+            "ok": False,
+            "code": "dimension.unit_batch_switch" if unit_switched else "dimension.unit_infeasible",
+            "detail": (
+                f"产出总面积 {out_km2:,.2f} km² 超过参照面积 {ref_km2:,.2f} km²"
+                f"（占比 {ratio:.2f} > 1.00）"
+                + ("；且检测到单位随批次切换（单一单位跨期剧变 "
+                   f"{cross_batch_raw_ratio:.2f}× ≥ {shift_threshold:g}×）" if unit_switched else "")
+                + extra
+            ),
+        }
+
+    # 3) 检测到「单位随批次切换」（单一单位解释跨期 ≥10× 剧变）
+    if unit_switched:
+        distinct_inferred = set(inferred_units.values())
+        declared_families = _declared_distinct_unit_families(declared_unit_factors)
+        if output_total_m2 is not None and inferred_total_m2 is not None:
+            ok_sum, rel = _closeness(output_total_m2, inferred_total_m2, rel_tol)
+            if not ok_sum:
+                return {
+                    **result_base,
+                    "ok": False,
+                    "code": "dimension.unit_batch_switch",
+                    "detail": (
+                        f"判定「单位随批次切换」：单一单位解释导致跨期 {cross_batch_raw_ratio:.2f}× 剧变"
+                        f"（≥ {shift_threshold:g}×）。可行单位推断：{assign_desc}，"
+                        f"预期合计 {inf_km2:,.2f} km²（参照面积 {ref_km2:,.2f} km²），"
+                        f"当前产出 {out_km2:,.2f} km²（偏差 {_pct(rel)} > {_pct(rel_tol)}）"
+                    ),
+                }
+            # 产出数值已对上多单位合计；若声明了 unit_factors 但漏写某批次单位，同样提示/判红
+            if declared_unit_factors and len(distinct_inferred) >= 2 and len(declared_families & distinct_inferred) < 2:
+                return {
+                    **result_base,
+                    "ok": False,
+                    "code": "dimension.unit_batch_switch",
+                    "detail": (
+                        f"判定「单位随批次切换」（推断 {assign_desc}），"
+                        f"但 decisions.unit_factors={dict(declared_unit_factors)} 未完整记录切换后的多批次单位"
+                    ),
+                }
+            return {
+                **result_base,
+                "ok": True,
+                "detail": (
+                    f"已按多批次单位正确换算（{assign_desc}），"
+                    f"产出 {out_km2:,.2f} km² 与预期 {inf_km2:,.2f} km² 一致（参照面积 {ref_km2:,.2f} km²）"
+                ),
+            }
+        # 未提供 output_total_m2（纯台账预检）
+        if len(distinct_inferred) >= 2 and len(declared_families & distinct_inferred) >= 2:
+            return {
+                **result_base,
+                "ok": True,
+                "detail": f"单位随批次切换已由声明覆盖（{assign_desc}）",
+            }
+        return {
+            **result_base,
+            "ok": False,
+            "code": "dimension.unit_batch_switch",
+            "detail": (
+                f"判定「单位随批次切换」：单一单位解释导致跨期 {cross_batch_raw_ratio:.2f}× 剧变"
+                f"（≥ {shift_threshold:g}×）；按可行域 (0,1] 推断：{assign_desc}"
+                + (f"（预期合计 {inf_km2:,.2f} km²）" if inf_km2 is not None else "")
+            ),
+        }
+
+    # 4) 未发生跨批次单位切换，但单一单位下均不可行
+    if not common_single_units:
+        return {
+            **result_base,
+            "ok": False,
+            "code": "dimension.unit_infeasible",
+            "detail": f"不存在对所有批次均满足「合计×单位÷参照面积 ∈ (0,1]」的候选单位（参照面积 {ref_km2:,.2f} km²）",
+        }
+    return {
+        **result_base,
+        "ok": True,
+        "detail": f"各批次单位量纲可行（跨期比 {cross_batch_raw_ratio:.2f}× < {shift_threshold:g}×，参照面积 {ref_km2:,.2f} km²）",
+    }
+
+
+def _unit_feasibility(spec, facts, claim) -> list[Finding]:
+    """``dimension.unit_feasibility`` 断言入口（DAIR-562 F5）。"""
+    raw_batches = spec.get("batch_sums")
+    if raw_batches is None and spec.get("batch_path") is not None:
+        raw_batches = _fact(facts, spec.get("batch_path"), "batch_path")
+    if raw_batches is None and isinstance(facts, Mapping):
+        raw_batches = facts.get("batch_sums") or facts.get("batch_raw_sums")
+    if not isinstance(raw_batches, Mapping) or not raw_batches:
+        raise AssertionSkipped("缺少按批次汇总的 batch_sums / batch_path")
+
+    if spec.get("ref_area_m2") is not None:
+        ref_area_m2 = _number(spec.get("ref_area_m2"), "ref_area_m2")
+    elif spec.get("reference_path") is not None:
+        ref_val = _number(_fact(facts, spec.get("reference_path"), "reference_path"), "参照面积")
+        ref_unit = _norm_unit(spec.get("reference_unit") or "m2")
+        factor = _area_factor(ref_unit)
+        if factor is None:
+            raise AssertionSkipped(f"无法换算参照面积单位 {ref_unit}")
+        ref_area_m2 = ref_val * factor
+    else:
+        raise AssertionSkipped("缺少参照面积 ref_area_m2 / reference_path")
+
+    output_total_m2: float | None = None
+    if spec.get("output_total_m2") is not None:
+        output_total_m2 = _number(spec.get("output_total_m2"), "output_total_m2")
+    elif spec.get("output_path") is not None:
+        out_val = _number(_fact(facts, spec.get("output_path"), "output_path"), "产出总面积")
+        out_unit = _norm_unit(spec.get("output_unit") or claim.units.get("area") or "km2")
+        factor = _area_factor(out_unit)
+        if factor is not None:
+            output_total_m2 = out_val * factor
+    elif spec.get("metric"):
+        val = claim.metrics.get(str(spec.get("metric")))
+        if val is not None:
+            out_unit = _norm_unit(spec.get("output_unit") or claim.units.get("area") or "km2")
+            factor = _area_factor(out_unit)
+            if factor is not None:
+                output_total_m2 = _number(val, "声明产出面积") * factor
+
+    declared = spec.get("unit_factors")
+    if declared is None and isinstance(claim.metrics.get("unit_factors"), Mapping):
+        declared = claim.metrics.get("unit_factors")
+
+    verdict = evaluate_unit_feasibility(
+        {str(k): _number(v, str(k)) for k, v in raw_batches.items()},
+        ref_area_m2,
+        output_total_m2=output_total_m2,
+        declared_unit_factors=declared if isinstance(declared, Mapping) else None,
+        shift_threshold=float(spec.get("shift_threshold", 10.0) or 10.0),
+        rel_tol=_rel(spec, 0.02),
+    )
+    if verdict.get("skipped"):
+        raise AssertionSkipped(str(verdict.get("detail") or "缺少量纲可行性输入"))
+    if verdict.get("ok"):
+        return []
+    return [
+        _mismatch(
+            str(verdict.get("code") or "dimension.unit_infeasible"),
+            "dimension",
+            str(verdict.get("detail") or "分组量纲可行性检查未通过"),
+            claimed=verdict.get("output_total_km2"),
+            measured=verdict.get("inferred_total_km2") or verdict.get("ref_area_km2"),
+        )
+    ]
+
+
+def _geodesic_planar_vs_ellipsoid(spec, facts, claim) -> list[Finding]:
+    """``geodesic.planar_vs_ellipsoid``：平面面积 vs 椭球面积相对差 <= rel_tol（默认 1.5%）。"""
+    planar = _number(_fact(facts, spec.get("planar_path"), "planar_path"), "平面面积")
+    geod = _number(_fact(facts, spec.get("geodesic_path"), "geodesic_path"), "椭球面积")
+    tol = _rel(spec, 0.015)
+    ok, rel = _closeness(planar, geod, tol)
+    if ok:
+        return []
+    return [
+        _mismatch(
+            "CONSERVATION_OR_AREA_VIOLATION",
+            "dimension",
+            f"平面面积 {_fmt(planar)} 与椭球面积 {_fmt(geod)} 偏差 {_pct(rel)} > {_pct(tol)}（投影面积畸变）",
+            claimed=planar,
+            measured=geod,
+        )
+    ]
+
+
+def _mixed_unit_inversion(spec, facts, claim) -> list[Finding]:
+    """``conservation.mixed_unit_inversion``：逐行政区混合单位线性反演（V-B2）。"""
+    from .invariants import solve_mixed_unit_inversion
+
+    per_entity = spec.get("per_entity_batch_raw")
+    if per_entity is None and spec.get("per_entity_path") is not None:
+        per_entity = _fact(facts, spec.get("per_entity_path"), "per_entity_path")
+    ref_areas = spec.get("per_entity_ref_area_m2")
+    if ref_areas is None and spec.get("ref_areas_path") is not None:
+        ref_areas = _fact(facts, spec.get("ref_areas_path"), "ref_areas_path")
+    if not isinstance(per_entity, Mapping) or not isinstance(ref_areas, Mapping):
+        raise AssertionSkipped("缺少逐实体分批次数值或参照面积")
+    tol = _rel(spec, 0.02)
+    inv = solve_mixed_unit_inversion(per_entity, ref_areas, rel_tol=tol)
+    if not inv.get("solved"):
+        raise AssertionSkipped("混合单位反演未收敛到有效解")
+    if not inv.get("mixed_units"):
+        return []
+    output_total_m2 = spec.get("output_total_m2")
+    if output_total_m2 is not None:
+        ok, rel = _closeness(float(output_total_m2), float(inv["expected_total_m2"]), tol)
+        if ok:
+            return []
+        return [
+            _mismatch(
+                "CONSERVATION_OR_AREA_VIOLATION",
+                "conservation",
+                f"混合单位线性反演最优解={inv['best_assignment']}（预期合计 {inv['expected_total_m2']/1e6:,.2f} km²），"
+                f"产出 {float(output_total_m2)/1e6:,.2f} km² 偏差 {_pct(rel)}",
+                claimed=float(output_total_m2) / 1e6,
+                measured=float(inv["expected_total_m2"]) / 1e6,
+            )
+        ]
+    return [
+        _mismatch(
+            "CONSERVATION_OR_AREA_VIOLATION",
+            "conservation",
+            f"检测到混合单位台账：{inv['best_assignment']}（中位残差 {_pct(inv['best_median_err'])} vs 单一单位 {_pct(inv['single_best_err'])}）",
+            claimed=inv["single_best_unit"],
+            measured=inv["best_assignment"],
+        )
+    ]
+
+
+def _transition_matrix(spec, facts, claim) -> list[Finding]:
+    """``conservation.transition_matrix``：转移矩阵行/列边际与期初/期末面积守恒（容差 0.5%）。"""
+    matrix = spec.get("matrix")
+    if matrix is None and spec.get("matrix_path") is not None:
+        matrix = _fact(facts, spec.get("matrix_path"), "matrix_path")
+    t1 = spec.get("t1_areas")
+    t2 = spec.get("t2_areas")
+    if not isinstance(matrix, Mapping) or (not isinstance(t1, Mapping) and not isinstance(t2, Mapping)):
+        raise AssertionSkipped("缺少转移矩阵或期初/期末边际面积")
+    tol = _rel(spec, 0.005)
+    issues: list[str] = []
+    if isinstance(t1, Mapping):
+        for rkey, expected in t1.items():
+            row = matrix.get(rkey)
+            if not isinstance(row, Mapping):
+                continue
+            rsum = sum(float(v) for v in row.values())
+            ok, rel = _closeness(rsum, float(expected), tol)
+            if not ok:
+                issues.append(f"期初类 {rkey} 行和 {_fmt(rsum)} ≠ {_fmt(expected)}（差 {_pct(rel)}）")
+    if isinstance(t2, Mapping):
+        for ckey, expected in t2.items():
+            csum = sum(float(row.get(ckey, 0.0)) for row in matrix.values() if isinstance(row, Mapping))
+            ok, rel = _closeness(csum, float(expected), tol)
+            if not ok:
+                issues.append(f"期末类 {ckey} 列和 {_fmt(csum)} ≠ {_fmt(expected)}（差 {_pct(rel)}）")
+    if not issues:
+        return []
+    return [
+        _mismatch(
+            "CONSERVATION_OR_AREA_VIOLATION",
+            "conservation",
+            "转移矩阵边际不守恒：" + "；".join(issues[:4]),
+        )
+    ]
+
+
+def _raster_categorical_integrity(spec, facts, claim) -> list[Finding]:
+    """``raster.categorical_integrity``：分类栅格产出值域必须是输入值域的子集。"""
+    in_vals = spec.get("input_values")
+    if in_vals is None and spec.get("input_path") is not None:
+        in_vals = _fact(facts, spec.get("input_path"), "input_path")
+    out_vals = spec.get("output_values")
+    if out_vals is None and spec.get("output_path") is not None:
+        out_vals = _fact(facts, spec.get("output_path"), "output_path")
+    if not isinstance(in_vals, (list, tuple, set)) or not isinstance(out_vals, (list, tuple, set)):
+        raise AssertionSkipped("缺少分类栅格输入/输出唯一值集合")
+    in_set = {round(float(v), 6) for v in in_vals}
+    out_set = {round(float(v), 6) for v in out_vals}
+    extra = sorted(out_set - in_set)
+    if not extra:
+        return []
+    return [
+        _mismatch(
+            "CATEGORICAL_VALUE_CORRUPTION",
+            "dimension",
+            f"分类栅格输出出现输入不存在的新编码 {extra[:10]}（疑似双线性/三次插值污染）",
+            claimed=sorted(out_set)[:20],
+            measured=sorted(in_set)[:20],
+        )
+    ]
+
+
+def _raster_grid_alignment(spec, facts, claim) -> list[Finding]:
+    """``raster.grid_alignment``：两栅格原点相对像元尺寸偏移 <= 0.05 像元。"""
+    orig_a = spec.get("origin_a") or _fact(facts, spec.get("origin_a_path"), "origin_a_path")
+    orig_b = spec.get("origin_b") or _fact(facts, spec.get("origin_b_path"), "origin_b_path")
+    cell = spec.get("cell_size") or _fact(facts, spec.get("cell_size_path"), "cell_size_path")
+    if not (isinstance(orig_a, (list, tuple)) and isinstance(orig_b, (list, tuple)) and len(orig_a) >= 2 and len(orig_b) >= 2):
+        raise AssertionSkipped("缺少栅格原点坐标")
+    dx, dy = (float(cell[0]), float(cell[1])) if isinstance(cell, (list, tuple)) else (float(cell), float(cell))
+    if dx <= 0 or dy <= 0:
+        raise AssertionSkipped("像元尺寸非法")
+    tol = float(spec.get("max_pixel_offset", 0.05) or 0.05)
+    rx = abs((float(orig_b[0]) - float(orig_a[0])) / dx) % 1.0
+    ry = abs((float(orig_b[1]) - float(orig_a[1])) / dy) % 1.0
+    ox, oy = min(rx, 1.0 - rx), min(ry, 1.0 - ry)
+    if ox <= tol and oy <= tol:
+        return []
+    return [
+        _mismatch(
+            "CONSERVATION_OR_AREA_VIOLATION",
+            "topology",
+            f"两栅格格网原点错位（x={ox:.3f} 像元, y={oy:.3f} 像元 > {tol} 像元），叠加前请设 snapRaster 对齐",
+            claimed=[ox, oy],
+            measured=[0.0, 0.0],
+        )
+    ]
+
+
+def _provenance_decision_matches_execution(spec, facts, claim) -> list[Finding]:
+    """``provenance.decision_matches_execution``：decisions.json 声明必须与实算血缘一致。"""
+    declared = spec.get("declared")
+    executed = spec.get("executed")
+    if declared is None and spec.get("declared_path") is not None:
+        declared = _fact(facts, spec.get("declared_path"), "declared_path")
+    if executed is None and spec.get("executed_path") is not None:
+        executed = _fact(facts, spec.get("executed_path"), "executed_path")
+    if declared is None or executed is None:
+        raise AssertionSkipped("缺少决策声明或实算血缘值")
+    if str(declared).strip().upper() == str(executed).strip().upper():
+        return []
+    return [
+        _mismatch(
+            "PROVENANCE_DECISION_CONFLICT",
+            "conservation",
+            f"决策声明 `{declared}` 与实算血缘 `{executed}` 冲突",
+            claimed=declared,
+            measured=executed,
+        )
+    ]
+
+
 #: 断言清单（顺序即 prompt 里的展示顺序）。新增断言只在这里注册。
 ASSERTIONS: dict[str, Assertion] = {
     item.name: item
@@ -1616,6 +2179,56 @@ ASSERTIONS: dict[str, Assertion] = {
             'metric="area_km2", count_path=[...], cell_size_path=[...], unit="km2"',
             _raster_cell_area,
         ),
+        Assertion(
+            "dimension.unit_feasibility",
+            "dimension",
+            "对每个分组（batch）枚举候选面积单位（m²/亩/公顷/km²），要求「合计×单位÷参照面积 ∈ (0,1]」；"
+            "若单一单位解释导致跨期 ≥10× 剧变，判「单位随批次切换」",
+            'batch_path=[...], reference_path=[...], output_path=[...], output_unit="km2", shift_threshold=10.0, rel_tol=0.02',
+            _unit_feasibility,
+        ),
+        Assertion(
+            "geodesic.planar_vs_ellipsoid",
+            "dimension",
+            "投影面层平面面积与 GRS80 椭球真面积相对差不得超过 1.5%（拦截 3857/跨带畸变）",
+            'planar_path=[...], geodesic_path=[...], rel_tol=0.015',
+            _geodesic_planar_vs_ellipsoid,
+        ),
+        Assertion(
+            "conservation.mixed_unit_inversion",
+            "conservation",
+            "逐行政区混合单位线性反演（Σ_b u_b V_{i,b} ≈ A_i），捕获跨批次亩/公顷混填",
+            'per_entity_batch_raw={...}, per_entity_ref_area_m2={...}, output_total_m2=..., rel_tol=0.02',
+            _mixed_unit_inversion,
+        ),
+        Assertion(
+            "conservation.transition_matrix",
+            "conservation",
+            "土地利用转移矩阵行合计=期初面积、列合计=期末面积（容差 0.5%）",
+            'matrix={...}, t1_areas={...}, t2_areas={...}, rel_tol=0.005',
+            _transition_matrix,
+        ),
+        Assertion(
+            "raster.categorical_integrity",
+            "dimension",
+            "分类栅格重投影/重采样后不得出现输入中不存在的插值新编码",
+            'input_values=[...], output_values=[...]',
+            _raster_categorical_integrity,
+        ),
+        Assertion(
+            "raster.grid_alignment",
+            "topology",
+            "两期/多源栅格叠加前格网原点偏移不得超过 0.05 像元",
+            'origin_a=[x,y], origin_b=[x,y], cell_size=30.0, max_pixel_offset=0.05',
+            _raster_grid_alignment,
+        ),
+        Assertion(
+            "provenance.decision_matches_execution",
+            "conservation",
+            "decisions.json 的 CRS/重采样/换算声明必须与实算血缘一致，禁止 C 类决算分裂",
+            'declared="EPSG:4547", executed="EPSG:4547"',
+            _provenance_decision_matches_execution,
+        ),
     ]
 }
 
@@ -1686,6 +2299,8 @@ __all__ = [
     "ASSERTIONS",
     "Assertion",
     "AssertionSkipped",
+    "CANDIDATE_AREA_UNITS",
     "assertion_catalog",
+    "evaluate_unit_feasibility",
     "run_assertions",
 ]

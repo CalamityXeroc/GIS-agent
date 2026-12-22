@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 try:
     import typer
@@ -63,6 +64,26 @@ console = _make_console()
 
 
 
+@contextmanager
+def _profile_env(profile: Optional[str]) -> Iterator[None]:
+    """在 ``build_engine`` 期间临时设置 ``GIS_AGENT_PROFILE``，结束后恢复原值。
+
+    ``profile`` 为空时不触碰环境变量（保持原有 config/default 解析行为）。
+    """
+    if not profile:
+        yield
+        return
+    previous = os.environ.get("GIS_AGENT_PROFILE")
+    os.environ["GIS_AGENT_PROFILE"] = str(profile)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("GIS_AGENT_PROFILE", None)
+        else:
+            os.environ["GIS_AGENT_PROFILE"] = previous
+
+
 @app.command()
 def chat(
     message: str = typer.Argument(None, help="首条任务（可省略，进入后再输入）"),
@@ -76,6 +97,9 @@ def chat(
     continue_last: bool = typer.Option(False, "--continue/--no-continue", help="接续上一次会话"),
     resume: str = typer.Option("", "--resume", help="接续指定会话 id"),
     no_web: bool = typer.Option(False, "--no-web", help="不自动启动 Web 控制台（等价 GIS_NO_WEB=1）"),
+    profile: Optional[str] = typer.Option(
+        None, "--profile", help="算力档位：standard / verified_single / high_assurance（默认 standard）"
+    ),
 ):
     """交互式对话（新引擎）：工具动作/结果实时呈现，运行中可纠偏，Esc 中断。"""
     from .interactive import InteractiveChat
@@ -93,7 +117,9 @@ def chat(
         resume_id=resume,
         continue_last=continue_last,
     )
-    raise typer.Exit(code=chat_session.run(message or ""))
+    with _profile_env(profile):
+        code = chat_session.run(message or "")
+    raise typer.Exit(code=code)
 
 
 
@@ -429,6 +455,7 @@ def _run_engine_task(
     no_color: bool = False,
     color: bool = False,
     yes: bool = False,
+    profile: Optional[str] = None,
 ) -> int:
     """Run one task with the new observe-decide-act engine.
 
@@ -472,14 +499,15 @@ def _run_engine_task(
     interactive_ok = can_ask()
     with ui_console.status("[gis.dim]启动引擎（加载数据目录/内核）…[/]"):
         try:
-            bundle = build_engine(
-                workspace=ws,
-                config_path=config,
-                refresh_catalog=refresh_catalog,
-                on_event=_on_event,
-                # 计划卡闸门：TTY 且没加 --yes 才真的停下来等人（其余只打印）
-                plan_gate=PlanGate(interactive=interactive_ok and not yes),
-            )
+            with _profile_env(profile):
+                bundle = build_engine(
+                    workspace=ws,
+                    config_path=config,
+                    refresh_catalog=refresh_catalog,
+                    on_event=_on_event,
+                    # 计划卡闸门：TTY 且没加 --yes 才真的停下来等人（其余只打印）
+                    plan_gate=PlanGate(interactive=interactive_ok and not yes),
+                )
         except Exception as exc:
             ui_console.print(Panel.fit(str(exc), title="引擎启动失败", border_style="red"))
             return 1
@@ -575,11 +603,16 @@ def loop(
     theme: str = typer.Option("system", "--theme", help="配色：system（跟随终端）/ dark / light"),
     no_color: bool = typer.Option(False, "--no-color", help="关闭颜色（老终端或重定向到文件时用）"),
     yes: bool = typer.Option(False, "--yes", "-y", help="不等计划确认，直接开始（CI / 脚本用；计划卡照常打印）"),
+    profile: Optional[str] = typer.Option(
+        None, "--profile", help="算力档位：standard / verified_single / high_assurance（默认 standard）"
+    ),
 ):
     """使用新引擎（观察-决策-执行循环 + 代码自修复）执行 GIS 任务。"""
     _startup_envcheck(workspace)
     raise typer.Exit(
-        code=_run_engine_task(task, workspace, config, refresh_catalog, max_turns, theme, no_color, yes=yes)
+        code=_run_engine_task(
+            task, workspace, config, refresh_catalog, max_turns, theme, no_color, yes=yes, profile=profile
+        )
     )
 
 

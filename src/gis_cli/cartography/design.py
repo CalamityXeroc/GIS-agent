@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import logging
 import math
-from typing import Any
+from typing import Any, Sequence
 
 from . import facts as facts_mod
 from .profiles import DEFAULT_PROFILE_NAME, load_profile
@@ -76,6 +76,17 @@ def normalize_intent(intent: dict[str, Any] | None) -> dict[str, Any]:
             "category_order": list(data.get("category_order") or []),
             "overrides": dict(data.get("overrides") or {}),
             "note": str(data.get("note", "") or "").strip(),
+            "series_id": str(data.get("series_id", "") or "").strip(),
+            "data_nature": str(data.get("data_nature", "") or "").strip(),
+            "diverging_center": data.get("diverging_center", None),
+            "legend_precision": data.get("legend_precision", None),
+            "graticule": data.get("graticule", None),
+            "inset": data.get("inset", None),
+            "publication": bool(data.get("publication", False)),
+            "approval_number": str(data.get("approval_number", "") or "").strip(),
+            "label_field": str(data.get("label_field", "") or "").strip(),
+            "labels_top_k": data.get("labels_top_k", None),
+            "labels_repel": data.get("labels_repel", None),
         }
     )
     return normalized
@@ -167,8 +178,8 @@ def design_layout(
     hints = dict(hints or {})
     decisions: list[dict[str, Any]] = []
 
-    renderer = _plan_renderer(facts, intent, profile, decisions)
-    title_text = intent.get("title") or _compose_title(intent, facts, renderer)
+    renderer = _plan_renderer(facts, intent, profile, decisions, hints=hints)
+    title_text = str(hints.get("title_text") or intent.get("title") or _compose_title(intent, facts, renderer))
     page = _choose_page(facts, intent, profile, renderer, title_text, decisions, hints)
     extent = facts.get("extent") or {}
     occupancy = facts.get("corner_usage") or {}
@@ -187,7 +198,14 @@ def design_layout(
     if hints.get("scale_bar_element_width_mm"):
         scale_bar["element_width_mm"] = float(hints["scale_bar_element_width_mm"])
     north_arrow = _plan_north_arrow(geometry, facts, profile, intent, decisions, hints)
-    labels = _plan_labels(facts, profile, decisions)
+    labels = _plan_labels(facts, profile, decisions, intent=intent, hints=hints)
+    primary_crs = ((facts.get("primary") or {}).get("crs") or {})
+    graticule_wanted = intent.get("graticule")
+    if hints.get("graticule") is not None:
+        graticule_wanted = bool(hints.get("graticule"))
+    if graticule_wanted is None:
+        graticule_wanted = abs(float(north_arrow.get("convergence_deg") or 0.0)) > 1.5
+    inset_cfg = hints.get("inset") or intent.get("inset") or None
 
     spec: dict[str, Any] = {
         "profile": profile.get("name", DEFAULT_PROFILE_NAME),
@@ -205,8 +223,16 @@ def design_layout(
         # 叠加层元素（迁移图的箭头/年份标注）：数据坐标，渲染后按实测地图框范围换算像素
         "overlay": dict(intent.get("overlay") or {}),
         "extent": {"padding": float(profile.get("extent_padding", 0.08)), "data": extent},
-        "dpi": int(profile.get("dpi", 250)),
+        "dpi": int(hints.get("dpi") or intent.get("dpi") or profile.get("dpi", 250)),
         "title_style": str(intent.get("title_style") or "overlay"),
+        "crs": dict(primary_crs),
+        "crs_epsg": primary_crs.get("wkid") or primary_crs.get("epsg"),
+        "series_id": str(hints.get("series_id") or intent.get("series_id") or ""),
+        "graticule": {"enabled": bool(graticule_wanted)},
+        "graticule_present": bool(graticule_wanted),
+        "inset": dict(inset_cfg) if isinstance(inset_cfg, dict) else inset_cfg,
+        "publication": bool(intent.get("publication", False)),
+        "approval_number": str(intent.get("approval_number") or ""),
         "decisions": decisions,
     }
     spec["design_note"] = _design_note(spec)
@@ -444,7 +470,10 @@ def _plan_renderer(
     intent: dict[str, Any],
     profile: dict[str, Any],
     decisions: list[dict[str, Any]],
+    *,
+    hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    hints = dict(hints or {})
     layers = [l for l in (facts.get("layers") or []) if l.get("exists")]
     explicit = str(intent.get("mode") or "").strip()
     facts_mode = str(facts.get("render_mode") or "").strip()
@@ -460,16 +489,35 @@ def _plan_renderer(
                 break
 
     continuous = bool(profile_stats.get("max") is not None and not profile_stats.get("values_top"))
-    class_count = 5
+    class_count = int(hints.get("class_count") or 5)
     method = "DefinedInterval"
     interval = None
+    diverging_center = hints.get("diverging_center")
+    if diverging_center is None:
+        diverging_center = intent.get("diverging_center")
     if continuous:
         skew = float(profile_stats.get("skew") or 0.0)
         highest = float(profile_stats.get("max") or 0.0)
         lowest = float(profile_stats.get("min") or 0.0)
-        want_method = str(intent.get("classification") or "").strip().lower()
-        if want_method in ("quantile", "natural", "interval"):
-            method = {"quantile": "Quantile", "natural": "NaturalBreaks", "interval": "DefinedInterval"}[want_method]
+        want_method = str(hints.get("classification_method") or intent.get("classification") or "").strip().lower()
+        method_aliases = {
+            "quantile": "Quantile",
+            "natural": "NaturalBreaks",
+            "naturalbreaks": "NaturalBreaks",
+            "fisher_jenks": "FisherJenks",
+            "fisherjenks": "FisherJenks",
+            "jenks": "FisherJenks",
+            "head_tail": "HeadTailBreaks",
+            "headtail": "HeadTailBreaks",
+            "head_tail_breaks": "HeadTailBreaks",
+            "diverging": "DivergingZeroCentered",
+            "diverging_zero_centered": "DivergingZeroCentered",
+            "interval": "DefinedInterval",
+        }
+        if want_method in method_aliases:
+            method = method_aliases[want_method]
+        elif diverging_center is not None and lowest < float(diverging_center) < highest:
+            method = "DivergingZeroCentered"
         elif skew > 0.45:
             method = "Quantile"
         if method == "DefinedInterval":
@@ -480,8 +528,14 @@ def _plan_renderer(
                 class_count = max(2, min(9, int(round(span / interval)) or class_count))
         decisions.append({
             "key": "classification",
-            "value": {"DefinedInterval": "等间距（整数分界）", "Quantile": "分位数",
-                      "NaturalBreaks": "自然断点"}.get(method, method),
+            "value": {
+                "DefinedInterval": "等间距（整数分界）",
+                "Quantile": "分位数",
+                "NaturalBreaks": "自然断点",
+                "FisherJenks": "Fisher-Jenks 最优自然断点",
+                "HeadTailBreaks": "Head-Tail Breaks 重尾分级",
+                "DivergingZeroCentered": "零点居中发散分级",
+            }.get(method, method),
             "why": (f"数据偏斜 {skew:.2f}；等间距分界值取整数（间隔 {interval:g}），图例数值更规范"
                     if method == "DefinedInterval" else f"数据偏斜 {skew:.2f}"),
             "source": "rule",
@@ -502,13 +556,17 @@ def _plan_renderer(
         class_count = min(8, max(2, int(profile_stats.get("unique_count") or 2)))
 
     theme_text = " ".join([intent.get("theme", ""), field, intent.get("note", "")])
-    ramp = intent.get("color_ramp") or _pick_ramp(theme_text, profile)
+    ramp = str(hints.get("color_ramp") or intent.get("color_ramp") or _pick_ramp(theme_text, profile))
+    if method == "DivergingZeroCentered" and not intent.get("color_ramp") and not hints.get("color_ramp"):
+        ramp = "RdBu"
     colors = profile.get("colors", {}) if profile else {}
     palette = list(colors.get("categorical") or [])
     category_colors = intent.get("category_colors") or _auto_category_colors(profile_stats, palette)
     # 显式分级（统一图例）：多期/多图要能直接对比，必须用同一组分级上界。
     # DefinedInterval 每张图从各自最小值起算，做不到跨图统一。
-    explicit_bounds = _parse_class_bounds(intent.get("class_bounds") or intent.get("explicit_bounds"))
+    explicit_bounds = _parse_class_bounds(
+        hints.get("colorbar_bounds") or intent.get("class_bounds") or intent.get("explicit_bounds")
+    )
     if explicit_bounds:
         # 语义：给定的是**分级边界**（n 个边界 → n-1 级）。这样 "0,50,100" 读起来自然，
         # 也避免出现“首级区间倒置”（若把边界当上界，第一级会变成 数据最小值–第一个边界 ✗）。
@@ -530,18 +588,33 @@ def _plan_renderer(
     elif resolved_mode == "raster_stretch":
         labels_mode = "range"
 
+    data_nature = str(intent.get("data_nature") or "").strip().upper()
+    if not data_nature:
+        if resolved_mode == "unique":
+            data_nature = "CATEGORICAL"
+        elif method == "DivergingZeroCentered" or diverging_center is not None:
+            data_nature = "DIVERGING"
+        else:
+            data_nature = "CONTINUOUS"
+
     if resolved_mode == "graduated" and ramp:
         decisions.append({"key": "color_ramp", "value": ramp,
                           "why": f"按主题关键词选择连续色带（主题：{theme_text.strip() or '未指定'}）", "source": "rule"})
-    return {
+    renderer_out: dict[str, Any] = {
         "mode": resolved_mode,
         "field": field,
         "continuous": continuous,
+        "data_nature": data_nature,
         "class_count": class_count,
         "classification_method": method,
         "interval_size": interval,
         "explicit_bounds": explicit_bounds,
         "color_ramp": ramp,
+        "cmap_name": ramp,
+        "cmap_type": (
+            "qualitative" if data_nature == "CATEGORICAL"
+            else ("diverging" if data_nature == "DIVERGING" else "continuous")
+        ),
         "category_colors": category_colors,
         "category_names": intent.get("category_names") or "",
         "category_order": list(intent.get("category_order") or []),
@@ -549,7 +622,15 @@ def _plan_renderer(
         "nodata_color": colors.get("nodata_color", "#E8E8E8"),
         "field_stats": profile_stats,
         "layer_paths": [l.get("path") for l in layers],
+        "series_id": str(hints.get("series_id") or intent.get("series_id") or ""),
     }
+    if diverging_center is not None:
+        renderer_out["norm_vcenter"] = float(diverging_center)
+    elif method == "DivergingZeroCentered":
+        renderer_out["norm_vcenter"] = 0.0
+    if explicit_bounds:
+        renderer_out["applied_bounds"] = list(explicit_bounds)
+    return renderer_out
 
 
 def _parse_class_bounds(raw: Any) -> list[float]:
@@ -750,29 +831,46 @@ def _plan_legend(
             "source": "rule",
         })
         corner = preferred
-    outside = bool(hints.get("legend_outside")) or (
+    move_target = str(hints.get("legend_move") or "").strip().lower()
+    outside = bool(hints.get("legend_outside")) or move_target.startswith("outside") or (
         bool(cfg.get("allow_outside", True)) and _legend_outside_recommended(facts, profile, (width, height))
     )
+    outside_side = "right"
+    if move_target == "outside_bottom":
+        outside_side = "bottom"
+    elif move_target == "outside_left":
+        outside_side = "left"
+    elif move_target == "outside_top":
+        outside_side = "top"
+    elif move_target in facts_mod.CORNER_KEYS:
+        corner = move_target
+        outside = False
     if outside:
-        decisions.append({"key": "legend_position", "value": "图框外右侧",
-                          "why": "数据在四角/中心都很满（满覆盖），图例压上去会遮住内容；移到图框外保证地图主体完整",
+        decisions.append({"key": "legend_position", "value": f"图框外({outside_side})",
+                          "why": "数据在四角/中心都很满（满覆盖）或 patch 指定外置，图例移到图框外保证地图主体完整",
                           "source": "rule"})
     else:
         decisions.append({"key": "legend_position", "value": corner,
                           "why": f"按九宫格占用度选择最空的角（{corner} 占用 {occupancy.get(corner, 0):.2f}）",
                           "source": "rule"})
     decisions.append({"key": "legend_needed", "value": "是" if needed else "否", "why": reason, "source": "rule"})
+    legend_font_pt = float(hints.get("legend_font_pt") or hints.get("font_min_pt") or cfg.get("font_pt", 9.0))
+    precision = hints.get("legend_precision")
+    if precision is None:
+        precision = intent.get("legend_precision")
     return {
         "needed": bool(needed),
         "title": title,
-        "font_pt": float(cfg.get("font_pt", 9.0)),
+        "font_pt": max(6.0, legend_font_pt),
         "title_pt": float(cfg.get("title_pt", 11.0)),
         "border": bool(cfg.get("border", False)),
         "show_layer_name": bool(cfg.get("show_layer_name", False)),
         "width_mm": width,
         "height_mm": height,
-        "corner": corner if not outside else "outside",
+        "corner": corner if not outside else f"outside_{outside_side}" if outside_side != "right" else "outside",
         "outside": outside,
+        "outside_side": outside_side if outside else "",
+        "precision": int(precision) if precision is not None else 2,
         "swatch_mm": list(cfg.get("swatch_mm", [7.0, 5.0])),
     }
 
@@ -808,14 +906,36 @@ def _solve_geometry(
     legend_box: dict[str, float] = {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": bool(legend.get("needed"))}
     map_box = dict(content)
     if legend.get("needed") and legend.get("outside"):
-        col_w = float(legend["width_mm"]) + 4.0
-        map_box["w"] = max(40.0, content["w"] - col_w)
-        legend_box.update({
-            "x": map_box["x"] + map_box["w"] + 4.0,
-            "y": content["y"] + max(0.0, (content["h"] - float(legend["height_mm"])) / 2.0),
-            "w": float(legend["width_mm"]),
-            "h": float(legend["height_mm"]),
-        })
+        outside_side = str(legend.get("outside_side") or "right").lower()
+        if outside_side == "bottom":
+            band_h = min(max(18.0, float(legend["height_mm"]) * 0.55), content["h"] * 0.25)
+            map_box["y"] = content["y"] + band_h + 3.0
+            map_box["h"] = max(40.0, content["h"] - band_h - 3.0)
+            legend_box.update({
+                "x": content["x"] + 2.0,
+                "y": content["y"] + 1.0,
+                "w": max(40.0, content["w"] - 4.0),
+                "h": band_h,
+            })
+        elif outside_side == "left":
+            col_w = float(legend["width_mm"]) + 4.0
+            map_box["x"] = content["x"] + col_w
+            map_box["w"] = max(40.0, content["w"] - col_w)
+            legend_box.update({
+                "x": content["x"],
+                "y": content["y"] + max(0.0, (content["h"] - float(legend["height_mm"])) / 2.0),
+                "w": float(legend["width_mm"]),
+                "h": float(legend["height_mm"]),
+            })
+        else:
+            col_w = float(legend["width_mm"]) + 4.0
+            map_box["w"] = max(40.0, content["w"] - col_w)
+            legend_box.update({
+                "x": map_box["x"] + map_box["w"] + 4.0,
+                "y": content["y"] + max(0.0, (content["h"] - float(legend["height_mm"])) / 2.0),
+                "w": float(legend["width_mm"]),
+                "h": float(legend["height_mm"]),
+            })
     elif legend.get("needed"):
         corner = str(legend.get("corner") or "bottom_right")
         # 图例必须完全落在图框**内部**，且与图框线留出安全边距（用户反馈：不能压图框）
@@ -866,10 +986,11 @@ def _plan_scale_bar(
     crs = ((facts or {}).get("primary") or {}).get("crs") or {}
     if facts and crs and not crs.get("is_projected"):
         # 制图惯例：未投影（度）的地图上放米制比例尺是错误信息，宁可不放
+        scale_mode = str(hints.get("scalebar_mode") or "graticule_interval")
         decisions.append({"key": "scale_bar", "value": "省略",
                           "why": "数据为地理坐标系（度），米制比例尺无意义；如需比例尺请先投影到投影坐标系",
                           "source": "rule"})
-        return {"visible": False, "style_keywords": [], "divisions": 0, "subdivisions": 0,
+        return {"visible": False, "mode": scale_mode, "style_keywords": [], "divisions": 0, "subdivisions": 0,
                 "units": "METERS", "unit_label": "", "length_m": 0.0, "division_m": 0.0,
                 "bar_mm": 0.0, "map_scale": 0.0, "font_pt": float(cfg.get("font_pt", 8.0))}
     frame = geometry["map_frame"]
@@ -922,9 +1043,18 @@ def _plan_north_arrow(
         return {"needed": False, "style_keywords": [], "size_mm": 0.0}
     crs = (facts.get("primary") or {}).get("crs") or {}
     projected = bool(crs.get("is_projected"))
+    extent = facts.get("extent") or {}
+    convergence = 0.0
+    if projected and extent.get("width") and extent.get("height"):
+        cx = (float(extent.get("xmin", 0.0)) + float(extent.get("xmax", 0.0))) / 2.0
+        cy = (float(extent.get("ymin", 0.0)) + float(extent.get("ymax", 0.0))) / 2.0
+        crs_ref = crs.get("proj4") or crs.get("wkt") or crs.get("wkid") or crs.get("epsg")
+        if crs_ref:
+            convergence = compute_meridian_convergence(crs_ref, center_xy=(cx, cy))
+    angle_deg = float(hints.get("north_arrow_angle_deg")) if hints.get("north_arrow_angle_deg") is not None else convergence
     decisions.append({
         "key": "north_arrow",
-        "value": "是" if needed != "false" else "否",
+        "value": f"是（收敛角 {convergence:+.2f}°）" if (needed != "false" and abs(convergence) > 0.1) else ("是" if needed != "false" else "否"),
         "why": ("无经纬网/方里网标注时按惯例保留指北针；区域全图用八芒罗盘玫瑰"
                 if projected else "未检出投影坐标系，方向参考意义有限，仍保留指北针"),
         "source": "rule",
@@ -934,21 +1064,44 @@ def _plan_north_arrow(
         "style_keywords": list(hints.get("north_arrow_keywords") or cfg.get("style_keywords") or []),
         "simple_keywords": list(cfg.get("simple_keywords") or []),
         "size_mm": float(geometry["north_arrow_box"]["w"]),
+        "convergence_deg": round(float(convergence), 4),
+        "angle_deg": round(float(angle_deg), 4),
     }
 
 
 def _plan_labels(
-    facts: dict[str, Any], profile: dict[str, Any], decisions: list[dict[str, Any]]
+    facts: dict[str, Any],
+    profile: dict[str, Any],
+    decisions: list[dict[str, Any]],
+    *,
+    intent: dict[str, Any] | None = None,
+    hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg = profile.get("labels", {})
+    intent = intent or {}
+    hints = hints or {}
     primary = facts.get("primary") or {}
     count = int(primary.get("feature_count") or 0)
     threshold = int(cfg.get("enable_below_features", 80))
+    top_k_raw = hints.get("labels_top_k") if hints.get("labels_top_k") is not None else intent.get("labels_top_k")
+    top_k = int(top_k_raw) if top_k_raw is not None else None
+    repel = hints.get("labels_repel") if hints.get("labels_repel") is not None else intent.get("labels_repel")
+    if repel is None:
+        repel = True
     enabled = bool(count and count <= threshold)
-    if not enabled and count:
+    if top_k is not None and top_k > 0:
+        enabled = True
+    elif not enabled and count:
         decisions.append({"key": "labels", "value": "关闭",
                           "why": f"要素数 {count} 超过阈值 {threshold}，逐个标注会糊成一片", "source": "rule"})
-    return {"enabled": enabled, "field": ""}
+    return {
+        "enabled": enabled,
+        "field": str(hints.get("label_field") or intent.get("label_field") or ""),
+        "top_k": top_k,
+        "repel": bool(repel),
+        "font_pt": float(hints.get("font_min_pt") or profile.get("min_font_pt", 7.0)),
+        "multipart_largest_only": True,
+    }
 
 
 def _design_note(spec: dict[str, Any]) -> str:
@@ -1075,6 +1228,413 @@ def empty_facts() -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------- 模块 D 制图科学规则
+
+def _finite_1d(values: Any):
+    import numpy as np
+
+    arr = np.asarray(values, dtype=float).ravel()
+    arr = arr[np.isfinite(arr)]
+    return arr
+
+
+def classify_fisher_jenks(values: Any, k: int = 5) -> list[float]:
+    """纯 NumPy 精确 Fisher-Jenks 一维最优自然断点分级，返回长度 ``k+1`` 升序边界。"""
+    import numpy as np
+
+    arr = np.sort(_finite_1d(values))
+    if arr.size == 0:
+        return [0.0, 1.0]
+    vmin, vmax = float(arr[0]), float(arr[-1])
+    if vmin == vmax:
+        return [vmin, vmax]
+    unique = np.unique(arr)
+    k = max(2, min(int(k), int(unique.size)))
+    if k >= unique.size:
+        return [float(x) for x in unique]
+
+    # 对超大数据（>1200）做等分位有序抽样，保证 O(k * n^2) < 50ms
+    if arr.size > 1200:
+        idx = np.linspace(0, arr.size - 1, 800, dtype=int)
+        sample = arr[idx]
+    else:
+        sample = arr
+
+    n = int(sample.size)
+    # 前缀和加速区间方差 O(1) 查询
+    prefix = np.concatenate([[0.0], np.cumsum(sample)])
+    prefix2 = np.concatenate([[0.0], np.cumsum(sample * sample)])
+
+    def _sse(start: int, end: int) -> float:
+        cnt = end - start
+        if cnt <= 1:
+            return 0.0
+        s1 = prefix[end] - prefix[start]
+        s2 = prefix2[end] - prefix2[start]
+        return float(max(0.0, s2 - (s1 * s1) / cnt))
+
+    inf = float("inf")
+    dp = np.full((k + 1, n + 1), inf, dtype=float)
+    split = np.zeros((k + 1, n + 1), dtype=int)
+    dp[0, 0] = 0.0
+    for i in range(1, n + 1):
+        dp[1, i] = _sse(0, i)
+        split[1, i] = 0
+
+    for c in range(2, k + 1):
+        for i in range(c, n + 1):
+            # 向量化遍历切点 j in [c-1, i-1]
+            js = np.arange(c - 1, i)
+            cnt = (i - js).astype(float)
+            s1 = prefix[i] - prefix[js]
+            s2 = prefix2[i] - prefix2[js]
+            seg_sse = np.maximum(0.0, s2 - (s1 * s1) / cnt)
+            costs = dp[c - 1, js] + seg_sse
+            best_pos = int(np.argmin(costs))
+            dp[c, i] = float(costs[best_pos])
+            split[c, i] = int(js[best_pos])
+
+    breaks = [vmax]
+    cur = n
+    for c in range(k, 1, -1):
+        cut = int(split[c, cur])
+        if 0 < cut < n:
+            breaks.append(float(sample[cut - 1]))
+        cur = cut
+    breaks.append(vmin)
+    ordered = sorted(set(float(b) for b in breaks))
+    if len(ordered) < 2:
+        return [vmin, vmax]
+    return ordered
+
+
+def classify_head_tail(values: Any, max_classes: int = 7, head_ratio: float = 0.4) -> list[float]:
+    """Jiang (2013) Head/Tail Breaks：专为重尾幂律分布（核密度/人口密度）设计。"""
+    import numpy as np
+
+    arr = np.sort(_finite_1d(values))
+    if arr.size == 0:
+        return [0.0, 1.0]
+    vmin, vmax = float(arr[0]), float(arr[-1])
+    if vmin == vmax:
+        return [vmin, vmax]
+    breaks = [vmin]
+    head = arr
+    max_breaks = max(2, int(max_classes))
+    while len(breaks) < max_breaks and head.size >= 4:
+        mean_val = float(np.mean(head))
+        next_head = head[head > mean_val]
+        if next_head.size == 0 or next_head.size == head.size:
+            break
+        if mean_val > breaks[-1] + 1e-12:
+            breaks.append(round(mean_val, 6))
+        if (next_head.size / float(head.size)) > float(head_ratio):
+            break
+        head = next_head
+    if vmax > breaks[-1] + 1e-12:
+        breaks.append(vmax)
+    if len(breaks) < 3:
+        # 分布不够重尾时回退 Fisher-Jenks 保证至少 3 级层次
+        return classify_fisher_jenks(arr, k=min(max_classes, 5))
+    return sorted(set(float(b) for b in breaks))
+
+
+def classify_diverging_zero_centered(values: Any, k: int = 6) -> list[float]:
+    """零点居中发散分级：保证 ``0.0`` 严格落在边界数组正中索引（H5 硬约束）。"""
+    import numpy as np
+
+    arr = _finite_1d(values)
+    if arr.size == 0:
+        return [-1.0, 0.0, 1.0]
+    half = max(1, int(k) // 2)
+    neg = arr[arr < 0.0]
+    pos = arr[arr > 0.0]
+    neg_min = float(np.min(neg)) if neg.size else -float(max(abs(float(np.max(arr))), 1.0))
+    pos_max = float(np.max(pos)) if pos.size else float(max(abs(float(np.min(arr))), 1.0))
+
+    if neg.size >= half:
+        neg_qs = np.linspace(0.0, 1.0, half + 1)[:-1]
+        neg_edges = [float(np.quantile(neg, q)) for q in neg_qs]
+        neg_edges[0] = neg_min
+    else:
+        neg_edges = [float(x) for x in np.linspace(neg_min, 0.0, half + 1)[:-1]]
+
+    if pos.size >= half:
+        pos_qs = np.linspace(0.0, 1.0, half + 1)[1:]
+        pos_edges = [float(np.quantile(pos, q)) for q in pos_qs]
+        pos_edges[-1] = pos_max
+    else:
+        pos_edges = [float(x) for x in np.linspace(0.0, pos_max, half + 1)[1:]]
+
+    # 严格保序且防止端点重合
+    neg_clean = sorted(set(round(v, 6) for v in neg_edges if v < 0.0))
+    pos_clean = sorted(set(round(v, 6) for v in pos_edges if v > 0.0))
+    while len(neg_clean) < half:
+        neg_clean = [round(float(x), 6) for x in np.linspace(neg_min, 0.0, half + 1)[:-1]]
+        break
+    while len(pos_clean) < half:
+        pos_clean = [round(float(x), 6) for x in np.linspace(0.0, pos_max, half + 1)[1:]]
+        break
+    # 对齐两侧长度，确保 0.0 严格位于中心索引 len(bounds)//2
+    side_len = min(len(neg_clean), len(pos_clean))
+    if side_len < 1:
+        return [round(neg_min, 6), 0.0, round(pos_max, 6)]
+    return neg_clean[:side_len] + [0.0] + pos_clean[-side_len:]
+
+
+def _class_shares(arr: Any, bounds: Sequence[float]) -> list[float]:
+    import numpy as np
+
+    if arr.size == 0 or len(bounds) < 2:
+        return []
+    edges = np.asarray(bounds, dtype=float)
+    counts, _ = np.histogram(arr, bins=edges)
+    total = float(counts.sum()) or 1.0
+    return [round(float(c) / total, 4) for c in counts]
+
+
+def classify_values(
+    values: Any,
+    method: str = "auto",
+    k: int = 5,
+    *,
+    zero_centered: bool = False,
+    max_single_class_share: float = 0.70,
+) -> dict[str, Any]:
+    """智能分级器：在 Fisher-Jenks / Head-Tail / Diverging Zero-Centered / Quantile 间优选并防断层。"""
+    import numpy as np
+
+    arr = _finite_1d(values)
+    if arr.size == 0:
+        return {"method": "empty", "bounds": [0.0, 1.0], "class_shares": [1.0], "zero_centered": False, "norm_vcenter": None}
+    vmin, vmax = float(arr.min()), float(arr.max())
+    key = str(method or "auto").strip().lower()
+
+    if zero_centered or key in ("diverging", "diverging_zero_centered"):
+        even_k = max(2, int(k) + (int(k) % 2))
+        bounds = classify_diverging_zero_centered(arr, k=even_k)
+        return {
+            "method": "DivergingZeroCentered",
+            "bounds": bounds,
+            "class_shares": _class_shares(arr, bounds),
+            "zero_centered": True,
+            "norm_vcenter": 0.0,
+        }
+
+    if key == "auto":
+        if vmin < 0.0 < vmax:
+            even_k = max(2, int(k) + (int(k) % 2))
+            bounds = classify_diverging_zero_centered(arr, k=even_k)
+            return {
+                "method": "DivergingZeroCentered",
+                "bounds": bounds,
+                "class_shares": _class_shares(arr, bounds),
+                "zero_centered": True,
+                "norm_vcenter": 0.0,
+            }
+        # 检测重尾偏度（三阶标准化矩 + 极值/中位数比）
+        std = float(np.std(arr))
+        skewness = float(np.mean(((arr - float(np.mean(arr))) / std) ** 3)) if std > 1e-12 else 0.0
+        pos_arr = arr[arr > 0]
+        med = float(np.median(pos_arr)) if pos_arr.size else 0.0
+        heavy_tail = (skewness > 1.5) or (med > 0 and vmax / med > 8.0)
+        key = "head_tail" if heavy_tail else "fisher_jenks"
+
+    if key in ("head_tail", "headtail", "head_tail_breaks"):
+        chosen = "HeadTailBreaks"
+        bounds = classify_head_tail(arr, max_classes=max(int(k), 5))
+    elif key == "quantile":
+        chosen = "Quantile"
+        qs = np.linspace(0.0, 1.0, max(2, int(k)) + 1)
+        bounds = sorted(set(round(float(np.quantile(arr, q)), 6) for q in qs))
+    else:
+        chosen = "FisherJenks"
+        bounds = classify_fisher_jenks(arr, k=int(k))
+
+    shares = _class_shares(arr, bounds)
+    # 防断层护栏：若非零堆积数据单级占比 > max_single_class_share，尝试重尾/分位数重切
+    zero_frac = float(np.mean(arr == 0.0))
+    if shares and max(shares) > float(max_single_class_share) and zero_frac < 0.65 and chosen != "Quantile":
+        alt_bounds = classify_head_tail(arr, max_classes=max(int(k), 5)) if chosen != "HeadTailBreaks" else []
+        alt_shares = _class_shares(arr, alt_bounds) if len(alt_bounds) >= 3 else []
+        if alt_shares and max(alt_shares) < max(shares):
+            bounds, shares, chosen = alt_bounds, alt_shares, "HeadTailBreaks"
+        if max(shares) > float(max_single_class_share):
+            qs = np.linspace(0.0, 1.0, max(2, int(k)) + 1)
+            q_bounds = sorted(set(round(float(np.quantile(arr, q)), 6) for q in qs))
+            q_shares = _class_shares(arr, q_bounds)
+            if len(q_bounds) >= 3 and q_shares and max(q_shares) < max(shares):
+                bounds, shares, chosen = q_bounds, q_shares, "Quantile"
+
+    return {
+        "method": chosen,
+        "bounds": [float(b) for b in bounds],
+        "class_shares": shares,
+        "zero_centered": False,
+        "norm_vcenter": None,
+    }
+
+
+def compute_shared_series_bounds(
+    series_values: Any,
+    *,
+    method: str = "auto",
+    k: int = 5,
+    zero_centered: bool = False,
+) -> dict[str, Any]:
+    """多期小倍数图（同 ``series_id``）全局统一色标边界计算，确保各期 ``applied_bounds`` 严格一致。"""
+    import numpy as np
+
+    chunks = [_finite_1d(vals) for vals in (series_values or [])]
+    chunks = [c for c in chunks if c.size > 0]
+    if not chunks:
+        return {"method": "empty", "bounds": [0.0, 1.0], "class_shares": [1.0], "zero_centered": False, "norm_vcenter": None}
+    pooled = np.concatenate(chunks)
+    return classify_values(pooled, method=method, k=k, zero_centered=zero_centered)
+
+
+def compute_meridian_convergence(
+    crs: Any,
+    center_xy: tuple[float, float] | None = None,
+    *,
+    center_lonlat: tuple[float, float] | None = None,
+) -> float:
+    """基于 ``pyproj.Proj.get_factors(lon, lat).meridian_convergence`` 计算中心子午线收敛角 γ（度）。
+
+    地理坐标系、无效 CRS 或柱面正轴投影返回 0.0。
+    """
+    try:
+        from pyproj import CRS, Proj, Transformer  # type: ignore
+    except Exception:
+        return 0.0
+
+    try:
+        if isinstance(crs, int):
+            crs_obj = CRS.from_epsg(crs)
+        elif isinstance(crs, str) and crs.strip().isdigit():
+            crs_obj = CRS.from_epsg(int(crs.strip()))
+        else:
+            crs_obj = CRS.from_user_input(crs)
+    except Exception:
+        return 0.0
+
+    if crs_obj.is_geographic:
+        return 0.0
+
+    lon: float | None = None
+    lat: float | None = None
+    if center_lonlat is not None:
+        lon, lat = float(center_lonlat[0]), float(center_lonlat[1])
+    elif center_xy is not None:
+        try:
+            transformer = Transformer.from_crs(crs_obj, CRS.from_epsg(4326), always_xy=True)
+            lon, lat = transformer.transform(float(center_xy[0]), float(center_xy[1]))
+        except Exception:
+            return 0.0
+    if lon is None or lat is None or not (math.isfinite(lon) and math.isfinite(lat)):
+        return 0.0
+    if abs(lon) > 180.0 or abs(lat) > 90.0:
+        return 0.0
+
+    try:
+        proj = Proj(crs_obj)
+        factors = proj.get_factors(lon, lat)
+        gamma = float(factors.meridian_convergence)
+        return gamma if math.isfinite(gamma) else 0.0
+    except Exception:
+        return 0.0
+
+
+def patch_spec_to_hints(
+    patch_ops: list[dict[str, Any]] | dict[str, Any],
+    *,
+    current_spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """将合规白名单 ``patch_spec`` 翻译为 :func:`design_layout` 可消费的 ``hints`` 字典。"""
+    targets = patch_ops.get("targets", []) if isinstance(patch_ops, dict) else list(patch_ops or [])
+    hints: dict[str, Any] = {}
+    overrides: dict[str, Any] = {}
+    for item in targets:
+        if not isinstance(item, dict):
+            continue
+        op = str(item.get("op") or "").strip()
+        val = item.get("value")
+        params = item.get("params") if isinstance(item.get("params"), dict) else {}
+        if op == "legend.move":
+            pos = str(val or "outside_bottom").strip().lower()
+            hints["legend_move"] = pos
+            if pos.startswith("outside"):
+                hints["legend_outside"] = True
+            elif pos in facts_mod.CORNER_KEYS:
+                hints["legend_outside"] = False
+                hints["legend_corner"] = pos
+        elif op == "legend.precision":
+            try:
+                hints["legend_precision"] = max(0, min(2, int(val)))
+            except (TypeError, ValueError):
+                hints["legend_precision"] = 2
+        elif op == "classification.method":
+            hints["classification_method"] = str(val or "fisher_jenks").strip()
+            if "classes" in params:
+                try:
+                    hints["class_count"] = max(2, min(9, int(params["classes"])))
+                except (TypeError, ValueError):
+                    pass
+        elif op == "colorbar.bounds":
+            parsed = _parse_class_bounds(val)
+            if len(parsed) >= 2:
+                hints["colorbar_bounds"] = parsed
+        elif op == "colorbar.diverging_center":
+            try:
+                hints["diverging_center"] = float(val)
+                hints["classification_method"] = "diverging_zero_centered"
+            except (TypeError, ValueError):
+                pass
+        elif op == "labels.top_k":
+            try:
+                hints["labels_top_k"] = max(0, int(val))
+            except (TypeError, ValueError):
+                pass
+        elif op == "labels.repel":
+            hints["labels_repel"] = _as_bool(val)
+        elif op == "font.min_pt":
+            try:
+                pt = max(6.0, float(val))
+                hints["font_min_pt"] = pt
+                hints["legend_font_pt"] = pt
+            except (TypeError, ValueError):
+                pass
+        elif op == "scalebar.mode":
+            hints["scalebar_mode"] = str(val or "graticule_interval").strip()
+        elif op == "inset.add":
+            hints["inset"] = val if isinstance(val, dict) else {"region": str(val or "south_sea")}
+        elif op.startswith("title."):
+            sub = op.split(".", 1)[1]
+            if sub == "text":
+                hints["title_text"] = str(val or "")
+            elif sub in ("height_pt", "pt", "size"):
+                try:
+                    hints["title_pt"] = float(val)
+                except (TypeError, ValueError):
+                    pass
+            elif sub == "lines":
+                try:
+                    hints["title_lines"] = int(val)
+                except (TypeError, ValueError):
+                    pass
+            else:
+                overrides[op] = val
+        elif op.startswith("frame."):
+            sub = op.split(".", 1)[1]
+            if sub == "graticule":
+                hints["graticule"] = _as_bool(val)
+            else:
+                overrides[op] = val
+    if overrides:
+        hints["overrides"] = overrides
+    return hints
+
+
 __all__ = [
     "design_layout",
     "normalize_intent",
@@ -1084,4 +1644,11 @@ __all__ = [
     "suggest_fixes",
     "empty_facts",
     "PAPERS",
+    "classify_fisher_jenks",
+    "classify_head_tail",
+    "classify_diverging_zero_centered",
+    "classify_values",
+    "compute_shared_series_bounds",
+    "compute_meridian_convergence",
+    "patch_spec_to_hints",
 ]

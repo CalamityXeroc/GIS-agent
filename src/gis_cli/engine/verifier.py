@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -128,9 +131,9 @@ for _p in _PATHS:
                 rec["feature_count"] = _safe(lambda p=_p: int(_arcpy.management.GetCount(p)[0]))
                 fields = _safe(lambda p=_p: _arcpy.ListFields(p), []) or []
                 rec["fields"] = [f.name for f in fields]
-                rec["geometry_valid"] = _safe(
-                    lambda p=_p: int(_arcpy.management.GetCount(
-                        _arcpy.management.MakeFeatureLayer(p, "lyr_check").getOutput(0))[0]) >= 0
+                # GetCount 成功即表明要素类可读，不再额外构建内存图层重复计数（避免多余 GP 开销与内核挂死风险）
+                rec["geometry_valid"] = (
+                    rec["feature_count"] is not None and rec["feature_count"] >= 0
                 )
             if rec["kind"] == "Workspace":
                 rec["contents"] = _safe(lambda p=_p: _workspace_contents(p), []) or []
@@ -202,6 +205,122 @@ def _artifact_exists(path: str) -> bool:
         return in_gdb
 
 
+#: 识别「需求与实测/过程证据冲突」的判词特征（DAIR-562 F2）。
+_CONFLICT_RE = re.compile(
+    r"(?:与(?:验收|需求|题面)?(?:要求|标准)?(?:存在)?冲突|需求(?:要求)?(?:存在)?冲突|"
+    r"(?:过程|实测|控制点|坐标|数据实际|实际为|反推)[^。；\n]{0,50}(?:实际|反推|冲突|不一致|并非|不符)|"
+    r"(?:控制点|实测|坐标范围|数据实际|过程证据|实际为|反推)[^。；\n]{0,60}(?:但|而|与)[^。；\n]{0,40}(?:\.prj|声明|验收|需求|要求|标准)|"
+    r"(?:但|而)\s*(?:\.prj|声明|验收|需求|题面)[^。；\n]{0,30}(?:写的是|要求|声明|为|是)|"
+    r"requirement\s+conflict|conflict\s+with\s+(?:observed|actual|evidence))",
+    re.IGNORECASE,
+)
+
+#: 冲突/unverifiable 场景下禁止输出的「指令性覆盖修改」句式（DAIR-562 F2）。
+_PRESCRIPTIVE_OVERRIDE_RE = re.compile(
+    r"(?:按(?:验收|需求)要求|若严格按需求|应填|应改为|改为|改成|修正为|修改为|替换成|换成|覆写为|"
+    r"需将[^。；\n]{0,40}(?:改|换|修正|填)|should\s+be\s+changed\s+to|change\s+[^\n.]{0,40}\s+to|"
+    r"replace\s+[^\n.]{0,40}\s+with|overwrite\s+[^\n.]{0,40}\s+with)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_conflict(text: str) -> bool:
+    return bool(text and _CONFLICT_RE.search(str(text)))
+
+
+def _sanitize_conflict_hint(hint: str) -> str:
+    """在存在需求-实测冲突或 unverifiable 条款时，剥离「应该改成哪样」的指令性 hint。"""
+    raw = str(hint or "").strip()
+    if not raw:
+        return ""
+    # 按句拆分，仅保留不含覆盖性修改指令的中性陈述
+    parts = [seg.strip() for seg in re.split(r"[。；;\n]+", raw) if seg.strip()]
+    kept = [seg for seg in parts if not _PRESCRIPTIVE_OVERRIDE_RE.search(seg)]
+    return "；".join(kept).strip()
+
+
+def _sanitize_semantic_verdict(
+    parsed: dict[str, Any],
+    requirements: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """确定性后处理语义验收结论（DAIR-562 F1 / F2）。
+
+    1. 任何 ``status == "unverifiable"``（或含 ``unverifiable_constants``）的需求不得判
+       FAIL、不得进 ``missing``，一律归为 ``UNVERIFIABLE``；
+    2. 任何呈现「需求条款与实测/过程证据冲突」的逐条结论或缺失项不得判 FAIL，
+       一律降级为 ``UNVERIFIABLE``；
+    3. 出现上述冲突/unverifiable 时，剥离 ``repair_hint`` 里「应该改成哪样」的覆盖指令，
+       禁止诱导模型篡改实测结论与溯源。
+    """
+    unverifiable_ids = {
+        str(r.get("id") or "")
+        for r in (requirements or [])
+        if isinstance(r, dict)
+        and (
+            str(r.get("status", "")).lower() == "unverifiable"
+            or bool(r.get("unverifiable_constants"))
+        )
+    }
+    unverifiable_ids.discard("")
+
+    conflict_ids: set[str] = set()
+    unverifiable_notes: list[str] = []
+    per_req = parsed.get("per_requirement")
+    cleaned_per_req: list[dict[str, Any]] = []
+    if isinstance(per_req, list):
+        for item in per_req:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            rid = str(entry.get("id") or "")
+            status = str(entry.get("status") or "").upper()
+            evidence = str(entry.get("evidence") or "")
+            is_unv = rid in unverifiable_ids or status in {"UNVERIFIABLE", "CONFLICT"}
+            is_conflict = _looks_like_conflict(evidence)
+            if is_unv or is_conflict:
+                if rid:
+                    conflict_ids.add(rid)
+                if status in {"FAIL", "CONFLICT"} or is_unv:
+                    entry["status"] = "UNVERIFIABLE"
+                if evidence:
+                    unverifiable_notes.append(f"{rid}: {evidence}" if rid else evidence)
+            cleaned_per_req.append(entry)
+        parsed["per_requirement"] = cleaned_per_req
+
+    # 过滤掉指向 unverifiable / 冲突需求的 missing 条目
+    raw_missing = parsed.get("missing") or []
+    kept_missing: list[str] = []
+    for m in raw_missing:
+        text = str(m or "").strip()
+        if not text:
+            continue
+        hit_id = any(
+            re.search(rf"(?<![A-Za-z0-9_]){re.escape(rid)}(?![A-Za-z0-9_])", text)
+            for rid in (unverifiable_ids | conflict_ids)
+        )
+        if hit_id or _looks_like_conflict(text):
+            unverifiable_notes.append(text)
+            continue
+        kept_missing.append(text)
+    parsed["missing"] = kept_missing
+    if unverifiable_notes:
+        parsed["unverifiable"] = list(dict.fromkeys(unverifiable_notes))
+
+    # 若存在冲突或 unverifiable，严禁输出「应该改成哪样」的 repair_hint
+    raw_hint = str(parsed.get("repair_hint") or "")
+    has_conflict_or_unv = bool(
+        conflict_ids or unverifiable_ids or unverifiable_notes or _looks_like_conflict(raw_hint)
+    )
+    if has_conflict_or_unv:
+        sanitized = _sanitize_conflict_hint(raw_hint)
+        has_real_failure = bool(kept_missing) or any(
+            str(item.get("status", "")).upper() == "FAIL"
+            for item in cleaned_per_req
+        )
+        parsed["repair_hint"] = sanitized if has_real_failure else ""
+    return parsed
+
+
 class Verifier:
     """Two-layer verifier: structural + semantic."""
 
@@ -217,11 +336,29 @@ class Verifier:
         hygiene_max_duplicate_families: int = 0,
         hygiene_ratio_limit: float = 5.0,
         hygiene_forbid_suffixes: list[str] | None = None,
+        verify_budget_seconds: float = 15.0,
+        invariant_gate_enabled: bool = True,
+        provenance_tracker: Any = None,
+        provenance_autofill_missing: bool = False,
+        carto_gate_mode: str = "warn",
+        carto_critic_enabled: bool = False,
     ):
         self.workspace = Path(workspace)
         self.code_runner = code_runner
         self.llm_client = llm_client
         self.min_image_bytes = min_image_bytes
+        #: 确定性空间物理与守恒硬门禁（DAIR-564 §3.1，默认开启，<2s，0 LLM token）。
+        self.invariant_gate_enabled = bool(invariant_gate_enabled)
+        self.provenance_tracker = provenance_tracker
+        self.provenance_autofill_missing = bool(provenance_autofill_missing)
+        #: 单 run 验收耗时上限（秒，DAIR-562 F7）：超出后复用确定性检查与最近一次语义结果，
+        #: 防止尾部反复堆叠 15s 级 LLM 验收。<=0 表示不设上限。
+        self.verify_budget_seconds = float(verify_budget_seconds or 0.0)
+        self._verify_elapsed_seconds: float = 0.0
+        #: 当前正在执行中的 verify() 起始时刻（monotonic），供内部各阶段实时读取累计已耗预算（DAIR-569 P1）。
+        self._active_verify_started: float | None = None
+        self._verify_calls: int = 0
+        self._last_semantic: dict[str, Any] | None = None
         # 交付卫生：warn（默认，仅提醒）| block（重复中间件/过程文件算验收不通过）| off
         self.hygiene_mode = str(hygiene_mode or "warn").lower()
         # 卫生判据参数（与配方侧的 deliverable_hygiene_ok 用同一套键，
@@ -235,6 +372,11 @@ class Verifier:
         )
         # 图面识图质检：让识图模型看图，判定中文是否可读/图面是否被裁；warn|block|off
         self.vision_mode = str(vision_mode or "warn").lower()
+        #: 模块 D 制图确定性硬门禁（H1–H14）模式：warn（默认提醒）| block（阻断交付）| off
+        self.carto_gate_mode = str(carto_gate_mode or "warn").lower()
+        #: 是否对带 .spec.json 的专题图启用 10 维 VLM Visual Spatial Critic 盲评
+        self.carto_critic_enabled = bool(carto_critic_enabled)
+        self._carto_vlm_cache: dict[str, dict[str, Any]] = {}
         #: 识图结论缓存：``(路径, mtime) -> 结论``。
         #: 同一批产物在一个 run 里会被验两次（verify_outputs + finish），
         #: 没有缓存就要把每张图看两遍（实测验图开销高达 200s+）。
@@ -248,10 +390,118 @@ class Verifier:
         #: 同一批产物一个 run 里会被验好几次（verify_outputs + 多次 finish），
         #: 每次都要跑一趟内核（实测 25 条 14~25s）。产物没变就别再问一次内核。
         self._structural_cache: dict[tuple, list[dict[str, Any]]] = {}
+        #: 空间物理与守恒硬门禁缓存：``(产物签名, 血缘事件数) -> audit_dict``。
+        self._invariant_cache: dict[tuple, dict[str, Any]] = {}
+
+    # --------------------------------------------------------------- budget
+    def _current_verify_elapsed(self) -> float:
+        """本次 run 迄今累计验收耗时（含当前正在进行的 verify 调用）。"""
+        elapsed = float(self._verify_elapsed_seconds or 0.0)
+        if self._active_verify_started is not None:
+            elapsed += max(0.0, time.monotonic() - self._active_verify_started)
+        return elapsed
+
+    def _remaining_verify_budget(self) -> float | None:
+        """剩余验收预算（秒）；verify_budget_seconds <= 0 时返回 None（不限）。"""
+        if self.verify_budget_seconds <= 0:
+            return None
+        return max(0.0, self.verify_budget_seconds - self._current_verify_elapsed())
 
     # ------------------------------------------------------------- structural
+    _PLAIN_TEXT_EXTS = frozenset({".csv", ".txt", ".md"})
+    _PLAIN_FILE_EXTS = frozenset(
+        {".json", ".html", ".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".svg"}
+    )
+    _IMAGE_FILE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"})
+
+    def _fast_structural_record(self, path: str) -> dict[str, Any] | None:
+        """纯 Python 毫秒级结构体检（覆盖普通文件、图片与可完整解析的 shapefile）。
+
+        仅在能够**完整**产出与 ArcPy 等价元数据时返回记录；GDB、栅格、损坏或未知 WKT
+        的 shapefile 返回 None，交由 ArcPy 内核检查。
+        """
+        lowered = str(path).lower().replace("\\", "/")
+        if ".gdb/" in lowered or lowered.endswith(".gdb"):
+            return None
+        target = Path(path)
+        try:
+            if not target.is_file():
+                return None
+            size = int(target.stat().st_size)
+        except OSError:
+            return None
+        suffix = target.suffix.lower()
+        if suffix in self._IMAGE_FILE_EXTS:
+            return {
+                "path": path,
+                "exists": True,
+                "size": size,
+                "kind": "Image",
+                "crs_name": "",
+                "wkid": None,
+                "geom_type": "",
+                "extent": None,
+            }
+        if suffix in self._PLAIN_TEXT_EXTS or suffix in self._PLAIN_FILE_EXTS:
+            return {
+                "path": path,
+                "exists": True,
+                "size": size,
+                "kind": "TextFile" if suffix in self._PLAIN_TEXT_EXTS else "File",
+                "crs_name": "",
+                "wkid": None,
+                "geom_type": "",
+                "extent": None,
+            }
+        if suffix != ".shp":
+            return None
+        try:
+            from .cheap_facts import read_dbf_stats, read_prj_crs, read_shp_geometry_summary
+
+            geom = read_shp_geometry_summary(target)
+            dbf = read_dbf_stats(target)
+            if geom is None or dbf is None:
+                return None
+            fc_geom = int(geom.get("feature_count") or 0)
+            fc_dbf = int(dbf.get("feature_count") or 0)
+            if fc_geom != fc_dbf:
+                return None
+            crs_name, wkid = read_prj_crs(target)
+            if target.with_suffix(".prj").is_file() and wkid is None:
+                # 未知自定义 WKT：交给 ArcPy Describe 解析精确 factoryCode
+                return None
+            bbox = geom.get("bbox")
+            if fc_geom > 0 and (
+                not isinstance(bbox, list)
+                or len(bbox) != 4
+                or not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in bbox)
+            ):
+                return None
+            fields = ["FID", "Shape"] + [
+                f for f in (dbf.get("fields") or []) if f not in ("FID", "Shape")
+            ]
+            rec: dict[str, Any] = {
+                "path": path,
+                "exists": True,
+                "size": size,
+                "kind": "ShapeFile",
+                "crs_name": crs_name,
+                "wkid": wkid,
+                "geom_type": str(geom.get("geom_type") or ""),
+                "extent": bbox,
+                "feature_count": fc_geom,
+                "fields": fields,
+                "geometry_valid": True,
+                "field_stats": dbf.get("field_stats") or {},
+            }
+            if geom.get("area_total_km2") is not None:
+                rec["area_total_km2"] = round(float(geom["area_total_km2"]), 4)
+            return rec
+        except Exception:
+            return None
+
     def structural_check(self, artifacts: list[str]) -> list[dict[str, Any]]:
-        """Check existence and ArcPy metadata for artifacts."""
+        """Check existence and GIS metadata for artifacts (pure-Python fast path + budget-bounded ArcPy)."""
         paths = [str(p) for p in artifacts if str(p).strip()]
         if not paths:
             return []
@@ -260,18 +510,50 @@ class Verifier:
         if cached is not None:
             logger.debug("structural_check 命中缓存（%d 条）", len(cached))
             return [dict(record) for record in cached]
-        results: list[dict[str, Any]] = []
-        if self.code_runner is not None:
-            code = _VERIFY_CODE.replace("{paths}", json.dumps(paths, ensure_ascii=False))
-            outcome = self.code_runner.run(code, timeout=300)
-            if outcome.ok and isinstance(outcome.result, dict):
-                results = list(outcome.result.get("records", []))
-        # Ensure every artifact has a record even if ArcPy check failed.
-        seen = {r.get("path") for r in results}
+
+        fast_by_path: dict[str, dict[str, Any]] = {}
+        arcpy_paths: list[str] = []
         for path in paths:
-            if path not in seen:
-                # 内核检查失败时不能退回文件系统判断：GDB 内要素类/栅格会误报“产出不存在”，
-                # 反而把 agent 逼去重建已有数据。用 arcpy 感知的存在性判断。
+            fast = self._fast_structural_record(path)
+            if fast is not None:
+                fast_by_path[path] = fast
+            else:
+                arcpy_paths.append(path)
+
+        arcpy_by_path: dict[str, dict[str, Any]] = {}
+        if arcpy_paths and self.code_runner is not None:
+            remaining = self._remaining_verify_budget()
+            min_struct = 0.25 if self.verify_budget_seconds >= 1.0 else 0.02
+            if remaining is not None and remaining <= min_struct:
+                logger.info(
+                    "structural_check 剩余验收预算不足（%.2fs），跳过 ArcPy 内核检查改用纯 Python 兜底",
+                    remaining,
+                )
+            else:
+                if remaining is not None:
+                    cap = (
+                        min(remaining, self.verify_budget_seconds * 0.45)
+                        if self.verify_budget_seconds >= 3.0
+                        else remaining
+                    )
+                    arcpy_timeout = max(0.2, min(120.0, cap))
+                else:
+                    arcpy_timeout = 120.0
+                code = _VERIFY_CODE.replace("{paths}", json.dumps(arcpy_paths, ensure_ascii=False))
+                outcome = self.code_runner.run(code, timeout=arcpy_timeout)
+                if outcome.ok and isinstance(outcome.result, dict):
+                    for rec in outcome.result.get("records", []):
+                        if isinstance(rec, dict) and rec.get("path"):
+                            arcpy_by_path[str(rec["path"])] = rec
+
+        results: list[dict[str, Any]] = []
+        for path in paths:
+            if path in fast_by_path:
+                results.append(fast_by_path[path])
+            elif path in arcpy_by_path:
+                results.append(arcpy_by_path[path])
+            else:
+                # 内核检查失败或预算跳过时不能退回纯文件系统判断：GDB 内要素类/栅格会误报“产出不存在”。
                 exists = _artifact_exists(path)
                 target = Path(path)
                 results.append(
@@ -285,10 +567,33 @@ class Verifier:
             path = str(record.get("path", ""))
             if Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}:
                 record["image"] = self._check_image(Path(path))
+        self._enrich_structural_field_stats(results)
         # 读栅格会生成 .aux.xml，把父目录 mtime 改掉：用**读完之后**的签名当键，
         # 否则下一次永远 miss（实测第一次读完后第二、三次验收还会各花 20s+）。
         self._structural_cache[self._structural_key(paths)] = [dict(record) for record in results]
         return results
+
+    def _enrich_structural_field_stats(self, records: list[dict[str, Any]]) -> None:
+        """用纯 Python DBF 统计给 shapefile 补上数值字段 sum/min/max（<30ms，零内核开销）。"""
+        try:
+            from .cheap_facts import read_shapefile_summary
+        except Exception:
+            return
+        for record in records:
+            if not record.get("exists") or record.get("field_stats"):
+                continue
+            path = Path(str(record.get("path") or ""))
+            if path.suffix.lower() != ".shp" or not path.is_file():
+                continue
+            summary = read_shapefile_summary(path)
+            if not summary:
+                continue
+            if summary.get("field_stats"):
+                record["field_stats"] = summary["field_stats"]
+            if record.get("feature_count") is None and summary.get("feature_count") is not None:
+                record["feature_count"] = summary["feature_count"]
+            if summary.get("area_total_km2") is not None:
+                record.setdefault("area_total_km2", round(float(summary["area_total_km2"]), 4))
 
     def _structural_key(self, paths: list[str]) -> tuple:
         """产物清单 + 每个路径的 (mtime, size) 签名。
@@ -386,38 +691,12 @@ class Verifier:
     def _discover_outputs(self, *, limit: int = 50, since: float | None = None) -> list[str]:
         """Best-effort discovery of produced files under workspace/output.
 
-        扩展名清单与 tools 共用一份（以前两边各写一份，都漏了 Office 格式，
-        导致 Word/PPT 产出发现不了）。
+        与 ``tools.discover_output_artifacts`` 共用同一套发现与过滤口径：
+        剪枝 ``_work/`` 等过程目录、跳过伴生 ``.dbf``（独立 ``.dbf`` 表保留）、忽略 Office 锁文件。
         """
-        from .tools import GIS_OUTPUT_EXT, _NON_OUTPUT_EXT
+        from .tools import discover_output_artifacts
 
-        found: list[str] = []
-        out_root = self.workspace / "output"
-        if not out_root.exists():
-            return found
-        for item in sorted(out_root.rglob("*")):
-            if len(found) >= limit:
-                break
-            name = item.name.lower()
-            suffix = item.suffix.lower()
-            if suffix in _NON_OUTPUT_EXT or name.startswith("~$"):
-                continue  # 中间产物与 Office 临时文件
-            # 过程件（tmp_/idw_/scratch_ 前缀）不是交付物
-            if name.startswith(("tmp_", "temp_", "idw_", "scratch_", "~")):
-                continue
-            # 只收**本次 run** 产出的东西：交互式 workspace/output 从不按 run 清理，
-            # 历史产物并进 artifacts 会让语义验收把“上次交过的”判成“这次有”。
-            if since is not None:
-                try:
-                    if item.stat().st_mtime < since:
-                        continue
-                except OSError:
-                    continue
-            if item.is_dir() and name.endswith(".gdb"):
-                found.append(str(item))
-            elif item.is_file() and suffix in GIS_OUTPUT_EXT:
-                found.append(str(item))
-        return found
+        return discover_output_artifacts(self.workspace, limit=limit, since=since)
 
     def _check_image(self, path: Path) -> dict[str, Any]:
         if not path.exists():
@@ -449,12 +728,34 @@ class Verifier:
 
     # --------------------------------------------------------------- semantic
     def semantic_check(self, state: Any, structural: list[dict[str, Any]]) -> dict[str, Any]:
-        """Ask the LLM to verify requirements against artifacts/methodology."""
+        """Ask the LLM to verify requirements against artifacts/methodology.
+
+        DAIR-583 P1-4：LLM 异常/流超时/响应不可解析/预算耗尽严禁默认返回 ``pass: True``（假绿），
+        一律显式标 ``pass: None`` 与 ``status="unavailable"|"skipped"``。
+        """
         if self.llm_client is None or state is None:
-            return {"pass": True, "per_requirement": [], "missing": [], "note": "semantic check skipped"}
+            return {
+                "pass": None,
+                "status": "skipped",
+                "skipped": True,
+                "unavailable": False,
+                "per_requirement": [],
+                "missing": [],
+                "repair_hint": "",
+                "note": "semantic check skipped",
+            }
         requirements = [r.to_dict() for r in getattr(state, "requirements", [])]
         if not requirements:
-            return {"pass": True, "per_requirement": [], "missing": [], "note": "no requirements"}
+            return {
+                "pass": None,
+                "status": "skipped",
+                "skipped": True,
+                "unavailable": False,
+                "per_requirement": [],
+                "missing": [],
+                "repair_hint": "",
+                "note": "no requirements",
+            }
         payload = {
             "goal": state.goal,
             "requirements": requirements,
@@ -462,44 +763,111 @@ class Verifier:
             "final_summary": getattr(state, "final_summary", ""),
             "artifacts": structural,
             "tasklist": [t.to_dict() for t in getattr(state, "tasklist", [])],
-            # 设计规格（.spec.json）的**实际内容**。
-            # 实测坑：以前只把 structural（路径+存在性）给模型，模型看不到
-            # class_bounds 之类的实际值，于是无论 agent 做什么都回“无法确认四图
-            # 分级是否一致”/“缺失 .spec.json”，把 agent 逼到反复重做直至轮次上限
-            # （14 届 4a-1 实测：验收 problems 明明是空的）。
+            # 设计规格（.spec.json）与决策文件（decisions.json）的**实际内容**。
+            # 实测坑（B2 / A1）：以前只读 .spec.json、不读 decisions.json，验收连续 3 次
+            # 报“缺失 decisions.json 实际内容”并耗掉 40.7s（DAIR-562 F2/F7）。
             "spec_contents": self._read_spec_contents(),
+            "decisions_contents": self._read_decisions_contents(),
         }
         cache_key = self._semantic_key(payload)
         cached = self._semantic_cache.get(cache_key)
         if cached is not None:
             logger.debug("semantic_check 命中缓存（材料未变）")
             return dict(cached)
+        elapsed_now = self._current_verify_elapsed()
+        remaining_for_llm: float | None = None
+        if self.verify_budget_seconds > 0:
+            reserve = min(0.5, self.verify_budget_seconds * 0.1)
+            remaining_for_llm = self.verify_budget_seconds - elapsed_now - reserve
+            min_useful = 1.5 if self.verify_budget_seconds >= 3.0 else 0.01
+            if remaining_for_llm < min_useful:
+                logger.info(
+                    "semantic_check 达到单 run 验收耗时上限（已耗 %.2fs / 上限 %.1fs），跳过 LLM 验收",
+                    elapsed_now,
+                    self.verify_budget_seconds,
+                )
+                if self._last_semantic is not None:
+                    reused = dict(self._last_semantic)
+                    reused["skipped"] = True
+                    reused["note"] = "verify_budget_exhausted_reused"
+                    return reused
+                return {
+                    "pass": None,
+                    "status": "skipped",
+                    "skipped": True,
+                    "unavailable": True,
+                    "per_requirement": [],
+                    "missing": [],
+                    "repair_hint": "",
+                    "note": "verify_budget_exhausted",
+                }
         prompt = (
             "你是 GIS 成果验收专家。请对照需求清单逐条验收下面的产出。\n"
-            "只输出一个 JSON 对象，格式：\n"
-            '{"pass": true/false, "per_requirement": [{"id": "...", "status": "PASS|FAIL|PARTIAL", '
+            "只输出一个紧凑 JSON 对象（不要多余说明，每条 evidence 限 35 字以内只写关键实测字段/数字）：\n"
+            '{"pass": true/false, "per_requirement": [{"id": "...", "status": "PASS|FAIL|PARTIAL|UNVERIFIABLE", '
             '"evidence": "..."}], "missing": ["..."], "repair_hint": "下一步应修复什么"}\n'
             "判定标准：产物必须真实存在且满足需求（坐标系/字段/要素数/图层/地图要素等）。"
-            "如果需求无法从证据判断，标 PARTIAL 并说明原因。\n\n"
-            f"验收材料：\n{json.dumps(payload, ensure_ascii=False, default=str)[:24000]}"
+            "如果需求无法从证据判断，标 PARTIAL 或 UNVERIFIABLE 并说明原因。\n"
+            "防误改硬规则：\n"
+            "1. status 为 unverifiable 的需求条目不得判 FAIL、不得写入 missing，标 UNVERIFIABLE。\n"
+            "2. 若需求条文与实测/过程证据冲突（例如需求写了某 EPSG，但控制点/坐标范围表明真实坐标系不同），"
+            "必须标 UNVERIFIABLE 而非 FAIL，且 repair_hint 严禁输出「应改为 X / 按验收要求应填 X」的修改指令。\n\n"
+            f"验收材料：\n{json.dumps(payload, ensure_ascii=False, default=str)[:18000]}"
         )
         try:
-            response = self.llm_client.chat(
-                [
-                    {"role": "system", "content": "你只输出 JSON。"},
-                    {"role": "user", "content": prompt},
-                ],
-                task_type="verify",
-            )
+            chat_kwargs: dict[str, Any] = {"task_type": "verify", "max_tokens": 1500}
+            if remaining_for_llm is not None:
+                chat_kwargs["budget_seconds"] = remaining_for_llm
+            try:
+                response = self.llm_client.chat(
+                    [
+                        {"role": "system", "content": "你只输出紧凑 JSON。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    **chat_kwargs,
+                )
+            except TypeError:
+                response = self.llm_client.chat(
+                    [
+                        {"role": "system", "content": "你只输出紧凑 JSON。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    task_type="verify",
+                )
             parsed = extract_json_object(response.content)
         except Exception as exc:
             logger.warning("semantic verification failed: %s", exc)
-            return {"pass": True, "per_requirement": [], "missing": [], "note": f"llm error: {exc}"}
+            failed_sem = {
+                "pass": None,
+                "status": "unavailable",
+                "skipped": True,
+                "unavailable": True,
+                "error": str(exc)[:300],
+                "per_requirement": [],
+                "missing": [],
+                "repair_hint": "",
+                "note": f"llm error: {exc}",
+            }
+            self._last_semantic = dict(failed_sem)
+            return failed_sem
         if not isinstance(parsed, dict):
-            return {"pass": True, "per_requirement": [], "missing": [], "note": "unparseable llm verdict"}
+            unparseable = {
+                "pass": None,
+                "status": "unavailable",
+                "skipped": True,
+                "unavailable": True,
+                "error": "unparseable llm verdict",
+                "per_requirement": [],
+                "missing": [],
+                "repair_hint": "",
+                "note": "unparseable llm verdict",
+            }
+            self._last_semantic = dict(unparseable)
+            return unparseable
         parsed.setdefault("per_requirement", [])
         parsed.setdefault("missing", [])
         parsed.setdefault("repair_hint", "")
+        parsed = _sanitize_semantic_verdict(parsed, requirements)
         # 模型自报的 ``pass`` 只当参考，不放行判据：它常因一条 PARTIAL 就写
         # ``pass:false``，而真正的否决判据（``verify()`` 里的 ``failed_reqs``）
         # 只认 FAIL。照抄自报值等于让模型用一条本来不拦交付的理由把整单否掉
@@ -516,6 +884,9 @@ class Verifier:
         parsed["pass"] = (not failed) if parsed["per_requirement"] else model_pass
         #: 模型自报值留作观测信号：与重算值不一致说明模型的判定口径在漂。
         parsed["model_pass"] = model_pass
+        parsed["status"] = "passed" if parsed["pass"] else "failed"
+        parsed["skipped"] = False
+        parsed["unavailable"] = False
         if model_pass != parsed["pass"]:
             logger.warning(
                 "语义验收模型自报 pass=%s，逐条结论有 %d 条 FAIL，按逐条结论记 pass=%s",
@@ -523,6 +894,7 @@ class Verifier:
                 len(failed),
                 parsed["pass"],
             )
+        self._last_semantic = dict(parsed)
         self._semantic_cache[cache_key] = dict(parsed)
         while len(self._semantic_cache) > 8:  # 一个 run 里产物变几次，够用
             self._semantic_cache.pop(next(iter(self._semantic_cache)))
@@ -579,6 +951,33 @@ class Verifier:
             })
         return out
 
+    def _read_decisions_contents(self, *, limit: int = 4, max_chars: int = 4000) -> list[dict[str, Any]]:
+        """读出产出目录下 ``decisions.json`` 的实际内容，供语义验收核对（DAIR-562 F2/F7）。"""
+        out: list[dict[str, Any]] = []
+        out_root = self.workspace / "output"
+        if not out_root.exists():
+            return out
+        for path in sorted(out_root.rglob("decisions.json")):
+            if len(out) >= limit:
+                break
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            text = json.dumps(raw, ensure_ascii=False, default=str)
+            content: Any = raw
+            if len(text) > max_chars:
+                content = _shrink_json(raw, max_chars)
+            out.append(
+                {
+                    "path": str(path.relative_to(self.workspace)).replace("\\", "/"),
+                    "content": content,
+                }
+            )
+        return out
+
     # -------------------------------------------------------------- hygiene
     def hygiene_findings(self) -> dict[str, Any]:
         """交付卫生观察：过程库重做残留、过程文件、体积比。
@@ -592,7 +991,14 @@ class Verifier:
         try:
             from ..runtime.hygiene import dir_inventory, hygiene_report, summarize
 
-            inventory, err = dir_inventory(self.code_runner, str(self.workspace / "output"))
+            remaining = self._remaining_verify_budget()
+            if remaining is not None and remaining <= 0.2:
+                inventory, err = dir_inventory(None, str(self.workspace / "output"))
+            else:
+                inv_timeout = min(60.0, max(1.0, remaining)) if remaining is not None else 60.0
+                inventory, err = dir_inventory(
+                    self.code_runner, str(self.workspace / "output"), timeout=inv_timeout
+                )
             if inventory is None:
                 return {**empty, "warnings": [f"卫生检查跳过: {err}"]}
             problems, warnings_out, detail = hygiene_report(
@@ -790,6 +1196,128 @@ class Verifier:
             return {"ok": True, "skipped": True, "reason": f"识图调用失败: {str(exc)[:120]}"}
         return self._normalize_vision(parsed, model=getattr(response, "model", ""))
 
+    def review_cartography_10d(
+        self,
+        image_path: str | Path,
+        *,
+        spec: dict[str, Any] | None = None,
+        spec_path: str | Path | None = None,
+        table_summary: dict[str, Any] | None = None,
+        peer_specs: list[dict[str, Any]] | None = None,
+        data_categories: list[Any] | None = None,
+        compliance_level: str = "public",
+        run_vlm: bool = True,
+    ) -> dict[str, Any]:
+        """模块 D 统一制图验收入口：H1–H14 确定性硬门禁 + 10 维去标识 VLM 盲评（DAIR-565 §3 / DAIR-580）。
+
+        判定权完全归属 :func:`gis_cli.cartography.gate.evaluate_gate`：
+        - VLM 不携带 ``response_format``；
+        - ``total`` 严格由校验器按权重重算（不采信模型自报）；
+        - 幂等缓存按图像与 Prompt 的 SHA-256 键控（重绘自动失效）。
+        """
+        from ..cartography import gate as carto_gate
+        from ..cartography import visual_critic
+
+        img = Path(image_path)
+        sp_path = Path(spec_path) if spec_path else img.with_suffix(".spec.json")
+        loaded_spec = dict(spec) if isinstance(spec, dict) else {}
+        if not loaded_spec and sp_path.is_file():
+            try:
+                raw = json.loads(sp_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    loaded_spec = raw
+            except Exception as exc:
+                logger.debug("读取 .spec.json 失败: %s", exc)
+
+        hard_res = carto_gate.evaluate_hard_checks(
+            loaded_spec,
+            image_path=str(img),
+            spec_path=str(sp_path) if sp_path.is_file() else "",
+            peer_specs=peer_specs,
+            table_summary=table_summary,
+            data_categories=data_categories,
+        )
+        vlm_res: dict[str, Any] | None = None
+        if run_vlm and self.vision_mode != "off" and self.llm_client is not None and img.is_file():
+            facts = carto_gate.build_vlm_facts(
+                hard_res,
+                loaded_spec,
+                table_summary=table_summary,
+                task_label=f"系列 {loaded_spec.get('series_id')}" if loaded_spec.get("series_id") else "单幅专题图",
+            )
+            vlm_res = visual_critic.review_map_10d(
+                img,
+                facts=facts,
+                llm_client=self.llm_client,
+                compliance_level=compliance_level,
+                cache=self._carto_vlm_cache,
+            )
+
+        return carto_gate.evaluate_gate(
+            loaded_spec,
+            image_path=str(img),
+            spec_path=str(sp_path) if sp_path.is_file() else "",
+            vlm_review=vlm_res,
+            peer_specs=peer_specs,
+            table_summary=table_summary,
+            data_categories=data_categories,
+        )
+
+    def _carto_gate_checks(self, image_records: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+        """对附带 ``.spec.json`` 的地图图像执行模块 D 确定性硬门禁（及可选 10 维 VLM 盲评）。"""
+        if self.carto_gate_mode == "off" or not image_records:
+            return [], []
+
+        spec_by_img: dict[str, tuple[Path, dict[str, Any]]] = {}
+        series_groups: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for record in image_records:
+            img_path = Path(str(record.get("path") or ""))
+            sp_path = img_path.with_suffix(".spec.json")
+            if not sp_path.is_file():
+                continue
+            try:
+                raw = json.loads(sp_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            key = str(img_path)
+            spec_by_img[key] = (sp_path, raw)
+            sid = str(raw.get("series_id") or (raw.get("renderer") or {}).get("series_id") or "").strip()
+            if sid:
+                series_groups.setdefault(sid, []).append((key, raw))
+
+        blocking_msgs: list[str] = []
+        warning_msgs: list[str] = []
+        for record in image_records:
+            key = str(record.get("path") or "")
+            if key not in spec_by_img:
+                continue
+            sp_path, spec_dict = spec_by_img[key]
+            sid = str(spec_dict.get("series_id") or (spec_dict.get("renderer") or {}).get("series_id") or "").strip()
+            peers = [s for k, s in series_groups.get(sid, []) if k != key] if sid else None
+            try:
+                gate_res = self.review_cartography_10d(
+                    key,
+                    spec=spec_dict,
+                    spec_path=sp_path,
+                    peer_specs=peers or None,
+                    run_vlm=self.carto_critic_enabled,
+                )
+            except Exception as exc:  # pragma: no cover
+                logger.debug("carto gate check failed: %s", exc)
+                continue
+            record["carto_gate"] = gate_res
+            if not gate_res.get("passed"):
+                name = Path(key).name
+                failed_ids = ",".join(gate_res.get("failed_ids") or [])
+                msg = f"制图硬门禁（{name}）: 未通过 [{failed_ids}]"
+                if self.carto_gate_mode == "block":
+                    blocking_msgs.append(msg)
+                else:
+                    warning_msgs.append(msg)
+        return blocking_msgs, warning_msgs
+
     # ----------------------------------------------------------------- verify
     def compliance_check(self, artifacts: list[str]) -> dict[str, Any]:
         """汇总本次产物的合规自检（``create_map`` 写的 ``.compliance.json`` 边车）。
@@ -820,9 +1348,85 @@ class Verifier:
 
     def verify(self, state: Any) -> dict[str, Any]:
         """Full verification of the current state."""
+        _verify_started = time.monotonic()
+        prev_active = self._active_verify_started
+        self._active_verify_started = _verify_started
+        self._verify_calls += 1
+        try:
+            return self._verify_impl(state)
+        finally:
+            self._active_verify_started = prev_active
+            self._verify_elapsed_seconds += max(0.0, time.monotonic() - _verify_started)
+
+    @staticmethod
+    def _dedupe_paths(paths: list[str]) -> list[str]:
+        """按解析后的小写路径去重，防止相对/绝对写法重复导致 structural_check 缓存 miss。"""
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in paths:
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            try:
+                key = str(Path(text).resolve()).lower().replace("\\", "/")
+            except OSError:
+                key = text.lower().replace("\\", "/")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+        return out
+
+    def _filter_non_deliverable_structural(self, paths: list[str]) -> list[str]:
+        """当已有正式交付物时，剔除 _work/ 等过程件及与 .shp 同名的伴生 .dbf（避免无谓 ArcPy 扫描）。"""
+        from .tools import _is_temp_output_segment
+
+        out_root = (self.workspace / "output").resolve()
+        shp_stems: set[tuple[str, str]] = set()
+        for p in paths:
+            target = Path(p)
+            if target.suffix.lower() == ".shp":
+                try:
+                    shp_stems.add((str(target.parent.resolve()).lower(), target.stem.lower()))
+                except OSError:
+                    shp_stems.add((str(target.parent).lower(), target.stem.lower()))
+
+        formal: list[str] = []
+        for p in paths:
+            target = Path(p)
+            try:
+                resolved = target.resolve()
+            except OSError:
+                resolved = target
+            # 跳过伴生 .dbf
+            if target.suffix.lower() == ".dbf":
+                parent_key = str(resolved.parent).lower()
+                if (parent_key, target.stem.lower()) in shp_stems or resolved.with_suffix(".shp").is_file():
+                    continue
+            # 跳过 output/ 下的 _work/ 等临时子目录/过程件
+            try:
+                rel = resolved.relative_to(out_root)
+                if any(_is_temp_output_segment(part) for part in rel.parts):
+                    continue
+            except ValueError:
+                pass
+            formal.append(p)
+        return formal or paths
+
+    def _verify_impl(self, state: Any) -> dict[str, Any]:
         # 已删除的产物（如误建后又清理的目录）要从产物清单里剔除，
         # 否则验收会一直报错，把 agent 逼去追根本不存在的文件。
-        artifacts = [path for path in (getattr(state, "artifacts", []) or []) if _artifact_exists(str(path))]
+        def _resolve_ws(raw_path: str) -> str:
+            p = Path(raw_path)
+            return raw_path if p.is_absolute() else str(self.workspace / p)
+
+        artifacts = self._dedupe_paths(
+            [
+                _resolve_ws(str(path))
+                for path in (getattr(state, "artifacts", []) or [])
+                if str(path).strip() and _artifact_exists(_resolve_ws(str(path)))
+            ]
+        )
         if state is not None and hasattr(state, "artifacts"):
             state.artifacts = artifacts
         since = self._run_started_at(state)
@@ -852,13 +1456,16 @@ class Verifier:
             inside.append(path)
             if not resolved.startswith(out_root):
                 problems.append(f"产出不在 output 目录内: {path}")
+        inside = self._dedupe_paths(inside)
         if state is not None and hasattr(state, "artifacts"):
             state.artifacts = inside
-        artifacts = inside
+        artifacts = self._filter_non_deliverable_structural(inside)
         if not artifacts:
             problems.append("没有任何产出文件")
         # 结构体检要在剔除外部路径**之后**做，否则会去读 Blank.aprx 之类的无关文件。
+        _t_struct = time.monotonic()
         structural = self.structural_check(artifacts)
+        struct_s = round(max(0.0, time.monotonic() - _t_struct), 3)
         # 内核（有 arcpy）才判得准 GDB 内的要素类/栅格是否存在。模型中途建的
         # 中间产物（tmp_train / idw_p1 之类）删掉后仍留在 artifacts 里，若在此
         # 报“产出不存在”，验收就永远不过 —— 14 届任务二a 实测：模型被逼着重建
@@ -883,8 +1490,12 @@ class Verifier:
                     f"图片可能为空白: {record.get('path')} ({record['image'].get('reason')})"
                 )
 
+        _t_sem = time.monotonic()
         semantic = self.semantic_check(state, structural)
+        sem_s = round(max(0.0, time.monotonic() - _t_sem), 3)
+        _t_hyg = time.monotonic()
         hygiene = self.hygiene_findings()
+        hyg_s = round(max(0.0, time.monotonic() - _t_hyg), 3)
         if hygiene.get("problems") and self.hygiene_mode == "block":
             problems.extend(f"交付卫生: {item}" for item in hygiene["problems"])
 
@@ -894,10 +1505,90 @@ class Verifier:
             item for item in (compliance.get("findings") or []) if item.get("level") == "block"
         ]
 
+        # 确定性空间物理与守恒硬门禁（DAIR-564 §3.1，默认开启，<2s，0 LLM token）
+        # + 兼容 DAIR-562 F5 的 conservation_checks 输出结构。
+        _t_cons = time.monotonic()
+        conservation_checks: list[dict[str, Any]] = []
+        conservation_failed: list[dict[str, Any]] = []
+        invariant_audit_dict: dict[str, Any] | None = None
+        invariant_blocking: list[dict[str, Any]] = []
+        invariant_advisory: list[str] = []
+        gis_contract_block = False
+        try:
+            from .cheap_facts import run_workspace_conservation_checks
+
+            conservation_checks = run_workspace_conservation_checks(self.workspace)
+            conservation_failed = [item for item in conservation_checks if not item.get("ok")]
+        except Exception as exc:  # pragma: no cover - 检查异常不应拖垮验收
+            logger.debug("workspace conservation checks failed: %s", exc)
+
+        if self.invariant_gate_enabled:
+            try:
+                from ..review.invariants import run_invariant_audit
+
+                prov_snap = (
+                    getattr(self.provenance_tracker, "snapshot", None)
+                    if self.provenance_tracker is not None
+                    else None
+                )
+                prov_len = len(getattr(prov_snap, "events", ()) or ()) if prov_snap is not None else 0
+                inv_key = (self._structural_key(artifacts), prov_len, bool(self.provenance_autofill_missing))
+                cached_inv = self._invariant_cache.get(inv_key)
+                if cached_inv is not None:
+                    invariant_audit_dict = dict(cached_inv)
+                else:
+                    remaining_inv = self._remaining_verify_budget()
+                    use_fast_sub = remaining_inv is None or remaining_inv >= 3.0
+                    topo_cap = min(1.5, max(0.2, remaining_inv * 0.4)) if remaining_inv is not None else 2.0
+                    inv_report = run_invariant_audit(
+                        self.workspace,
+                        provenance=prov_snap,
+                        provenance_mode="autofill_missing" if self.provenance_autofill_missing else "verify",
+                        max_topo_seconds=topo_cap,
+                        allow_fast_python=use_fast_sub,
+                        seal_evidence=True,
+                    )
+                    invariant_audit_dict = inv_report.to_dict()
+                    self._invariant_cache[inv_key] = dict(invariant_audit_dict)
+                    # 若封存 _harness_evidence 刷新了 decisions.json，同步更新 structural 缓存键，避免下一次 verify 误 miss
+                    post_struct_key = self._structural_key(artifacts)
+                    if post_struct_key not in self._structural_cache:
+                        self._structural_cache[post_struct_key] = [dict(record) for record in structural]
+                        self._invariant_cache[(post_struct_key, prov_len, bool(self.provenance_autofill_missing))] = dict(
+                            invariant_audit_dict
+                        )
+                gis_contract_block = bool(invariant_audit_dict.get("gis_contract_block"))
+                for finding in invariant_audit_dict.get("blocking_failures") or []:
+                    invariant_blocking.append(finding)
+                    msg = f"{finding.get('code')}: {finding.get('message')}"
+                    if msg not in problems:
+                        problems.append(msg)
+                for warn in invariant_audit_dict.get("advisory_warnings") or []:
+                    invariant_advisory.append(f"{warn.get('code')}: {warn.get('message')}")
+            except Exception as exc:  # pragma: no cover - 检查异常不应拖垮验收
+                logger.debug("invariant audit failed: %s", exc)
+
+        # 仅在 invariant_gate 未覆盖到某条 conservation_failed 时补入 problems（防重复展示）
+        existing_problem_text = " ".join(problems)
+        for item in conservation_failed:
+            msg = f"{item.get('type')}: {item.get('detail')}"
+            if msg not in existing_problem_text:
+                problems.append(msg)
+        if conservation_failed:
+            gis_contract_block = True
+        cons_s = round(max(0.0, time.monotonic() - _t_cons), 3)
+
         # 图面识图质检：中文是否可读、图例/图名是否齐全（模型支持识图时）
+        _t_vis = time.monotonic()
         vision_warnings: list[str] = []
         image_records = [r for r in structural if isinstance(r.get("image"), dict)]
+        carto_blocks, carto_warns = self._carto_gate_checks(image_records)
+        if carto_blocks:
+            problems.extend(carto_blocks)
+        if carto_warns:
+            vision_warnings.extend(carto_warns)
         self._vision_verdicts(image_records)
+        vis_s = round(max(0.0, time.monotonic() - _t_vis), 3)
         for record in image_records:
             verdict = record.get("vision")
             if not isinstance(verdict, dict):
@@ -929,12 +1620,32 @@ class Verifier:
             for item in (semantic.get("per_requirement") or [])
             if str(item.get("status", "")).upper() == "FAIL"
         ]
+        semantic_status = str(semantic.get("status") or "")
+        if not semantic_status:
+            if semantic.get("unavailable"):
+                semantic_status = "unavailable"
+            elif semantic.get("skipped"):
+                semantic_status = "skipped"
+            elif semantic.get("pass") is True:
+                semantic_status = "passed"
+            elif semantic.get("pass") is False:
+                semantic_status = "failed"
+            else:
+                semantic_status = "skipped"
+        semantic_failed = (semantic.get("pass") is False) or (semantic_status == "failed")
+        semantic_verified = (semantic_status == "passed") and (semantic.get("pass") is True)
+        semantic_unavailable = (semantic_status == "unavailable") or bool(semantic.get("unavailable"))
         passed = (
-            bool(semantic.get("pass", True))
+            not semantic_failed
             and not problems
             and not missing
             and not failed_reqs
             and not blocked_findings
+        )
+        verification_level = (
+            "full"
+            if (passed and semantic_verified)
+            else ("deterministic_only" if passed else "failed")
         )
 
         summary_bits = []
@@ -949,6 +1660,8 @@ class Verifier:
             summary_bits.append(prefix + str(hygiene["summary"])[:240])
         if vision_warnings:
             summary_bits.append("图面提醒: " + "；".join(vision_warnings[:2])[:240])
+        if invariant_advisory:
+            summary_bits.append("物理提醒: " + "；".join(invariant_advisory[:2])[:240])
         if compliance.get("checked") and (compliance.get("findings") or compliance.get("problems")):
             # 阻断项放最前面：它是这次验收最硬的理由；提示级放最后，不扰民
             if blocked_findings:
@@ -956,9 +1669,18 @@ class Verifier:
             else:
                 summary_bits.append(str(compliance.get("summary", ""))[:300])
         if passed:
-            # 通过也要把提醒带上（合规警告/卫生提醒/图面提醒）：只报"验收通过"
-            # 等于把非阻断问题吞掉，用户看不到“图能交付但缺什么”。
-            summary = "验收通过" + (f"（{' | '.join(summary_bits)}）" if summary_bits else "")
+            if semantic_unavailable:
+                sem_reason = str(semantic.get("error") or semantic.get("note") or semantic_status)[:140]
+                sem_label = "不可用" if semantic_status == "unavailable" else "已跳过"
+                tail = f" | {' | '.join(summary_bits)}" if summary_bits else ""
+                summary = (
+                    f"确定性检查通过，但语义验收{sem_label}"
+                    f"（{semantic_status}: {sem_reason}，未计入完整验收通过{tail}）"
+                )
+            else:
+                # 通过也要把提醒带上（合规警告/卫生提醒/图面提醒）：只报"验收通过"
+                # 等于把非阻断问题吞掉，用户看不到“图能交付但缺什么”。
+                summary = "验收通过" + (f"（{' | '.join(summary_bits)}）" if summary_bits else "")
         else:
             summary = "验收未通过：" + " | ".join(summary_bits)
 
@@ -976,12 +1698,28 @@ class Verifier:
             "summary": summary,
             "structural": structural,
             "semantic": semantic,
+            "semantic_status": semantic_status,
+            "semantic_verified": semantic_verified,
+            "semantic_unavailable": semantic_unavailable,
+            "verification_level": verification_level,
             "hygiene": hygiene,
             "compliance": compliance,
-            #: 合规阻断不许“同一理由重复拒三次就降级放行”（见 loop._handle_finish）：
-            #: 版面问题可以商量，未审图的国界图不行。
-            "hard_block": bool(blocked_findings),
+            "conservation_checks": conservation_checks,
+            "invariant_audit": invariant_audit_dict,
+            #: GIS 合约类硬阻断（DAIR-564 §3.1）：5 类物理/守恒/溯源违规永久禁止走同理由重复降级放行。
+            "gis_contract_block": bool(gis_contract_block),
+            #: 合规阻断或确定性守恒/量纲/GIS合约失败不许“同一理由重复拒三次就降级放行”（见 loop._handle_finish）。
+            "hard_block": bool(blocked_findings or conservation_failed or gis_contract_block),
             "missing": missing,
             "problems": problems,
             "repair_hint": repair_hint,
+            "unverifiable": list(semantic.get("unverifiable") or []),
+            "verify_elapsed_seconds": round(self._current_verify_elapsed(), 3),
+            "verify_breakdown": {
+                "structural_s": struct_s,
+                "semantic_s": sem_s,
+                "hygiene_s": hyg_s,
+                "conservation_s": cons_s,
+                "vision_s": vis_s,
+            },
         }

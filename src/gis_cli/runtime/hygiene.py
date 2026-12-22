@@ -57,13 +57,27 @@ def _looks_like_probe(name: str) -> bool:
     return False
 
 
-def dir_inventory(code_runner: Any, target: str) -> tuple[dict | None, str]:
+def dir_inventory(
+    code_runner: Any, target: str, *, timeout: float = 60.0
+) -> tuple[dict | None, str]:
     """列出交付目录下的 GDB（含条目与体积）与散文件。
 
     GDB 条目需要 arcpy（要素类/栅格/表）；内核优先，失败退进程内 arcpy。
+    当目标目录在本地存在且不含任何 ``.gdb`` 目录时，直接用纯 Python 扫描（<1ms，零内核开销，
+    避免验收阶段多跑一次 ArcPy 往返）。
     返回 ``(inventory, error)``；``inventory`` 为 None 表示失败。
     """
-    if code_runner is not None:
+    local_has_gdb: bool | None = None
+    try:
+        if os.path.isdir(target):
+            local_has_gdb = any(
+                entry.lower().endswith(".gdb") and os.path.isdir(os.path.join(target, entry))
+                for entry in os.listdir(target)
+            )
+    except OSError:
+        local_has_gdb = None
+
+    if code_runner is not None and local_has_gdb is not False:
         lf = chr(10)
         code = lf.join(
             [
@@ -100,7 +114,7 @@ def dir_inventory(code_runner: Any, target: str) -> tuple[dict | None, str]:
             ]
         )
         try:
-            outcome = code_runner.run(code, timeout=300)
+            outcome = code_runner.run(code, timeout=max(1.0, float(timeout or 60.0)))
         except Exception as exc:  # pragma: no cover - 运行器异常
             outcome = None
             logger.debug("inventory via runner failed: %s", exc)

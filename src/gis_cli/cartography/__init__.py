@@ -18,8 +18,23 @@ import os
 from pathlib import Path
 from typing import Any
 
+from . import color_metrics
 from . import facts as _facts_mod
-from .design import design_layout, normalize_intent, suggest_fixes
+from . import gate as _gate_mod
+from . import render_py as _render_py_mod
+from . import visual_critic as _visual_critic_mod
+from .design import (
+    classify_diverging_zero_centered,
+    classify_fisher_jenks,
+    classify_head_tail,
+    classify_values,
+    compute_meridian_convergence,
+    compute_shared_series_bounds,
+    design_layout,
+    normalize_intent,
+    patch_spec_to_hints,
+    suggest_fixes,
+)
 from .profiles import DEFAULT_PROFILE_NAME, load_profile, profile_names
 from .styles import load_catalog
 
@@ -83,14 +98,41 @@ def create_map(
     facts: dict[str, Any] | None = None,
     max_rounds: int = MAX_REPAIR_ROUNDS,
     catalog_rows: list[dict[str, Any]] | None = None,
+    backend: str = "arcpy",
+    llm_client: Any = None,
+    table_summary: dict[str, Any] | None = None,
+    peer_specs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """出图（含版面自修复）：facts → design → render → qc →（不合格）微调重渲。
+
+    支持双后端：
+    - ``backend="arcpy"``（默认，保持既有行为）：走 ``apply.py`` CIM 后端产出图片与 ``.aprx``；
+    - ``backend="python"``（模块 D 无头出版级后端）：走 ``render_py.py + gate.py + visual_critic.py``，
+      完全解除对 ``.aprx`` / ``arcpy`` 依赖，支持 H1–H14 硬门禁与 10 维 VLM 盲评重绘闭环。
 
     出图后还会跑一次**合规自检**（P1-2）：结论写在 ``result["compliance"]``，
     并以 ``<图名>.compliance.json`` 边车落盘，供 ``verify_outputs`` / ``finish``
     汇总。``catalog_rows`` 是数据目录里与本次图层相关的登记记录（None = 没拿到，
     来源类规则不下结论）。合规自检**不改变出图成败**，是否阻断由调用方决定。
     """
+    if str(backend or "arcpy").strip().lower() == "python":
+        normalized = normalize_intent(intent)
+        if field and not normalized.get("field"):
+            normalized["field"] = field
+        py_res = _visual_critic_mod.render_and_refine_map(
+            layers,
+            normalized,
+            output_path=output_path,
+            facts=facts,
+            max_rounds=max(1, int(max_rounds or 3)),
+            llm_client=llm_client,
+            table_summary=table_summary,
+            peer_specs=peer_specs,
+        )
+        _compliance_selfcheck(py_res, layers=layers, intent=normalized, catalog_rows=catalog_rows)
+        py_res["summary_note"] = describe_spec(py_res.get("spec") or {})
+        return py_res
+
     from . import apply as _apply
     from . import qc as _qc
 
@@ -264,15 +306,42 @@ def describe_spec(spec: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+ciede2000 = color_metrics.ciede2000
+evaluate_hard_checks = _gate_mod.evaluate_hard_checks
+evaluate_gate = _gate_mod.evaluate_gate
+render_map_py = _render_py_mod.render_map
+render_series_py = _render_py_mod.render_series_py
+collect_facts_py = _render_py_mod.collect_facts_py
+review_map_10d = _visual_critic_mod.review_map_10d
+validate_review = _visual_critic_mod.validate_review
+render_and_refine_map = _visual_critic_mod.render_and_refine_map
+
 __all__ = [
     "collect_facts",
+    "collect_facts_py",
     "design_only",
     "create_map",
     "describe_spec",
     "design_layout",
     "normalize_intent",
     "suggest_fixes",
+    "patch_spec_to_hints",
+    "classify_fisher_jenks",
+    "classify_head_tail",
+    "classify_diverging_zero_centered",
+    "classify_values",
+    "compute_shared_series_bounds",
+    "compute_meridian_convergence",
     "load_profile",
     "profile_names",
     "DEFAULT_PROFILE_NAME",
+    "color_metrics",
+    "ciede2000",
+    "evaluate_hard_checks",
+    "evaluate_gate",
+    "render_map_py",
+    "render_series_py",
+    "review_map_10d",
+    "validate_review",
+    "render_and_refine_map",
 ]

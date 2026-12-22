@@ -273,6 +273,10 @@ def _raster_record(path):
     if desc is None:
         return None
     sr = getattr(desc, "spatialReference", None)
+    extent = None
+    ext = getattr(desc, "extent", None)
+    if ext is not None:
+        extent = _safe(lambda e=ext: [float(e.XMin), float(e.YMin), float(e.XMax), float(e.YMax)])
     stats = {{}}
     for prop in ("MINIMUM", "MAXIMUM", "MEAN", "STD", "NOData_VALUE"):
         val = _safe(lambda p=prop: _arcpy.management.GetRasterProperties(path, p).getOutput(0))
@@ -289,7 +293,7 @@ def _raster_record(path):
         "wkid": getattr(sr, "factoryCode", None) if sr else None,
         "geom_type": "Raster",
         "feature_count": None,
-        "extent": None,
+        "extent": extent,
         "fields": [],
         "raster": {{
             "band_count": _safe(lambda: int(desc.bandCount)),
@@ -679,7 +683,46 @@ def refresh_catalog(
         except Exception as exc:
             stats.errors.append(sanitize_text(f"{item.path}: {exc}")[:300])
 
+    def _merge_workspace_forensics() -> None:
+        """运行模块 A 空间数据体检器，并将异常指纹写入 DatasetRecord.extra['forensics'] 与 forensics.json。"""
+        if workspace is None:
+            return
+        try:
+            from ..forensics.profiler import run_workspace_forensics
+
+            ws_path = Path(workspace)
+            forensics_file = ws_path / ".gis_agent" / "forensics.json"
+            if stats.scanned == 0 and forensics_file.is_file() and not force:
+                return
+            in_dir = ws_path / "input"
+            target_dir = in_dir if in_dir.is_dir() else (Path(roots[0]) if len(roots) == 1 and Path(roots[0]).is_dir() else ws_path)
+            report = run_workspace_forensics(
+                ws_path,
+                input_dir=target_dir,
+                save=True,
+                allow_fast_python=False,
+            )
+            for rel_posix, ds in report.datasets.items():
+                summary = ds.catalog_summary()
+                for cand_key in (rel_posix, rel_posix.replace("/", os.sep), _key(ws_path / rel_posix)):
+                    rec = catalog.get(cand_key)
+                    if rec is None:
+                        continue
+                    extra = dict(rec.extra or {})
+                    extra["forensics"] = summary
+                    rec.extra = extra
+                    if not rec.extent and ds.raster is not None and ds.raster.extent:
+                        rec.extent = list(ds.raster.extent)
+                    if not rec.extent and ds.crs is not None and ds.crs.coord_bbox:
+                        rec.extent = list(ds.crs.coord_bbox)
+                    catalog.upsert(rec)
+                    break
+        except Exception:
+            # 体检异常绝不拖垮目录刷新主流程
+            pass
+
     if not to_scan:
+        _merge_workspace_forensics()
         return stats
 
     if kernel is None:
@@ -740,4 +783,5 @@ def refresh_catalog(
     # 成员数必须在写库**之后**算：先算的话，随后写失败的成员也被计入成员数，
     # 容器就被判成“已成功枚举”，缺失的那条以后不再重扫（DAIR-373）。
     _mark_gdb_members(stored)
+    _merge_workspace_forensics()
     return stats

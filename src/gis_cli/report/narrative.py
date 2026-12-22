@@ -231,7 +231,12 @@ def plain_verifications(
             lines.append(f"{len(images)} 张成果图检查过，不是空白图")
 
     texts = {str(getattr(r, "id", "")): str(getattr(r, "text", "")) for r in requirements}
-    per_req = (verdict.get("semantic") or {}).get("per_requirement") or []
+    sem = verdict.get("semantic") or {}
+    sem_status = str(verdict.get("semantic_status") or sem.get("status") or "")
+    if sem_status == "unavailable" or (sem_status == "skipped" and sem.get("unavailable")):
+        note = _short(str(sem.get("error") or sem.get("note") or sem_status), 100)
+        lines.append(f"语义验收未完成（{sem_status}：{note}），仅完成确定性检查，未计入完整语义验收通过。")
+    per_req = sem.get("per_requirement") or []
     for index, item in enumerate(per_req[:10], start=1):
         if not isinstance(item, dict):
             continue

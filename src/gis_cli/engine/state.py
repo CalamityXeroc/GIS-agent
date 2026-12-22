@@ -73,9 +73,12 @@ class Requirement:
     checks: list[dict[str, Any]] = field(default_factory=list)
     #: 软需求：无法机器化验收（``checks`` 为空时 extractor 也会标上）。
     soft: bool = False
+    #: 未能在题面/任务书原文中 grounding 的具体常量（文件名/字段名/EPSG/数值）；
+    #: 非空时该需求降级为 ``status="unverifiable"`` 且不得参与否决判决（DAIR-562 F1）。
+    unverifiable_constants: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "text": self.text,
             "acceptance": self.acceptance,
@@ -84,6 +87,9 @@ class Requirement:
             "checks": [dict(check) for check in self.checks if isinstance(check, dict)],
             "soft": bool(self.soft),
         }
+        if self.unverifiable_constants:
+            payload["unverifiable_constants"] = list(self.unverifiable_constants)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Requirement":
@@ -94,6 +100,12 @@ class Requirement:
             if isinstance(raw_checks, (list, tuple))
             else []
         )
+        raw_unv = data.get("unverifiable_constants")
+        unverifiable_constants = (
+            [str(item).strip() for item in raw_unv if str(item).strip()]
+            if isinstance(raw_unv, (list, tuple))
+            else []
+        )
         return cls(
             id=str(data.get("id", "") or ""),
             text=str(data.get("text", "") or ""),
@@ -102,6 +114,7 @@ class Requirement:
             status=str(data.get("status", "unknown") or "unknown"),
             checks=checks,
             soft=bool(data.get("soft", False)),
+            unverifiable_constants=unverifiable_constants,
         )
 
 
@@ -166,6 +179,13 @@ class TaskState:
     #: 分析正确性双复核的最近一次判定（W5；含 signature = 复核时的产物清单）。
     #: ``signature`` 与当前产物不一致 = 复核后又改了交付物，finish 前要重做。
     review: dict[str, Any] = field(default_factory=dict)
+    #: 本次 run 是否触发过内核超时挂死（DAIR-562 F3）。
+    kernel_wedged: bool = False
+    #: 验收结果摘要（DAIR-583 P1-4：显式记录 semantic_status / semantic_verified / verification_level）。
+    verification: dict[str, Any] = field(default_factory=dict)
+    #: 运行元数据（DAIR-565 §1.5）：``model_proof`` / ``ttc_plan`` / ``ttc_escalation``。
+    #: 落进 run JSON，基准侧据此判「A 道 best_of_n==1」；缺失即该格作废。
+    metadata: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=_now)
 
     # ------------------------------------------------------------- task list
@@ -197,8 +217,28 @@ class TaskState:
         self.tasklist = [by_id[i] for i in order if i in by_id]
 
     def add_artifact(self, path: str) -> None:
-        if path and path not in self.artifacts:
-            self.artifacts.append(path)
+        if not path:
+            return
+        if path in self.artifacts:
+            return
+        from pathlib import Path
+
+        def _norm(raw: str) -> str:
+            text = str(raw or "").strip().replace("\\", "/")
+            if not text:
+                return ""
+            p = Path(text)
+            if not p.is_absolute() and self.workspace:
+                p = Path(self.workspace) / p
+            try:
+                return str(p.resolve()).lower().replace("\\", "/")
+            except OSError:
+                return str(p).lower().replace("\\", "/")
+
+        target_norm = _norm(path)
+        if any(_norm(existing) == target_norm for existing in self.artifacts):
+            return
+        self.artifacts.append(path)
 
     def add_requirements(self, items: list[dict[str, Any]]) -> None:
         existing = {r.id for r in self.requirements}
@@ -258,16 +298,21 @@ class TaskState:
             "methodology": self.methodology,
             "final_summary": self.final_summary,
             "review": dict(self.review),
+            "kernel_wedged": bool(self.kernel_wedged),
+            "verification": dict(self.verification),
+            "metadata": dict(self.metadata),
             "error": self.error,
             "created_at": self.created_at,
         }
 
     def save(self, path: str) -> None:
         from pathlib import Path
+        from .forensic_guard import harness_writable
 
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        with harness_writable(target):
+            target.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
     def load(cls, path: str) -> "TaskState":
@@ -288,6 +333,15 @@ class TaskState:
         state.methodology = str(data.get("methodology") or "")
         state.final_summary = str(data.get("final_summary") or "")
         state.review = dict(data.get("review") or {}) if isinstance(data.get("review"), dict) else {}
+        state.kernel_wedged = bool(data.get("kernel_wedged", False))
+        state.verification = (
+            dict(data.get("verification") or {})
+            if isinstance(data.get("verification"), dict)
+            else {}
+        )
+        state.metadata = (
+            dict(data.get("metadata") or {}) if isinstance(data.get("metadata"), dict) else {}
+        )
         state.error = str(data.get("error") or "")
         state.created_at = str(data.get("created_at") or "")
         return state

@@ -55,6 +55,77 @@
   "engine": {
     "max_turns": 60,
     "max_repairs": 4,
+    "profile": "standard",
+    "profiles": {
+      "standard": {
+        "best_of_n": 1,
+        "reasoning_effort": "low",
+        "reasoning_effort_by_task": {
+          "agent": "low"
+        },
+        "run_deadline_seconds": 1200,
+        "max_turns": 60,
+        "kernel_exec_timeout_seconds": 120,
+        "llm_max_concurrency": 1,
+        "subagent_max_per_run": 3,
+        "ttc": {
+          "cross_engine": false,
+          "hetero_critic": false,
+          "refutation": false,
+          "redraw_rounds": 1,
+          "max_llm_calls_per_task": 30,
+          "max_tokens_multiplier": 1.0
+        }
+      },
+      "verified_single": {
+        "best_of_n": 1,
+        "reasoning_effort": "low",
+        "reasoning_effort_by_task": {
+          "agent": "low"
+        },
+        "run_deadline_seconds": 1200,
+        "max_turns": 60,
+        "kernel_exec_timeout_seconds": 120,
+        "llm_max_concurrency": 1,
+        "subagent_max_per_run": 3,
+        "ttc": {
+          "cross_engine": false,
+          "hetero_critic": false,
+          "refutation": true,
+          "redraw_rounds": 1,
+          "max_llm_calls_per_task": 30,
+          "max_tokens_multiplier": 1.0
+        }
+      },
+      "high_assurance": {
+        "best_of_n": 4,
+        "reasoning_effort": "max",
+        "reasoning_effort_by_task": {
+          "agent": "max",
+          "planning": "max",
+          "verify": "max",
+          "recovery": "max",
+          "critic": "max"
+        },
+        "run_deadline_seconds": 3600,
+        "max_turns": 120,
+        "kernel_exec_timeout_seconds": 120,
+        "llm_max_concurrency": 4,
+        "subagent_max_per_run": 4,
+        "ttc": {
+          "cross_engine": true,
+          "hetero_critic": true,
+          "refutation": true,
+          "redraw_rounds": 3,
+          "max_llm_calls_per_task": 40,
+          "max_tokens_multiplier": 8.0
+        }
+      }
+    },
+    "reasoning_effort": "low",
+    "reasoning_effort_by_task": {
+      "agent": "low"
+    },
     "kernel_exec_timeout_seconds": 600,
     "run_deadline_seconds": 7200,
     "auto_backup_destructive": true,
@@ -66,7 +137,8 @@
       "model_failure_threshold": "主模型连续超时/连断达到该次数就冷却，直接走备用模型（写在本段或 llm 根段都行）。",
       "model_cooldown_seconds": "首次冷却时长；同一模型反复失败会指数升级（上限 model_cooldown_max_seconds=3600）。",
       "vision_check": "图面识图质检：warn（默认，让识图模型看图并提醒中文是否可读/图面是否被裁）| block（计入验收失败）| off。需在配置里设 \"vision\": true 且模型支持识图。",
-      "reasoning_effort": "思考档位（minimal/low/medium/high/xhigh/max），部分推理模型不传就没有思考内容。留空则不传该字段；换到不认此参数的网关时必须留空。"
+      "reasoning_effort": "本网关实测只有 low/high/max 有效（max 为 2.91× 推理量）；medium 是坏值（思考吃满预算且 content 为空），会被档位层改写并留证。",
+      "profile": "三车道：standard（A 道公平对照，锁 best_of_n=1 / low）/ verified_single（B 道同算力 + 确定性反证）/ high_assurance（C 道不计成本，锁 reasoning_effort=max）。可用环境变量 GIS_AGENT_PROFILE 覆盖。"
     },
     "vision_check": "block"
   },
