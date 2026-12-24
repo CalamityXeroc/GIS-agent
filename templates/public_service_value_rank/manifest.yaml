@@ -8,11 +8,9 @@ description: >-
   回答「哪些社区的绿地服务价值最高、哪些最该整改」。
   只做服务价值这一维的排名；人均绿地指数（PER_CAPITA）那一维不在本模板内。
 version: "1.0"
-# 只声明 arcpy：链上有 3 个 arcpy-only 配方——feature_to_centroid（要素转点）、
-# rank_top_bottom_flag（排名标记）、select_by_attribute（属性筛选导出），
-# 它们没有 GDAL 版，写 [arcpy, gdal] 会让 GDAL-only 机器跑到第 3 步才炸。
-# 预检阶段就会因为「某步配方只有 arcpy」而整条链拒绝执行，并报「需 ArcGIS」。
-backend: [arcpy]
+# 双后端：arcpy 端沿用 FileGDB（先建 result_data.gdb）；gdal 端通过 when_backend 跳过建库，
+# 其余步骤经 params_by_backend.gdal 统一映射为 $out/<name>.gpkg 零授权产物。
+backend: [arcpy, gdal]
 
 data:
   communities:
@@ -63,6 +61,7 @@ pipeline:
   # 它拒绝 .dbf / 内存工作空间，所以先显式建结果库，而不是等它报错。
   - id: result_gdb
     recipe_id: create_file_gdb
+    when_backend: [arcpy]
     params:
       gdb_path: $out/result_data.gdb
       recreate: true
@@ -72,6 +71,9 @@ pipeline:
       input_path: $data.communities
       output_path: $out/result_data.gdb/communities_proj
       target_srid: $data.target_srid
+    params_by_backend:
+      gdal:
+        output_path: $out/communities_proj.gpkg
   # 中心点必须从**投影后**的社区面转出来：点与栅格的坐标系要逐字一致
   # （point_buffer_raster_sum 直接比对两个图层的坐标系名称）。
   - id: centroids
@@ -79,6 +81,9 @@ pipeline:
     params:
       input_path: $steps.project_communities.output
       output_path: $out/result_data.gdb/comm_centroid
+    params_by_backend:
+      gdal:
+        output_path: $out/comm_centroid.gpkg
   # 源任务明说不要用「缓冲区面转栅格」：一个像元只能归属一个分区，几千个互相重叠的
   # 500 米缓冲区会丢数（这也是不需要 comm_buffer_500 面图层的原因）。
   - id: service_pop
@@ -89,6 +94,9 @@ pipeline:
       raster_path: $data.elderly_raster
       radius: $data.service_radius
       output_table: $out/result_data.gdb/buffer_elder_tbl
+    params_by_backend:
+      gdal:
+        output_table: $out/buffer_elder_tbl.gpkg
   - id: service_join
     recipe_id: attribute_join_table
     params:
@@ -98,6 +106,9 @@ pipeline:
       join_key: $data.community_id_field
       join_fields: SUM_VALUE
       output_path: $out/result_data.gdb/community_service
+    params_by_backend:
+      gdal:
+        output_path: $out/community_service.gpkg
   - id: service_value
     recipe_id: field_calculate
     params:
@@ -120,6 +131,9 @@ pipeline:
       bottom_n: $data.bottom_n
       bottom_include_null: true
       second_field: ELDER_COMM
+    params_by_backend:
+      gdal:
+        output_path: $out/community_rank.gpkg
   - id: top_communities
     recipe_id: select_by_attribute
     params:
@@ -127,6 +141,9 @@ pipeline:
       output_path: $out/result_data.gdb/top_communities
       where_clause: "TOP_FLAG = 1"
       expect_min: 1
+    params_by_backend:
+      gdal:
+        output_path: $out/top_communities.gpkg
   - id: bottom_communities
     recipe_id: select_by_attribute
     params:
@@ -134,6 +151,9 @@ pipeline:
       output_path: $out/result_data.gdb/bottom_communities
       where_clause: "BOTTOM_FLAG = 1"
       expect_min: 1
+    params_by_backend:
+      gdal:
+        output_path: $out/bottom_communities.gpkg
 
 assertions:
   # 缓冲区统计表：每个社区一行（点转丢了会少行），服务人口合计不能为 0

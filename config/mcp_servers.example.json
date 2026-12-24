@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "servers": {
+    "qgis": {
+      "enabled": false,
+      "command": "python",
+      "args": ["-m", "qgis_mcp_server", "--stdio"],
+      "env": {
+        "QGIS_MCP_MODE": "readonly"
+      },
+      "readonly_only": true,
+      "allowed_write_tools": [],
+      "timeout_seconds": 30.0,
+      "max_output_bytes": 8192,
+      "max_consecutive_failures": 3
+    },
+    "postgis": {
+      "enabled": false,
+      "command": "python",
+      "args": ["-m", "postgis_mcp_server"],
+      "env": {
+        "PGHOST": "localhost",
+        "PGDATABASE": "gis",
+        "PGUSER": "<set-in-local-config>",
+        "PGPASSWORD": "<set-in-local-config>"
+      },
+      "readonly_only": true,
+      "allowed_write_tools": [],
+      "timeout_seconds": 30.0,
+      "max_output_bytes": 8192,
+      "max_consecutive_failures": 3
+    },
+    "geocoder": {
+      "enabled": false,
+      "command": "python",
+      "args": ["-m", "geocoder_mcp_server", "--stdio"],
+      "env": {
+        "GEOCODER_API_KEY": "<set-in-local-config>"
+      },
+      "readonly_only": true,
+      "allowed_write_tools": [],
+      "timeout_seconds": 20.0,
+      "max_output_bytes": 8192,
+      "max_consecutive_failures": 3
+    }
+  }
+}

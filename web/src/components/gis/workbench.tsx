@@ -1,3 +1,4 @@
+import { useNavigate } from '@tanstack/react-router'
 import {
   BoxSelect,
   ChevronsDownUp,
@@ -8,6 +9,7 @@ import {
   Map,
   Maximize2,
   Menu,
+  MessageSquarePlus,
   MousePointer2,
   Moon,
   PanelLeft,
@@ -183,6 +185,8 @@ export function GisWorkbench() {
   const sendCommand = useGisStore((state) => state.sendCommand)
   const mapTool = useGisStore((state) => state.mapTool)
   const setMapTool = useGisStore((state) => state.setMapTool)
+  const captureViewportContext = useGisStore((state) => state.captureViewportContext)
+  const navigate = useNavigate()
 
   const [collapseSeq, setCollapseSeq] = useState(0)
   const [navOpen, setNavOpen] = useState(false)
@@ -308,6 +312,11 @@ export function GisWorkbench() {
 
   const handleZoomAll = () => sendCommand('fit-all')
 
+  const handleAskWithViewport = () => {
+    captureViewportContext()
+    void navigate({ to: '/runs/new' })
+  }
+
   const catalogCount = items.length
 
   return (
@@ -393,6 +402,13 @@ export function GisWorkbench() {
           onClick={() => {
             if (activeLayer) sendCommand('fit-layer', activeLayer.uid)
           }}
+        />
+        <Divider />
+        <ToolButton
+          icon={MessageSquarePlus}
+          label="以此视口提问"
+          title="快照当前视口、可见图层与选中要素，带入新建运行"
+          onClick={handleAskWithViewport}
         />
         <span className="flex-1" />
         <div className="flex shrink-0 items-center gap-1 pl-2">

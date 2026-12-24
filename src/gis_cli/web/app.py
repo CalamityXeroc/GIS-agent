@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import catalog_api, config_api, jobs, metrics, preview_api, sse, trace_api
+from . import audit_api, catalog_api, config_api, jobs, metrics, preview_api, sse, trace_api
 from .event_bus import EventBus
 from .security import load_or_create_token, token_matches
 
@@ -115,6 +115,7 @@ def create_app(
         return await call_next(request)
 
     app.include_router(trace_api.build_router(ws))
+    app.include_router(audit_api.build_router(ws))
     app.include_router(metrics.build_router(ws, config_path))
     app.include_router(catalog_api.build_router(ws, runtime=preview_runtime, scanner=scan_service))
     app.include_router(preview_api.build_router(ws, runtime=preview_runtime))

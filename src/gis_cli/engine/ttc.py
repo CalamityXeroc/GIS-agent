@@ -236,6 +236,7 @@ def evaluate_t0_triggers(forensics: Any | None) -> list[dict[str, Any]]:
     def _add(trigger_id: str, path: str, **evidence: Any) -> None:
         triggers.append({"id": trigger_id, "path": path, "evidence": evidence})
 
+    raster_infos: list[dict[str, Any]] = []
     for path, dataset in items:
         verdict = str(_get(dataset, "crs", "crs_verdict", default="") or "").upper()
         if verdict == "CONTRADICTED_LIE":
@@ -262,10 +263,53 @@ def evaluate_t0_triggers(forensics: Any | None) -> list[dict[str, Any]]:
             _add(T0_OVERLAP, path, overlap_ratio=overlap,
                  overlap_pair_count=_get(dataset, "topology", "overlap_pair_count", default=0))
 
-        nature = str(_get(dataset, "raster", "data_nature", default="") or "").upper()
-        resampling = str(_get(dataset, "raster", "recommended_resampling", default="") or "").upper()
+        raster = _get(dataset, "raster", default=None)
+        nature = str(_get(raster, "data_nature", default="") or "").upper()
+        resampling = str(_get(raster, "recommended_resampling", default="") or "").upper()
         if nature == "CATEGORICAL" and resampling not in {"NEAREST", "MODE"}:
             _add(T0_CATEGORICAL_RESAMPLE, path, data_nature=nature, recommended_resampling=resampling)
+        if raster is not None:
+            csm = _get(raster, "cell_size_meters_at_center_lat", default=None)
+            csn = _get(raster, "cell_size_native", default=None)
+            cell = csm if isinstance(csm, (list, tuple)) and len(csm) >= 2 else csn
+            cell_xy: tuple[float, float] | None = None
+            if isinstance(cell, (list, tuple)) and len(cell) >= 2:
+                cx, cy = _as_float(cell[0]), _as_float(cell[1])
+                if cx is not None and cy is not None and cx > 0 and cy > 0:
+                    cell_xy = (cx, cy)
+            wkid = _get(dataset, "crs", "inferred_wkid", default=None) or _get(dataset, "crs", "declared_wkid", default=None)
+            raster_infos.append({"path": path, "nature": nature, "cell": cell_xy, "wkid": wkid})
+
+    # 分类栅格跨分辨率 / 跨 CRS 重采样：多栅格中存在分类/二值栅格，且分辨率或坐标系不一致，
+    # 说明对齐/叠加必然触发分类栅格重采样（NEAREST vs MODE 口径分歧），应触发 T0_CATEGORICAL_RESAMPLE。
+    if not any(item["id"] == T0_CATEGORICAL_RESAMPLE for item in triggers) and len(raster_infos) >= 2:
+        cat_rasters = [info for info in raster_infos if info["nature"] in {"CATEGORICAL", "BINARY_MASK"}]
+        if cat_rasters:
+            cells = [(info["path"], info["cell"]) for info in raster_infos if info["cell"] is not None]
+            res_mismatch = False
+            for i in range(len(cells)):
+                for j in range(i + 1, len(cells)):
+                    (cx_a, cy_a), (cx_b, cy_b) = cells[i][1], cells[j][1]
+                    if _relative_diff(cx_a, cx_b) > 0.01 or _relative_diff(cy_a, cy_b) > 0.01:
+                        res_mismatch = True
+                        break
+                if res_mismatch:
+                    break
+            wkids = {info["wkid"] for info in raster_infos if info["wkid"] is not None}
+            crs_mismatch = len(wkids) >= 2
+            if res_mismatch or crs_mismatch:
+                _add(
+                    T0_CATEGORICAL_RESAMPLE,
+                    cat_rasters[0]["path"],
+                    reason=(
+                        "cross_resolution_categorical_resample"
+                        if res_mismatch
+                        else "cross_crs_categorical_resample"
+                    ),
+                    categorical_rasters=[info["path"] for info in cat_rasters],
+                    resolutions={p: list(c) for p, c in cells},
+                    wkids=sorted(int(w) for w in wkids) if crs_mismatch else [],
+                )
 
     for alert in _get(forensics, "cross_layer_alerts", default=[]) or []:
         code = str(_get(alert, "code", default="") or "").upper()

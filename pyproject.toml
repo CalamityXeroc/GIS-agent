@@ -143,6 +143,21 @@ engine = [
   "numpy>=1.26",
   "pyyaml>=6.0.1",
 ]
+#: MCP 生态互操作（可选）：核心 ``giscli mcp serve`` 是纯标准库 stdio JSON-RPC 2.0
+#: 实现，零额外依赖即可运行；此 extra 仅在需要官方 MCP SDK 互操作的场景安装。
+mcp = [
+  "mcp>=1.2",
+]
+#: 云原生与企业级数据接入可选依赖（P4-1a / P4-1b）：
+#: 全部按函数体内延迟导入，绝不加入核心 dependencies。
+cloud = [
+  "duckdb>=1.1",
+  "pyarrow>=16.0",
+  "httpx>=0.27",
+  "pystac-client>=0.8",
+  "psycopg[binary]>=3.2",
+  "psycopg2-binary>=2.9",
+]
 
 [project.scripts]
 # 只保留新引擎入口。旧引擎（plan-then-execute）已下线，其命令

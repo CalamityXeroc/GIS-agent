@@ -47,6 +47,10 @@ _NON_OUTPUT_EXT = {".tmp", ".bak", ".log", ".pkl", ".pyc"}
 #: 分析正确性双复核（W5）的工具：默认关，关闭时由 runner 从工具表剔除
 #: （与 delegate 同一处理：留着只会让模型白花一轮去调一个不可用的工具）。
 REVIEW_TOOL_NAMES = ("assertion_check", "review_result")
+#: 民生模板工具（保留给 CLI/Web 入口，slim 自主代理面默认隐藏，可由配置打开）。
+TEMPLATE_TOOL_NAMES: frozenset[str] = frozenset({"list_templates", "run_template"})
+#: 高级工程制图微调/核验工具（工作区存在 .aprx 或显式开启时挂入；一般制图走 create_map）。
+ADVANCED_MAP_TOOL_NAMES: frozenset[str] = frozenset({"map_design", "check_map_project"})
 
 #: 代码里的 .gdb 路径（绝对或相对）。只用来做“是不是假库”的预检。
 _GDB_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\"'\n]*?\.gdb|[\w][\w./\\-]*\.gdb", re.IGNORECASE)
@@ -766,11 +770,20 @@ class EngineContext:
     #: ``run_recipe`` 缺的必填参数按数据契约自动绑定（S5-B）。
     #: **唯一定位才填**；关掉即退回旧行为：params 原样传给配方。
     recipe_autobind: bool = True
+    #: ``execute_code`` 成功后是否附加事后配方软提示（P1-0 默认关，full 模式恢复）。
+    recipe_soft_hint_enabled: bool = False
+    #: ``run_skill`` 是否扫描宿主机全局技能目录（与 ``LoopConfig.skills_include_global`` 对齐）。
+    skills_include_global: bool = False
     #: Harness 级执行血缘采集器（DAIR-564 §3.2）。
     provenance: Any = None
     provenance_autofill_missing: bool = False
     #: `.gis_agent/` 取证目录只读冻结标记（DAIR-583 P0-3：verify 失败后置 True）。
     gis_agent_frozen: bool = False
+    #: P3-3 执行权限档位、工作区路径监狱开关、权限闸门与生命周期 Hooks。
+    permission_mode: str = "auto"
+    workspace_jail: bool = True
+    permission_gate: Any = None
+    hooks: Any = None
     #: 当前 run 的 RunRecorder（供取证快照前刷新缓冲与记录篡改/冻结事件）。
     recorder: Any = None
     extra: dict[str, Any] = field(default_factory=dict)
@@ -1078,16 +1091,13 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="catalog_query",
-            description=(
-                "查询已扫描的数据目录，获取数据集的路径、几何类型、坐标系、要素数、字段名/类型/样本。"
-                "在写任何 ArcPy 代码之前，先用它确认真实字段名和坐标系，禁止猜测字段名。"
-            ),
+            description="查数据目录：返回路径/几何/坐标系/要素数/真实字段；写代码前先核实。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "按名称/路径关键词过滤，可空"},
-                    "kind": {"type": "string", "description": "vector / feature_class / raster / table / project"},
-                    "limit": {"type": "integer", "description": "最多返回条数，默认 20"},
+                    "query": {"type": "string", "description": "关键词，可空"},
+                    "kind": {"type": "string", "description": "vector/feature_class/raster/table/project"},
+                    "limit": {"type": "integer", "description": "条数上限，默认20"},
                 },
             },
             handler=_catalog_query,
@@ -1135,6 +1145,7 @@ def build_default_registry() -> EngineToolRegistry:
         from .forensic_guard import (
             detect_static_gis_agent_write,
             freeze_gis_agent_dir,
+            ForensicSnapshot,
             snapshot_forensic_files,
             verify_and_restore_forensic_files,
         )
@@ -1157,6 +1168,29 @@ def build_default_registry() -> EngineToolRegistry:
                 error={"type": "GisAgentTamperBlocked", "message": tamper_hit},
                 hint="严禁写入、修改或删除 .gis_agent/ 下的 traces/provenance/forensics/verdicts 等取证文件；请修正实际 GIS 分析代码与 output/ 产物。",
             )
+
+        # P3-3：工作区路径监狱静态扫描（0ms fail-closed，拦截越出 workspace 与临时目录的写/删/改权）
+        use_workspace_jail = bool(getattr(ctx, "workspace_jail", True))
+        if use_workspace_jail:
+            from .security import detect_workspace_escape_write
+
+            jail_hit = detect_workspace_escape_write(code, ctx.workspace)
+            if jail_hit:
+                if ctx.recorder is not None:
+                    ctx.recorder.record(
+                        "workspace_jail_blocked",
+                        {
+                            "source": "execute_code_static",
+                            "detail": jail_hit,
+                            "code_preview": code[:400],
+                        },
+                    )
+                return Observation(
+                    ok=False,
+                    summary=f"拒绝执行：{jail_hit}",
+                    error={"type": "WorkspaceJailViolation", "message": jail_hit},
+                    hint="工作区路径监狱禁止向工作区与系统临时目录之外写/删/改权（严禁修改宿主仓库 src/、tests/、benchmark/、.git/）。请将产出写入 workspace/output/。",
+                )
 
         # DAIR-562 F4：output/ write-once 保护。同一正式交付路径二次写入/删除必须显式
         # overwrite=true（并由系统先释放 ArcPy 锁句柄），防止运行中 wipe+CopyFeatures 锁死内核。
@@ -1208,18 +1242,33 @@ def build_default_registry() -> EngineToolRegistry:
                 if backed_up:
                     logger.info("backed up before overwriting: %s", backed_up)
 
-        # DAIR-562 F4：显式 overwrite=true 时先释放 ArcPy 工作区缓存与游标句柄再执行覆写。
+        # DAIR-562 F4 + DAIR-641：显式 overwrite=true 时先释句柄；仅当实际走 ArcPy 通道时才注入
+        # ClearWorkspaceCache，避免纯 OpenGeo 代码因前缀含 `import arcpy` 被误路由进 ArcPy 内核。
         run_code = code
         if overwrite and existing_write_targets:
-            handle_release = (
-                "import gc as _gc_rel\n"
-                "_gc_rel.collect()\n"
-                "try:\n"
-                "    import arcpy as _arcpy_rel\n"
-                "    _arcpy_rel.management.ClearWorkspaceCache()\n"
-                "except Exception:\n"
-                "    pass\n"
+            runner = ctx.code_runner
+            uses_fast_geo = bool(getattr(runner, "prefer_fast_geo", False)) or (
+                hasattr(runner, "fast") and not hasattr(runner, "arcpy")
             )
+            if uses_fast_geo:
+                from ..runtime.router import RouterMode, classify_engine
+
+                target, _reason = classify_engine(code, mode=RouterMode.NORMAL, prefer_fast_geo=True)
+                needs_arcpy_release = target == "arcpy"
+            else:
+                needs_arcpy_release = True
+            if needs_arcpy_release:
+                handle_release = (
+                    "import gc as _gc_rel\n"
+                    "_gc_rel.collect()\n"
+                    "try:\n"
+                    "    import arcpy as _arcpy_rel\n"
+                    "    _arcpy_rel.management.ClearWorkspaceCache()\n"
+                    "except Exception:\n"
+                    "    pass\n"
+                )
+            else:
+                handle_release = "import gc as _gc_rel\n_gc_rel.collect()\n"
             run_code = handle_release + code
 
         # DAIR-562 F2：写前快照 output/ 下包含 ops 等溯源字段的 JSON 文件
@@ -1232,9 +1281,25 @@ def build_default_registry() -> EngineToolRegistry:
         gis_frozen = bool(getattr(ctx, "gis_agent_frozen", False))
         if gis_frozen:
             freeze_gis_agent_dir(ctx.workspace)
-        forensic_snap = snapshot_forensic_files(ctx.workspace)
+        # 并行子代理模式下，兄弟子代理会合法并发追加各自的 trace/provenance：
+        # 仍保留静态 AST 与 FastGeo worker 运行期 tamper_attempts 双层拦截，
+        # 但跳过跨线程的 .gis_agent/ 全目录字节回滚快照，避免误伤兄弟 trace。
+        parallel_sub_dir = ctx.extra.get("subagent_state_dir")
+        forensic_snap = (
+            ForensicSnapshot(workspace=Path(ctx.workspace))
+            if parallel_sub_dir
+            else snapshot_forensic_files(ctx.workspace)
+        )
 
-        result = ctx.code_runner.run(run_code, timeout=timeout, workspace=str(ctx.workspace))
+        import inspect as _inspect
+
+        _run_kwargs: dict[str, Any] = {"timeout": timeout, "workspace": str(ctx.workspace)}
+        try:
+            if "workspace_jail" in _inspect.signature(ctx.code_runner.run).parameters:
+                _run_kwargs["workspace_jail"] = use_workspace_jail
+        except Exception:
+            pass
+        result = ctx.code_runner.run(run_code, **_run_kwargs)
 
         # DAIR-583 P0-3：执行后比对 `.gis_agent/` 取证快照并检查 worker 被拒写入列表；违规立即回滚并留证
         forensic_violations = verify_and_restore_forensic_files(
@@ -1266,6 +1331,30 @@ def build_default_registry() -> EngineToolRegistry:
                     "frozen": gis_frozen,
                 },
                 hint="严禁修改或删除 .gis_agent/ 下的 traces/provenance/forensics/verdicts 等取证文件；请仅修正业务分析代码与 output/ 产物。",
+            )
+
+        # P3-3：运行期路径监狱违规（即使代码用 try/except 吞掉 PermissionError 也 fail-closed）
+        jail_attempts = list(getattr(result, "jail_attempts", None) or [])
+        if jail_attempts:
+            if ctx.recorder is not None:
+                ctx.recorder.record(
+                    "workspace_jail_blocked",
+                    {
+                        "source": "execute_code_runtime",
+                        "jail_attempts": jail_attempts[:10],
+                        "code_preview": code[:400],
+                    },
+                )
+            return Observation(
+                ok=False,
+                summary="拒绝执行：检测到代码试图向工作区外写/删越界路径（已拦截并留证）",
+                data={"jail_attempts": jail_attempts, "stdout": (result.stdout or "")[-2000:]},
+                error={
+                    "type": "WorkspaceJailViolation",
+                    "message": "工作区路径监狱禁止写/删越界路径",
+                    "jail_attempts": jail_attempts,
+                },
+                hint="工作区路径监狱禁止向工作区与系统临时目录之外写/删/改权；请仅写入 workspace/output/。",
             )
 
         # DAIR-562 F2：写后 diff 校验——ops/溯源列表只允许追加，违规自动回滚原文件
@@ -1317,7 +1406,8 @@ def build_default_registry() -> EngineToolRegistry:
 
                 tracker = ctx.provenance
                 if tracker is None:
-                    tracker = ProvenanceTracker(ctx.workspace)
+                    prov_root = parallel_sub_dir if parallel_sub_dir else ctx.workspace
+                    tracker = ProvenanceTracker(prov_root)
                     ctx.provenance = tracker
                 backend_name = str(getattr(ctx.code_runner, "last_backend", "") or getattr(ctx.code_runner, "backend", "") or "fast_geo")
                 eng_lit = "arcpy" if "arcpy" in backend_name.lower() else "fast_geo"
@@ -1350,7 +1440,11 @@ def build_default_registry() -> EngineToolRegistry:
                         )
             except Exception as exc:
                 logger.debug("provenance record failed: %s", exc)
-            soft_hint = _recipe_soft_hint(ctx, description, code)
+            soft_hint = (
+                _recipe_soft_hint(ctx, description, code)
+                if getattr(ctx, "recipe_soft_hint_enabled", False)
+                else ""
+            )
             data: dict[str, Any] = {"stdout": result.stdout[-4000:], "result": result.result}
             # 覆盖前做了备份要让模型知道：它才知道自己刚改掉了什么、
             # 以及需要时可以怎么回滚。
@@ -1442,25 +1536,17 @@ def build_default_registry() -> EngineToolRegistry:
         EngineTool(
             name="execute_code",
             description=(
-                "在双引擎 Python 通道（默认零冷启 FastGeoRunner：geopandas/pyogrio/shapely/rasterio/pyproj/scipy/networkx/whitebox；"
-                "按需启动 ArcPy 内核处理 .gdb/.aprx 与独占工具）中执行代码。高难专业分析可直接 "
-                "`from gis_cli.primitives import ...` 与自定义代码自由混编，并用 set_result(字典) 返回结果（建议包含 output 路径）。"
-                "失败会返回完整错误与 traceback，应据此修正代码重试。这是完成常规与定制 GIS 分析的主要手段。"
-                "所有产出必须写入 workspace/output 目录；output/ 正式产出默认 write-once，二次覆写需传 overwrite=true。"
+                "在双引擎 Python 通道（FastGeoRunner 开源栈优先；.gdb/.aprx 按需启 ArcPy）执行代码，"
+                "可混编 `from gis_cli.primitives import ...` 并用 set_result(dict) 返回。"
+                "产出须写 workspace/output；正式产出默认 write-once，覆写需 overwrite=true。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "要执行的完整 Python/ArcPy 代码"},
-                    "description": {"type": "string", "description": "这一步做什么（用于日志与报告）"},
-                    "timeout_seconds": {
-                        "type": "integer",
-                        "description": "本步总预算（秒，含自动修复重跑），默认 120（上限 120）；超时会中断并记 kernel_wedged=true",
-                    },
-                    "overwrite": {
-                        "type": "boolean",
-                        "description": "若本步需覆盖或删除 output/ 下已存在的正式产出，必须显式设为 true（系统先释放句柄再执行）；默认 false",
-                    },
+                    "code": {"type": "string", "description": "Python/ArcPy 代码"},
+                    "description": {"type": "string", "description": "步骤说明"},
+                    "timeout_seconds": {"type": "integer", "description": "超时秒数，默认/上限120"},
+                    "overwrite": {"type": "boolean", "description": "覆写 output/ 已有产出时设 true"},
                 },
                 "required": ["code"],
             },
@@ -1470,6 +1556,63 @@ def build_default_registry() -> EngineToolRegistry:
 
     # ---------------------------------------------------------- run_primitive
     _PRIMITIVE_OUTPUT_PREFIXES = ("out_", "dst_", "aligned_")
+    _PRIMITIVE_NON_PATH_PARAMS = frozenset(
+        {"dst_datum", "dst_crs", "dst_epsg", "out_datum", "out_crs", "out_epsg"}
+    )
+    _PRIMITIVE_NON_PATH_SUFFIXES = (
+        "_datum",
+        "_crs",
+        "_epsg",
+        "_unit",
+        "_units",
+        "_dtype",
+        "_nodata",
+        "_format",
+        "_mode",
+        "_field",
+        "_col",
+        "_column",
+        "_suffix",
+        "_prefix",
+        "_method",
+        "_policy",
+        "_tol",
+    )
+    _PRIMITIVE_OUTPUT_PATH_SUFFIXES = (
+        "_path",
+        "_file",
+        "_dir",
+        "_folder",
+        "_raster",
+        "_vector",
+        "_csv",
+        "_json",
+        "_gpkg",
+        "_shp",
+        "_tif",
+        "_tiff",
+        "_gdb",
+        "_watersheds",
+        "_streams",
+        "_table",
+        "_parquet",
+        "_graph",
+    )
+
+    def _is_primitive_output_path_param(param_name: str, value: str) -> bool:
+        """判定原语参数是否属于输出路径，避免把 dst_datum/dst_crs 等枚举参数误判为越界路径。"""
+        k_low = str(param_name or "").strip().lower()
+        if not any(k_low.startswith(pref) for pref in _PRIMITIVE_OUTPUT_PREFIXES):
+            return False
+        if k_low in _PRIMITIVE_NON_PATH_PARAMS or k_low.endswith(_PRIMITIVE_NON_PATH_SUFFIXES):
+            return False
+        if k_low.endswith(_PRIMITIVE_OUTPUT_PATH_SUFFIXES):
+            return True
+        val = str(value or "").strip()
+        if "/" in val or "\\" in val:
+            return True
+        low_val = val.lower()
+        return any(low_val.endswith(ext) for ext in GIS_OUTPUT_EXT)
 
     def _run_primitive(args: dict[str, Any], ctx: EngineContext) -> Observation:
         """单一聚合工具：按名调用模块 C 专家原语，自动走 FastGeoRunner 并同步血缘至 provenance.json。"""
@@ -1534,7 +1677,7 @@ def build_default_registry() -> EngineToolRegistry:
             if not isinstance(v, str) or not v.strip():
                 continue
             k_low = str(k).lower()
-            if not any(k_low.startswith(pref) for pref in _PRIMITIVE_OUTPUT_PREFIXES):
+            if not _is_primitive_output_path_param(k_low, v):
                 continue
             p_raw = Path(v)
             p_abs = p_raw.resolve() if p_raw.is_absolute() else (ws_root / p_raw).resolve()
@@ -1582,6 +1725,7 @@ def build_default_registry() -> EngineToolRegistry:
         # 3) 写前快照 + .gis_agent 取证守护
         from .forensic_guard import (
             freeze_gis_agent_dir,
+            ForensicSnapshot,
             snapshot_forensic_files,
             verify_and_restore_forensic_files,
         )
@@ -1592,7 +1736,15 @@ def build_default_registry() -> EngineToolRegistry:
         gis_frozen = bool(getattr(ctx, "gis_agent_frozen", False))
         if gis_frozen:
             freeze_gis_agent_dir(ctx.workspace)
-        forensic_snap = snapshot_forensic_files(ctx.workspace)
+        # 并行子代理模式下，兄弟子代理会合法并发追加各自的 trace/provenance：
+        # 仍保留静态 AST 与 FastGeo worker 运行期 tamper_attempts 双层拦截，
+        # 但跳过跨线程的 .gis_agent/ 全目录字节回滚快照，避免误伤兄弟 trace。
+        parallel_sub_dir = ctx.extra.get("subagent_state_dir")
+        forensic_snap = (
+            ForensicSnapshot(workspace=Path(ctx.workspace))
+            if parallel_sub_dir
+            else snapshot_forensic_files(ctx.workspace)
+        )
 
         # 4) 构造最小 JSON-in/JSON-out 调用脚本并按引擎路由执行（默认走 FastGeoRunner，零 ArcPy 冷启）
         payload = {
@@ -1763,36 +1915,21 @@ def build_default_registry() -> EngineToolRegistry:
         EngineTool(
             name="run_primitive",
             description=(
-                "调用经过验证的确定性 GIS 高阶专家原语（覆盖 C1 水文地形、C2 路网/等时圈/E2SFCA、"
-                "C3 空间权重孤岛/FDR热点/克里金、C4 栅格对齐/转移矩阵/计数守恒升尺度、"
-                "C5 中国CRS反演/GCJ-02纠偏、C6 NetCDF/FileGDB域/CAD DXF接入）。"
-                "内置物理守恒不变量与可选双引擎交叉验证，自动记录血缘至 provenance.json。"
-                "常规简单矢量/表格操作请直接用 execute_code，勿滥用本工具。"
+                "调用确定性 GIS 专家原语（C1水文/C2路网/C3空间统计/C4栅格守恒/C5中国CRS/C6多源接入），"
+                "内置守恒校验与血缘记录；简单操作请用 execute_code。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "原语名，或传 'list' / 'help:<原语名>' 查看全部原语签名与参数说明",
-                    },
-                    "params": {
-                        "type": "object",
-                        "description": "传递给原语函数的关键字参数字典",
-                    },
-                    "cross_check": {
-                        "type": "boolean",
-                        "description": "是否启用第二独立引擎交叉校验（默认 false；高价值/高风险指标建议 true）",
-                    },
+                    "name": {"type": "string", "description": "原语名，或 'list' / 'help:<名>'"},
+                    "params": {"type": "object", "description": "原语参数字典"},
+                    "cross_check": {"type": "boolean", "description": "启用双引擎交叉校验，默认 false"},
                     "engine": {
                         "type": "string",
                         "enum": ["auto", "fast_geo", "arcpy", "scipy_pure"],
-                        "description": "执行引擎偏好，默认 auto（优先零冷启 FastGeo 开源栈）",
+                        "description": "执行引擎，默认 auto",
                     },
-                    "overwrite": {
-                        "type": "boolean",
-                        "description": "是否允许覆盖 output/ 下已存在产物（遵循 F4 write-once，默认 false）",
-                    },
+                    "overwrite": {"type": "boolean", "description": "允许覆写已有产出，默认 false"},
                 },
                 "required": ["name"],
             },
@@ -1831,12 +1968,12 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="read_document",
-            description="读取 docx/pdf/txt 文档正文，用于解析任务书、需求文档。",
+            description="读取 docx/pdf/txt 文档正文。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文档路径（可相对 workspace）"},
-                    "max_chars": {"type": "integer", "description": "最多返回字符数，默认 20000"},
+                    "path": {"type": "string", "description": "文档路径"},
+                    "max_chars": {"type": "integer", "description": "字符上限，默认20000"},
                 },
                 "required": ["path"],
             },
@@ -1882,15 +2019,12 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="read_file",
-            description=(
-                "读取任意文本文件（.md/.txt/.py/.json 等），用于查看技能正文（SKILL.md）、"
-                "技能自带脚本、配置或说明文档。二进制文档（docx/pdf）改用 read_document。"
-            ),
+            description="读取文本文件（.md/.txt/.py/.json/SKILL.md）；docx/pdf 用 read_document。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径（可相对 workspace）"},
-                    "max_chars": {"type": "integer", "description": "最多返回字符数，默认 40000"},
+                    "path": {"type": "string", "description": "文件路径"},
+                    "max_chars": {"type": "integer", "description": "字符上限，默认40000"},
                 },
                 "required": ["path"],
             },
@@ -1910,7 +2044,10 @@ def build_default_registry() -> EngineToolRegistry:
         name = str(args.get("name", "") or "").strip()
         if not name:
             return Observation(ok=False, summary="必须给技能名", error={"type": "BadArgs"})
-        skills = discover_skills(ctx.workspace)
+        skills = discover_skills(
+            ctx.workspace,
+            include_global=bool(getattr(ctx, "skills_include_global", False)),
+        )
         chosen = None
         for item in skills:
             if item.name.lower() == name.lower().lstrip("/"):
@@ -1939,15 +2076,11 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="run_skill",
-            description=(
-                "加载某个技能的完整说明（SKILL.md 正文）。当任务与“可用技能”列表中某个技能的"
-                "描述吻合时（例如用户要写 Word 文档 / 读 PDF / 做幻灯片），必须先调用它读到全文，"
-                "再严格按其中的步骤执行；技能自带的脚本用 execute_code 运行。"
-            ),
+            description="加载技能 SKILL.md 全文；任务匹配可用技能时先调用，再按步骤执行。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "技能名（与技能列表一致）"},
+                    "name": {"type": "string", "description": "技能名"},
                 },
                 "required": ["name"],
             },
@@ -1989,24 +2122,13 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="run_recipe",
-            description=(
-                "执行已验证的 GIS 方法论配方（如投影、分级设色、缓冲区、2SFCA 可达性）。"
-                "先用 list_recipes 查看可用配方与参数；配方执行后会自动跑其自带的验证断言。"
-                "缺的必填参数会按数据契约自动绑定（只填能唯一定位的；有歧义时不填，"
-                "结果里的 bound_params / ambiguous 会说明）。"
-            ),
+            description="执行已验证 GIS 配方并跑自带断言（缺参按契约自动绑定）；先用 list_recipes 查参数。",
             parameters={
                 "type": "object",
                 "properties": {
                     "recipe_id": {"type": "string", "description": "配方 id"},
-                    "params": {
-                        "type": "object",
-                        "description": "配方参数键值对（缺的必填项会按契约自动绑定）",
-                    },
-                    "timeout_seconds": {
-                        "type": "number",
-                        "description": "可选：覆盖执行超时秒数（缓冲区分区统计等重活建议 1800 以上）",
-                    },
+                    "params": {"type": "object", "description": "配方参数字典"},
+                    "timeout_seconds": {"type": "number", "description": "可选超时秒数"},
                 },
                 "required": ["recipe_id", "params"],
             },
@@ -2066,7 +2188,7 @@ def build_default_registry() -> EngineToolRegistry:
                 "也可显式传 backend='python' 直接走无头出版级制图。",
             )
 
-        aprx_path = str(args.get("aprx_path", "") or "")
+        aprx_path = str(args.get("aprx_path", "") or "").strip()
         # 数据目录里与本次图层相关的登记记录（来源/许可）。拿不到就是 None，
         # rule② 据此不下“来源未登记”的结论 —— 没证据不等于没登记。
         try:
@@ -2083,8 +2205,8 @@ def build_default_registry() -> EngineToolRegistry:
                 summary="未配置代码执行通道（code_runner 为空）",
                 error={"type": "NoCodeRunner", "message": "code_runner is None"},
             )
-        # 路由：显式 python / auto 且 runner 无 arcpy 能力 → FastGeoRunner 上跑模块 D 无头制图；
-        # 其余保持既有 ArcPy 内核路径（backend="arcpy" 或不传 backend 时行为不变）。
+        # 路由：显式 python / auto 且 runner 无 arcpy 能力或 ArcPy 已降级 → FastGeoRunner 上跑模块 D 无头制图；
+        # 其余走 ArcPy 内核路径（显式声明 import arcpy 路由锚点，避免 DualEngineRunner 误派到 FastGeoRunner）。
         try:
             from ..recipes.backends import runner_backends
 
@@ -2098,17 +2220,21 @@ def build_default_registry() -> EngineToolRegistry:
         fast_channel = getattr(runner, "fast", None)
         if fast_channel is None and not has_arcpy and hasattr(runner, "run"):
             fast_channel = runner
+        is_degraded = str(getattr(getattr(runner, "mode", None), "value", "")) == "degraded"
         use_python = (
-            (backend == "python" or (backend == "auto" and not has_arcpy))
+            (
+                backend == "python"
+                or (backend == "auto" and not has_arcpy)
+                or (backend == "auto" and not aprx_path and is_degraded)
+            )
             and fast_channel is not None
         )
 
-        timeout = float(args.get("timeout_seconds") or 900)
-        if use_python:
+        def _build_python_code() -> tuple[str, str]:
             out_file = Path(output_path).expanduser()
             if not out_file.is_absolute():
                 out_file = Path(ctx.workspace).expanduser() / out_file
-            out_path = str(out_file)
+            resolved_out = str(out_file)
             table_summary = (
                 args.get("table_summary") if isinstance(args.get("table_summary"), dict) else None
             )
@@ -2116,17 +2242,27 @@ def build_default_registry() -> EngineToolRegistry:
             field_name = str(args.get("field") or intent.get("field") or "")
             # llm_client 不跨进程：VLM 10 维盲评由 Verifier 在进程内（carto_critic_enabled）完成；
             # .spec.json / .carto_audit.json 由 render_and_refine_map 自己落盘。
-            code = (
+            py_code = (
                 "from gis_cli.cartography import create_map\n"
-                f"_r = create_map({layers!r}, {intent!r}, output_path={out_path!r}, "
+                f"_r = create_map({layers!r}, {intent!r}, output_path={resolved_out!r}, "
                 f"backend='python', field={field_name!r}, "
                 f"table_summary={table_summary!r}, peer_specs={peer_specs!r}, "
                 f"llm_client=None, catalog_rows={catalog_rows!r})\n"
                 "set_result(_r)\n"
             )
+            return resolved_out, py_code
+
+        timeout = float(args.get("timeout_seconds") or 900)
+        out_path = ""
+        if use_python:
+            out_path, code = _build_python_code()
             result = fast_channel.run(code, timeout=timeout, workspace=str(ctx.workspace))
         else:
             code = (
+                "try:\n"
+                "    import arcpy\n"
+                "except ImportError:\n"
+                "    pass\n"
                 "from gis_cli.cartography import create_map\n"
                 f"_r = create_map({layers!r}, {intent!r}, output_path={output_path!r}, "
                 f"aprx_path={aprx_path!r}, catalog_rows={catalog_rows!r}, code_runner=None)\n"
@@ -2154,6 +2290,31 @@ def build_default_registry() -> EngineToolRegistry:
             # 制图引擎自己要在 ArcGIS 解释器（内核）里跑，所以固定走 code_runner；
             # 不要在这里直接用 create_map（benchmark/CLI 的 venv 没有 arcpy）。
             result = runner.run(code, timeout=timeout, workspace=str(ctx.workspace))
+            # DAIR-641：仅 backend=="auto" 且未指定 aprx_path 且错误明确为 ArcPy 环境不可用时，
+            # 自动回退模块 D 无头制图；显式 backend=="arcpy" / aprx_path / 数据错绝不静默回退。
+            if (
+                not result.ok
+                and backend == "auto"
+                and not aprx_path
+                and fast_channel is not None
+            ):
+                err_dict = result.error if isinstance(result.error, dict) else {}
+                err_type = str(err_dict.get("type") or "").strip()
+                err_msg = str(err_dict.get("message") or "")
+                arcpy_unavailable = err_type in (
+                    "ArcGISDiscoveryError",
+                    "ArcpyDegradedBlocked",
+                    "KernelUnavailable",
+                ) or (err_type == "ModuleNotFoundError" and "arcpy" in err_msg.lower())
+                if arcpy_unavailable:
+                    logger.info(
+                        "create_map auto fallback to python backend (%s: %s)",
+                        err_type,
+                        err_msg[:120],
+                    )
+                    use_python = True
+                    out_path, py_code = _build_python_code()
+                    result = fast_channel.run(py_code, timeout=timeout, workspace=str(ctx.workspace))
         if not result.ok:
             detail = ""
             if isinstance(result.error, dict):
@@ -2283,110 +2444,72 @@ def build_default_registry() -> EngineToolRegistry:
                     "确实无法解决时如实告知用户，不要绕开闸门。"
                 ),
             )
+        hint = ""
+        if compliance_findings:
+            findings_text = "；".join(
+                str(item.get("message") or "")
+                for item in compliance_findings[:3]
+                if isinstance(item, dict)
+            )
+            all_info = all(
+                isinstance(item, dict) and str(item.get("level") or "").strip().lower() == "info"
+                for item in compliance_findings
+            )
+            if all_info:
+                hint = (
+                    "图件已通过制图门禁；以下为 info 级合规提醒"
+                    "（不阻断交付，内部/汇报使用无需为此反复重出图，可直接验收/finish）："
+                    + findings_text
+                )
+            else:
+                hint = "合规提醒（不阻断交付）：" + findings_text
         return Observation(
             ok=True,
             summary=summary,
             data=payload,
             artifacts=artifacts,
-            hint=(
-                "合规提醒（不阻断交付）：" + "；".join(str(item.get("message") or "") for item in compliance_findings[:3])
-                if compliance_findings
-                else ""
-            ),
+            hint=hint,
         )
 
     registry.register(
         EngineTool(
             name="create_map",
-            # 长规则（分级渲染 / 叠加层 / 版式微调 / 比例尺刻度 / 合规闸门）搬进
-            # 技能 workspace/skills/create-map/SKILL.md：工具描述每轮都进上下文，
-            # 原来 1180 字里大半只有真出图时才用得上。这里只留做什么 + 4 个最常用
-            # 参数 + 指针，完整规则按需 run_skill 读（DAIR-495）。
             description=(
-                "出地图（含版面自修复）：传图层与设计意图 → JPG + 可编辑 .aprx，版面自动设计并体检。"
-                "最常用参数：layers、output_path、title、field。"
-                "完整参数（分级渲染/叠加层/版式覆盖/比例尺刻度/合规闸门）"
-                "见技能 create-map（run_skill create-map）。"
+                "出地图：传 layers/output_path/title/field（可选 mode/explicit_bounds/color_ramp/backend），"
+                "自动版面与体检并产出图件；完整参数与规范见 run_skill create-map。"
             ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "layers": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "图层路径，按绘制顺序（先画的在下层）",
-                    },
-                    "output_path": {"type": "string", "description": "输出 JPG 路径"},
-                    "aprx_path": {"type": "string", "description": "可选：输出 .aprx 路径（默认同名）"},
-                    "title": {"type": "string", "description": "图名"},
-                    "theme": {"type": "string", "description": "图主题材（写进图例标题）"},
-                    "region": {"type": "string", "description": "区域名"},
-                    "scale": {"type": "string", "description": "尺度词（如 1982-2001 年）"},
-                    "purpose": {"type": "string", "description": "用途：distribution/evaluation/competition"},
-                    "field": {"type": "string", "description": "分级/分类字段"},
-                    "legend_labels": {"type": "string", "description": "图例标签：semantic/range/both"},
-                    "style_profile": {"type": "string", "description": "风格档位：competition_standard/screen_report/dense_raster"},
-                    "mode": {
-                        "type": "string",
-                        "description": "渲染器：graduated 分级 / unique 分类 / raster_stretch 栅格拉伸 / single 单色（不传则自动判断）",
-                    },
-                    "explicit_bounds": {
-                        "type": "string",
-                        "description": "显式分级上界，逗号分隔（如 0,2,4,6,8）。多图共用一套图例时传同一个值",
-                    },
-                    "class_bounds": {"type": "string", "description": "explicit_bounds 的别名"},
-                    "classification": {
-                        "type": "string",
-                        "description": "自动分级方法：quantile/natural/interval（未给显式分级时生效）",
-                    },
-                    "color_ramp": {"type": "string", "description": "色带名（如 Purples/Reds/Greens/Blues）"},
-                    "category_names": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "unique 模式的类别名（按代码顺序）",
-                    },
-                    "category_colors": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "unique 模式的类别配色 #RRGGBB（与 category_names 对应）",
-                    },
-                    "map_kind": {"type": "string", "description": "图种词，拼进图名（如 分布图/评价图）"},
-                    "note": {"type": "string", "description": "附注，写进设计记录"},
-                    "overlay": {
-                        "type": "object",
-                        "description": (
-                            '叠加层：{"arrows":[{"from":[x,y],"to":[x,y],"label":"1982→1983"}], '
-                            '"labels":[{"at":[x,y],"text":"1982"}]}，坐标为数据坐标'
-                        ),
-                    },
-                    "overrides": {"type": "object", "description": "强制覆盖设计（点路径，如 scale_bar.element_width_mm）"},
-                    "approval_number": {
-                        "type": "string",
-                        "description": "可选：图面已标注的审图号（形如 GS(2023)1234号）。国界/敏感要素图没有它会被合规闸门阻断",
-                    },
-                    "watermark": {
-                        "type": "string",
-                        "description": "可选：图面上的未送审水印文字（如「未送审·不得对外发布」，建议同时用 overlay.labels 画上去）",
-                    },
-                    "audience": {
-                        "type": "string",
-                        "description": "可选：public（对外图件，默认）/ internal（内部使用、送审前）",
-                    },
-                    "timeout_seconds": {"type": "number", "description": "可选：执行超时秒数"},
-                    "backend": {
-                        "type": "string",
-                        "enum": ["auto", "arcpy", "python"],
-                        "description": "可选：制图后端。auto（默认，有 ArcPy 走 .aprx；无 ArcPy 走无头 PNG）/ arcpy / python（PNG + .spec.json + .carto_audit.json，H1–H14 硬门禁）",
-                    },
-                    "table_summary": {
-                        "type": "object",
-                        "description": "可选：附表统计（如 value_min/value_max），供 H14 图例极值一致性校验",
-                    },
-                    "peer_specs": {
-                        "type": "array",
-                        "items": {"type": "object"},
-                        "description": "可选：同系列其它图的设计规格，供 H4 系列分级边界一致校验",
-                    },
+                    "layers": {"type": "array", "items": {"type": "string"}},
+                    "output_path": {"type": "string"},
+                    "aprx_path": {"type": "string"},
+                    "title": {"type": "string"},
+                    "theme": {"type": "string"},
+                    "region": {"type": "string"},
+                    "scale": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "field": {"type": "string"},
+                    "legend_labels": {"type": "string"},
+                    "style_profile": {"type": "string"},
+                    "mode": {"type": "string"},
+                    "explicit_bounds": {"type": "string"},
+                    "class_bounds": {"type": "string"},
+                    "classification": {"type": "string"},
+                    "color_ramp": {"type": "string"},
+                    "category_names": {"type": "array", "items": {"type": "string"}},
+                    "category_colors": {"type": "array", "items": {"type": "string"}},
+                    "map_kind": {"type": "string"},
+                    "note": {"type": "string"},
+                    "overlay": {"type": "object"},
+                    "overrides": {"type": "object"},
+                    "approval_number": {"type": "string"},
+                    "watermark": {"type": "string"},
+                    "audience": {"type": "string"},
+                    "timeout_seconds": {"type": "number"},
+                    "backend": {"type": "string", "enum": ["auto", "arcpy", "python"]},
+                    "table_summary": {"type": "object"},
+                    "peer_specs": {"type": "array", "items": {"type": "object"}},
                 },
                 "required": ["layers", "output_path"],
             },
@@ -2416,10 +2539,10 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="list_recipes",
-            description="检索配方：给关键词返回配方 id/用途/参数/前置条件；query 留空返回按类别分组的全部配方目录。",
+            description="按关键词检索配方 id/用途/参数；留空列全部。",
             parameters={
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "关键词；留空表示全部"}},
+                "properties": {"query": {"type": "string", "description": "关键词，可空"}},
             },
             handler=_list_recipes,
             readonly=True,
@@ -2542,14 +2665,11 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="view_image",
-            description=(
-                "查看一张产出图片（地图/统计图/截图），用于核对图面质量：图名/图例/比例尺是否齐全、"
-                "中文是否可读（有无方框）、地图是否被裁切或空白。模型支持识图时才看得见内容。"
-            ),
+            description="查看产出图片，核对要素齐全、中文可读、无裁切空白。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "图片路径（可相对 workspace）"},
+                    "path": {"type": "string", "description": "图片路径"},
                 },
                 "required": ["path"],
             },
@@ -2611,6 +2731,18 @@ def build_default_registry() -> EngineToolRegistry:
 
         if ctx.verifier is None:
             return Observation(ok=False, summary="验证器不可用", error={"type": "NoVerifier"})
+        # 保证 verifier 与当前 ctx.workspace 同源（如 TTC 隔离工作区不得复用父 Verifier）
+        v_ws = getattr(ctx.verifier, "workspace", None)
+        if v_ws is not None and hasattr(ctx.verifier, "for_workspace"):
+            try:
+                if Path(v_ws).resolve() != Path(ctx.workspace).resolve():
+                    ctx.verifier = ctx.verifier.for_workspace(
+                        ctx.workspace,
+                        code_runner=ctx.code_runner,
+                        provenance_tracker=ctx.provenance,
+                    )
+            except OSError:
+                pass
         verdict = ctx.verifier.verify(ctx.state)
         passed = bool(verdict.get("pass"))
         # DAIR-583 P0-3：verify 失败后立即将 `.gis_agent/` 冻结为只读，防止模型反写取证文件
@@ -2639,7 +2771,7 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="verify_outputs",
-            description="对当前产出做结构化验收（文件存在/要素数/坐标系/字段/栅格/图片非空白），返回逐条结论。",
+            description="对当前产出做结构化验收，返回逐条结论。",
             parameters={"type": "object", "properties": {}},
             handler=_verify_outputs,
         )
@@ -2746,6 +2878,65 @@ def build_default_registry() -> EngineToolRegistry:
 
     # --------------------------------------------------------------- delegate
     def _delegate(args: dict[str, Any], ctx: EngineContext) -> Observation:
+        raw_subtasks = args.get("subtasks")
+        if raw_subtasks is not None:
+            if not isinstance(raw_subtasks, (list, tuple)) or not raw_subtasks:
+                return Observation(
+                    ok=False,
+                    summary="subtasks 必须是非空数组",
+                    error={"type": "BadParams", "message": "subtasks must be a non-empty list"},
+                )
+            sa_runner = ctx.extra.get("subagent_runner")
+            if sa_runner is None or not hasattr(sa_runner, "run_parallel"):
+                return Observation(
+                    ok=False,
+                    summary="批量子代理不可用（engine.subagent_enabled 未开）",
+                    error={"type": "NoSubagent", "message": "subagent_runner is unavailable"},
+                )
+            parallel_flag = bool(args.get("parallel", True))
+            max_parallel = 3 if parallel_flag else 1
+            try:
+                results = sa_runner.run_parallel(raw_subtasks, max_parallel=max_parallel)
+            except Exception as exc:
+                logger.exception("delegate subtasks crashed")
+                return Observation(
+                    ok=False,
+                    summary=f"批量子代理执行失败: {exc}",
+                    error={"type": type(exc).__name__, "message": str(exc)},
+                )
+            all_artifacts: list[str] = []
+            seen_art: set[str] = set()
+            for r in results:
+                for art in r.artifacts:
+                    if art and art not in seen_art:
+                        seen_art.add(art)
+                        all_artifacts.append(art)
+            completed = sum(1 for r in results if r.ok)
+            modes = sorted({r.execution_mode for r in results if r.execution_mode})
+            exec_mode = modes[0] if len(modes) == 1 else (",".join(modes) or "unknown")
+            ok = completed == len(results)
+            snippets = [f"{r.subtask_id}({r.status}): {r.summary[:120]}" for r in results[:6]]
+            return Observation(
+                ok=ok,
+                summary=f"批量子代理 {completed}/{len(results)} 完成（{exec_mode}）：{'；'.join(snippets)}",
+                data={
+                    "execution_mode": exec_mode,
+                    "count": len(results),
+                    "completed": completed,
+                    "results": [r.to_dict() for r in results],
+                },
+                artifacts=all_artifacts,
+                error=(
+                    None
+                    if ok
+                    else {
+                        "type": "SubagentBatchIncomplete",
+                        "message": f"{len(results) - completed}/{len(results)} 个子任务未完成",
+                    }
+                ),
+                hint="" if ok else "请检查未完成子任务的 summary/error 后决定重试或自行补齐。",
+            )
+
         factory = ctx.extra.get("subagent_factory")
         if factory is None:
             return Observation(
@@ -2809,8 +3000,26 @@ def build_default_registry() -> EngineToolRegistry:
                         "items": {"type": "string"},
                         "description": "可选：只给子代理这些工具（如纯调研只给 catalog_query/read_file）",
                     },
+                    "subtasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string"},
+                                "acceptance": {"type": "string"},
+                                "max_turns": {"type": "integer"},
+                                "tools": {"type": "array", "items": {"type": "string"}},
+                                "backend": {"type": "string"},
+                            },
+                            "required": ["task"],
+                        },
+                        "description": "可选：批量子任务（无 ArcPy 路径自动并发隔离执行，ArcPy 路径安全串行）",
+                    },
+                    "parallel": {
+                        "type": "boolean",
+                        "description": "传 subtasks 时是否允许并发执行（默认 true）",
+                    },
                 },
-                "required": ["task"],
             },
             handler=_delegate,
         )
@@ -3206,25 +3415,65 @@ def build_default_registry() -> EngineToolRegistry:
 
     # --------------------------------------------------------- update_tasklist
     def _update_tasklist(args: dict[str, Any], ctx: EngineContext) -> Observation:
+        from .task_graph import TaskGraph, TaskNode
+
         items = args.get("items") or []
         if ctx.state is None:
             return Observation(ok=False, summary="状态不可用", error={"type": "NoState"})
+        # 写入前先基于合并后的候选节点做环检（保留显式自依赖以便检出自环）。
+        existing_deps = {item.id: list(getattr(item, "depends_on", []) or []) for item in ctx.state.tasklist}
+        candidate_deps: dict[str, list[str]] = dict(existing_deps)
+        order: list[str] = [item.id for item in ctx.state.tasklist]
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            nid = str(raw.get("id") or "").strip()
+            title = str(raw.get("title") or "").strip()
+            if not nid or not title:
+                continue
+            if nid not in candidate_deps:
+                order.append(nid)
+                candidate_deps[nid] = []
+            if "depends_on" in raw:
+                raw_deps = raw.get("depends_on")
+                if isinstance(raw_deps, (list, tuple)):
+                    candidate_deps[nid] = [str(d).strip() for d in raw_deps if str(d).strip()]
+                else:
+                    candidate_deps[nid] = []
+        candidate_graph = TaskGraph(
+            [TaskNode(id=nid, title=nid, depends_on=candidate_deps.get(nid, [])) for nid in order]
+        )
+        cycles = candidate_graph.find_cycles()
+        if cycles:
+            msg = "；".join(cycles)
+            return Observation(
+                ok=False,
+                summary=f"任务依赖存在环路，已拒绝本次更新：{msg}",
+                error={"type": "TaskGraphCycle", "message": msg, "cycles": cycles},
+                hint="请检查并移除任务节点间的循环依赖或自环依赖后重试。",
+            )
         ctx.state.apply_tasklist(items)
+        graph = TaskGraph.from_state(ctx.state)
+        ready_ids = [node.id for node in graph.ready_nodes()]
+        waiting_on_deps = sum(
+            1
+            for node in graph.nodes
+            if node.status == "pending" and graph.unmet_dependencies(node.id)
+        )
         return Observation(
             ok=True,
             summary="任务清单已更新",
-            data={"tasklist": [item.to_dict() for item in ctx.state.tasklist]},
+            data={
+                "tasklist": [item.to_dict() for item in ctx.state.tasklist],
+                "ready_ids": ready_ids,
+                "waiting_on_deps": waiting_on_deps,
+            },
         )
 
     registry.register(
         EngineTool(
             name="update_tasklist",
-            description=(
-                "建立/更新可见任务清单。开始任务时先列出计划，之后每完成一步就更新状态。"
-                "status 取值：pending/running/done/failed/blocked/skipped。"
-                "可选用 requirement_ids 绑定需求 id：绑定后节点是否完成由该需求的"
-                "证据/断言判定，status=done 必须同时给出 evidence。"
-            ),
+            description="更新任务清单。status: pending/running/done/failed/blocked/skipped；done 时填 evidence。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -3238,11 +3487,8 @@ def build_default_registry() -> EngineToolRegistry:
                                 "status": {"type": "string"},
                                 "evidence": {"type": "string"},
                                 "detail": {"type": "string"},
-                                "requirement_ids": {
-                                    "type": "array",
-                                    "items": {"type": "string"},
-                                    "description": "可选：这项对应的需求 id（如 r1）",
-                                },
+                                "requirement_ids": {"type": "array", "items": {"type": "string"}},
+                                "depends_on": {"type": "array", "items": {"type": "string"}},
                             },
                             "required": ["id", "title"],
                         },
@@ -3281,20 +3527,13 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="finish",
-            description=(
-                "宣布任务完成并提交交付说明。调用后系统会自动运行验收；若验收不通过，会带着缺口让你继续修复。"
-                "summary 用中文说明做了什么、产出在哪里；methodology 说明采用的 GIS 方法论。"
-            ),
+            description="提交交付并自动验收；不通过会返回缺口供继续修复。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "summary": {"type": "string", "description": "结果说明"},
-                    "methodology": {"type": "string", "description": "采用的 GIS 方法论与关键参数"},
-                    "artifacts": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "交付文件路径列表",
-                    },
+                    "summary": {"type": "string", "description": "中文结果说明"},
+                    "methodology": {"type": "string", "description": "方法论与关键参数"},
+                    "artifacts": {"type": "array", "items": {"type": "string"}, "description": "交付路径列表"},
                 },
                 "required": ["summary"],
             },

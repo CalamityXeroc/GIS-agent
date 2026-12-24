@@ -34,8 +34,16 @@ SHIM_DIRNAME = "giscli"
 #: README 声明的前置：只用来跑 install.py，不必是 ArcGIS Pro 的环境。
 MIN_PYTHON = (3, 10)
 
+#: 零授权独立地理栈目录名与可选规格（对应 pyproject.toml extras）。
+GEO_VENV_DIRNAME = ".venv-geo"
+GEO_PROFILES = {
+    "minimal": ".[gdal,cartography]",
+    "full": ".[primitives,cartography]",
+}
+
 VENV_TIMEOUT = 300
 PIP_TIMEOUT = 300
+GEO_PIP_TIMEOUT = 900
 ARCPY_TIMEOUT = 180
 PY_PROBE_TIMEOUT = 120
 DOCTOR_TIMEOUT = 300
@@ -70,7 +78,7 @@ def _tail(text: str, limit: int = 240) -> str:
     return joined if len(joined) <= limit else joined[: limit - 3] + "..."
 
 
-def _probe(command, timeout: int) -> tuple:
+def _probe(command, timeout: int, *, cwd: str | None = None) -> tuple:
     """跑一条探测命令 → ``(成功?, 一句话结果)``。超时/起不来都不抛。"""
     try:
         result = subprocess.run(
@@ -79,6 +87,7 @@ def _probe(command, timeout: int) -> tuple:
             text=True,
             errors="replace",
             timeout=timeout,
+            cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
@@ -179,6 +188,100 @@ def probe_pip_install(python_exe: str | None = None) -> tuple:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# === 2b. 建置独立零授权地理栈（<repo>/.venv-geo，绝不触碰 ArcGIS Pro） ===
+
+def geo_venv_dir(repo: Path | None = None) -> Path:
+    return (repo or REPO) / GEO_VENV_DIRNAME
+
+
+def geo_venv_python(venv_dir: Path) -> Path:
+    return venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def build_geo_install_plan(
+    repo: Path,
+    *,
+    profile: str = "minimal",
+    pip_index_url: str | None = None,
+    base_python: str | None = None,
+) -> dict:
+    """构造独立零授权地理栈的建置计划（不执行任何写盘或联网动作）。"""
+    spec = GEO_PROFILES[profile]
+    venv_dir = geo_venv_dir(repo)
+    venv_py = geo_venv_python(venv_dir)
+    create_cmd = [base_python or sys.executable, "-m", "venv", str(venv_dir)]
+    install_cmd = [str(venv_py), "-m", "pip", "install", "-e", spec]
+    if pip_index_url:
+        install_cmd.extend(["-i", pip_index_url])
+    return {
+        "repo": repo,
+        "venv_dir": venv_dir,
+        "venv_python": venv_py,
+        "profile": profile,
+        "spec": spec,
+        "create_cmd": create_cmd,
+        "install_cmd": install_cmd,
+    }
+
+
+def _fmt_cmd(parts: list[str]) -> str:
+    return " ".join(f'"{p}"' if " " in str(p) else str(p) for p in parts)
+
+
+def provision_geo_venv(
+    repo: Path,
+    *,
+    profile: str = "minimal",
+    pip_index_url: str | None = None,
+    dry_run: bool = False,
+    base_python: str | None = None,
+) -> tuple[bool, Path, str]:
+    """在仓库根幂等建置/更新 ``<repo>/.venv-geo``，绝不触碰 ArcGIS Pro 环境。"""
+    plan = build_geo_install_plan(
+        repo, profile=profile, pip_index_url=pip_index_url, base_python=base_python
+    )
+    venv_dir: Path = plan["venv_dir"]
+    venv_py: Path = plan["venv_python"]
+    say(f"  目标目录：{venv_dir}")
+    say(f"  安装规格：{profile}（pip install -e \"{plan['spec']}\"）")
+    if pip_index_url:
+        say(f"  镜像源：{pip_index_url}")
+
+    if sys.version_info < MIN_PYTHON:
+        msg = (
+            f"当前 python {sys.version.split()[0]} 低于前置 Python "
+            f"{MIN_PYTHON[0]}.{MIN_PYTHON[1]}，无法建置 {GEO_VENV_DIRNAME}"
+        )
+        say(f"  [ERROR] {msg}")
+        return False, venv_py, msg
+
+    if dry_run:
+        if venv_py.is_file():
+            say(f"  [dry-run] 会复用已有虚拟环境：{venv_dir}")
+        else:
+            say(f"  [dry-run] 会建置虚拟环境：{_fmt_cmd(plan['create_cmd'])}")
+        say(f"  [dry-run] 会在 {repo} 执行：{_fmt_cmd(plan['install_cmd'])}")
+        say("  [dry-run] 不建目录、不联网、不改注册表。")
+        return True, venv_py, "dry-run"
+
+    if venv_py.is_file():
+        say(f"  [ok] 复用已有独立地理栈：{venv_dir}")
+    else:
+        say(f"  [run] 创建虚拟环境：{_fmt_cmd(plan['create_cmd'])}")
+        ok, note = _probe(plan["create_cmd"], VENV_TIMEOUT)
+        if not ok or not venv_py.is_file():
+            say(f"  [ERROR] 创建 {GEO_VENV_DIRNAME} 失败：{note}")
+            return False, venv_py, note
+
+    say(f"  [run] 安装零授权地理栈：{_fmt_cmd(plan['install_cmd'])}")
+    ok, note = _probe(plan["install_cmd"], GEO_PIP_TIMEOUT, cwd=str(repo))
+    if not ok:
+        say(f"  [ERROR] 安装 {plan['spec']} 失败：{note}")
+        return False, venv_py, note
+    say(f"  [ok] 独立零授权地理栈已就绪：{venv_py}")
+    return True, venv_py, "ok"
+
+
 # === 3. 写 shim + 只追加用户级 PATH ===
 
 def _load_install_shim():
@@ -235,10 +338,26 @@ def run_doctor(shim_dir: Path) -> tuple:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="安装 giscli：写 shim、只追加用户级 PATH、跑一次自检"
+        description="安装 giscli：写 shim、只追加用户级 PATH、可选建置 .venv-geo 并跑自检"
     )
     parser.add_argument(
-        "--dry-run", action="store_true", help="只打印会做什么，不写文件、不碰注册表"
+        "--dry-run", action="store_true", help="只打印会做什么，不写文件、不建目录、不碰注册表"
+    )
+    parser.add_argument(
+        "--geo",
+        action="store_true",
+        help="在仓库根幂等建置/更新独立零授权地理栈 .venv-geo（绝不触碰 ArcGIS Pro）",
+    )
+    parser.add_argument(
+        "--geo-profile",
+        choices=tuple(GEO_PROFILES),
+        default="minimal",
+        help="零授权地理栈规格：minimal=.[gdal,cartography]（默认），full=.[primitives,cartography]",
+    )
+    parser.add_argument(
+        "--pip-index-url",
+        default=None,
+        help="可选 pip 镜像源 URL（仅用于 --geo 建置）",
     )
     args = parser.parse_args(argv)
 
@@ -298,6 +417,20 @@ def main(argv=None) -> int:
     if not pip_ok and not (low_python and pro_python is None):
         say("         → 本机只用 shim 模式（shim 找 Pro python + PYTHONPATH=src）")
 
+    boot_python = sys.executable
+    if args.geo:
+        section("2b  建置独立零授权地理栈（.venv-geo）")
+        geo_ok, geo_py, _geo_note = provision_geo_venv(
+            REPO,
+            profile=args.geo_profile,
+            pip_index_url=args.pip_index_url,
+            dry_run=args.dry_run,
+        )
+        if not geo_ok:
+            return 1
+        if not args.dry_run and pro_python is None and geo_py.is_file():
+            boot_python = str(geo_py)
+
     section("3/4 写 shim 并加入用户级 PATH")
     if low_python and pro_python is None:
         say()
@@ -315,14 +448,14 @@ def main(argv=None) -> int:
     from gis_cli import shims as shim_module
 
     if args.dry_run:
-        for name, text in shim_module.render_all(str(REPO), sys.executable).items():
+        for name, text in shim_module.render_all(str(REPO), boot_python).items():
             say(f"  [dry-run] 会写 {shim_dir / name}（{len(text.splitlines())} 行）")
         say("  [dry-run] 不写文件、不碰注册表。")
         return 0
 
     try:
         written = shim_module.write_shims(
-            shim_dir, repo_root=str(REPO), python=sys.executable
+            shim_dir, repo_root=str(REPO), python=boot_python
         )
     except OSError as exc:
         say(f"[ERROR] 写 shim 失败：{exc}")

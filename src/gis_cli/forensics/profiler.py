@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from typing import Any
 
 from .china_crs import analyze_crs, is_wkid_geographic, load_control_points_csv
 from .raster_scan import profile_raster_forensics
-from .schema import DatasetForensics, GeoForensicsReport
+from .schema import CrsForensics, DatasetForensics, GeoForensicsReport
 from .table_anomaly import profile_table_forensics
 from .topology_scan import extract_vector_metadata, scan_vector_topology
 
@@ -77,6 +78,53 @@ def _bbox_iou(a: list[float], b: list[float]) -> float:
     area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
     union = area_a + area_b - inter
     return inter / union if union > 0 else 0.0
+
+
+def _bbox_to_wgs84(bbox: list[float], crs_info: CrsForensics) -> list[float] | None:
+    """将 CONSISTENT 图层的原生包络换算到 EPSG:4326（always_xy=True），异常返回 None。"""
+    if crs_info.crs_verdict != "CONSISTENT" or len(bbox) < 4:
+        return None
+    try:
+        xmin, ymin, xmax, ymax = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (xmin, ymin, xmax, ymax)):
+        return None
+    try:
+        import pyproj
+
+        src_crs = None
+        if crs_info.declared_wkid is not None and int(crs_info.declared_wkid) > 0:
+            try:
+                src_crs = pyproj.CRS.from_epsg(int(crs_info.declared_wkid))
+            except Exception:
+                src_crs = None
+        if src_crs is None:
+            cname = str(crs_info.declared_name or "").strip()
+            if not cname:
+                return None
+            src_crs = pyproj.CRS.from_user_input(cname)
+        tf = pyproj.Transformer.from_crs(src_crs, "EPSG:4326", always_xy=True)
+        wxmin, wymin, wxmax, wymax = tf.transform_bounds(xmin, ymin, xmax, ymax, densify_pts=21)
+        vals = (float(wxmin), float(wymin), float(wxmax), float(wymax))
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        if vals[0] > vals[2] or vals[1] > vals[3]:
+            return None
+        return [round(v, 6) for v in vals]
+    except Exception:
+        return None
+
+
+def _same_declared_crs(ca: CrsForensics, cb: CrsForensics) -> bool:
+    """判断两图层声明的 CRS 是否一致（wkid 相等，或均无 wkid 时规范化名称相等）。"""
+    if ca.declared_wkid is not None and cb.declared_wkid is not None:
+        return int(ca.declared_wkid) == int(cb.declared_wkid)
+    if ca.declared_wkid is None and cb.declared_wkid is None:
+        na = " ".join(str(ca.declared_name or "").strip().lower().split())
+        nb = " ".join(str(cb.declared_name or "").strip().lower().split())
+        return bool(na) and na == nb
+    return False
 
 
 def _collect_control_points(files: list[Path]) -> list[dict[str, Any]]:
@@ -290,20 +338,62 @@ def run_workspace_forensics(
         if len(distinct_wkids) >= 2:
             msg = f"多矢量图层坐标系不一致（{wkids}），叠加/空间连接前必须统一投影！"
             cross_layer_alerts.append({"severity": "WARNING", "code": "CROSS_LAYER_CRS_MISMATCH", "message": msg})
-        # 检查包络不相交（IOU=0 且两者均非空）
+        # 检查包络不相交（按 CRS 可信度与一致性分情况判定，避免合法多 CRS 产生假红）
+        wgs84_bbox_cache: dict[str, list[float] | None] = {}
+
+        def _cached_wgs84_bbox(key: str, bbox: list[float], crs_info: CrsForensics) -> list[float] | None:
+            if key not in wgs84_bbox_cache:
+                wgs84_bbox_cache[key] = _bbox_to_wgs84(bbox, crs_info)
+            return wgs84_bbox_cache[key]
+
         for idx_a in range(len(vec_entries)):
             ka, va = vec_entries[idx_a]
-            ba = va.crs.coord_bbox if va.crs else None
-            if not ba:
+            ca = va.crs
+            ba = ca.coord_bbox if ca else None
+            if not ba or ca is None:
                 continue
             for idx_b in range(idx_a + 1, len(vec_entries)):
                 kb, vb = vec_entries[idx_b]
-                bb = vb.crs.coord_bbox if vb.crs else None
-                if not bb:
+                cb = vb.crs
+                bb = cb.coord_bbox if cb else None
+                if not bb or cb is None:
                     continue
-                if _bbox_iou(ba, bb) == 0.0:
+                untrusted = ca.crs_verdict in ("MISSING", "CONTRADICTED_LIE") or cb.crs_verdict in (
+                    "MISSING",
+                    "CONTRADICTED_LIE",
+                )
+                if untrusted:
+                    if _bbox_iou(ba, bb) == 0.0:
+                        msg = f"跨图层原生包络完全不相交（IOU=0）：{ka} {ba} vs {kb} {bb}（极可能是 CRS 差异或缺失）。"
+                        cross_layer_alerts.append(
+                            {"severity": "CRITICAL", "code": "CROSS_LAYER_BBOX_DISJOINT", "message": msg}
+                        )
+                        critical_alerts.append(msg)
+                elif ca.crs_verdict == "CONSISTENT" and cb.crs_verdict == "CONSISTENT":
+                    if _same_declared_crs(ca, cb):
+                        if _bbox_iou(ba, bb) == 0.0:
+                            msg = f"跨图层原生包络完全不相交（IOU=0）：{ka} {ba} vs {kb} {bb}（极可能是 CRS 差异或缺失）。"
+                            cross_layer_alerts.append(
+                                {"severity": "CRITICAL", "code": "CROSS_LAYER_BBOX_DISJOINT", "message": msg}
+                            )
+                            critical_alerts.append(msg)
+                    else:
+                        wa = _cached_wgs84_bbox(ka, ba, ca)
+                        wb = _cached_wgs84_bbox(kb, bb, cb)
+                        if wa is not None and wb is not None and _bbox_iou(wa, wb) == 0.0:
+                            msg = (
+                                f"跨图层统一换算至 EPSG:4326 后地理包络完全不相交（IOU=0）："
+                                f"{ka} {wa} vs {kb} {wb}（疑似真分带错位或跨区误配）。"
+                            )
+                            cross_layer_alerts.append(
+                                {"severity": "CRITICAL", "code": "CROSS_LAYER_BBOX_DISJOINT", "message": msg}
+                            )
+                            critical_alerts.append(msg)
+                elif _same_declared_crs(ca, cb) and _bbox_iou(ba, bb) == 0.0:
                     msg = f"跨图层原生包络完全不相交（IOU=0）：{ka} {ba} vs {kb} {bb}（极可能是 CRS 差异或缺失）。"
-                    cross_layer_alerts.append({"severity": "CRITICAL", "code": "CROSS_LAYER_BBOX_DISJOINT", "message": msg})
+                    cross_layer_alerts.append(
+                        {"severity": "CRITICAL", "code": "CROSS_LAYER_BBOX_DISJOINT", "message": msg}
+                    )
                     critical_alerts.append(msg)
 
     # 跨栅格格网原点偏移检查

@@ -1,0 +1,109 @@
+id: urban_flood_watershed
+name: 城市内涝与流域汇水分析（水文预处理 + 流域 + 河网 + TWI）
+description: >-
+  口径：DEM 栅格 + 出水口点位 → 自动投影米制与破堤/填洼水文预处理（ESRI D8 流向与汇流累积）
+  → 出水口圆窗口最大汇流吸附与独立总控制流域提取（cumulative 防上下游吞并）→ Strahler 分级河网矢量化
+  → 坡度与地形湿度指数（TWI）计算 → 模块 D 无头出版级流域河网专题图（含 .spec.json 与合规边车）。
+  全程零 ArcGIS Pro 依赖（纯 OpenGeo / Whitebox / scipy_pure 栈）。
+  不做水动力暴雨径流演进模拟与管网排水建模。
+version: "1.0"
+backend: [gdal]
+
+data:
+  dem:
+    type: raster
+    required: true
+    purpose: >-
+      数字高程模型栅格（GeoTIFF）。地理坐标系（如 EPSG:4326）会自动按中心经纬度投影至米制 UTM，
+      米制投影栅格按原投影或 target_crs 处理
+  pour_points:
+    type: vector
+    required: true
+    purpose: >-
+      出水口 / 水文站 / 排涝闸站矢量点（或带坐标列 CSV）。支持自动投影对齐至流向栅格坐标系，
+      并在 snap_dist_m 半径内自动吸附至最大汇流河槽像元
+  target_crs:
+    type: string
+    required: false
+    default: auto_utm
+    purpose: 水文与地形分析投影坐标系（默认 auto_utm 按中心经纬度自动推导米制 UTM 带，也可填 EPSG:xxxx）
+  snap_dist_m:
+    type: number
+    required: false
+    default: 120.0
+    purpose: 出水口圆窗口最大汇流吸附半径（米，默认 120.0）
+  stream_threshold_km2:
+    type: number
+    required: false
+    default: 0.5
+    purpose: 河网提取汇流面积阈值（km²，默认 0.5；小范围精细 DEM 可按需调小）
+  map_title:
+    type: string
+    required: false
+    default: 流域汇水与河网地形分析图
+    purpose: 无头出版级专题图主标题
+
+pipeline:
+  - id: hydro_prep
+    kind: primitive
+    primitive_id: dem_hydro_preprocess
+    params:
+      dem_path: $data.dem
+      out_dir: $out/hydro
+      target_crs: $data.target_crs
+      depression_method: breach_fill
+      compute_slope: true
+  - id: watershed
+    kind: primitive
+    primitive_id: snap_pour_and_watershed
+    params:
+      flow_dir_raster: $steps.hydro_prep.flow_dir_d8
+      flow_acc_raster: $steps.hydro_prep.flow_acc_cells
+      pour_points: $data.pour_points
+      out_watersheds: $out/watersheds.gpkg
+      snap_dist_m: $data.snap_dist_m
+      watershed_mode: cumulative
+      stream_threshold_km2: $data.stream_threshold_km2
+  - id: streams
+    kind: primitive
+    primitive_id: stream_network_strahler
+    params:
+      flow_dir_raster: $steps.hydro_prep.flow_dir_d8
+      flow_acc_raster: $steps.hydro_prep.flow_acc_cells
+      out_streams: $out/streams.gpkg
+      threshold_km2: $data.stream_threshold_km2
+  - id: twi
+    kind: primitive
+    primitive_id: terrain_metric
+    params:
+      dem_path: $data.dem
+      out_dir: $out/terrain
+      metrics: [slope, twi]
+      flow_acc_raster: $steps.hydro_prep.flow_acc_cells
+      target_crs: $data.target_crs
+  - id: watershed_map
+    kind: create_map
+    params:
+      layers: [$steps.watershed.output, $steps.streams.output]
+      output_path: $out/watershed_map.png
+      title: $data.map_title
+      field: station_id
+      mode: unique
+      backend: python
+      audience: internal
+      watermark: 内部评估·未送审
+
+assertions:
+  - type: file_exists
+    path: $out/watersheds.gpkg
+  - type: file_exists
+    path: $out/streams.gpkg
+  - type: file_exists
+    path: $out/watershed_map.png
+  - type: file_exists
+    path: $out/watershed_map.spec.json
+  - type: file_exists
+    path: $out/watershed_map.compliance.json
+  - type: feature_count_gt
+    path: $out/watersheds.gpkg
+    value: 0

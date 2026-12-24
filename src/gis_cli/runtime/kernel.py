@@ -183,6 +183,7 @@ class ExecResult:
     kernel_wedged: bool = False
     display_images: list[str] = field(default_factory=list)
     tamper_attempts: list[str] = field(default_factory=list)
+    jail_attempts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -196,6 +197,7 @@ class ExecResult:
             "kernel_wedged": self.kernel_wedged,
             "display_images": self.display_images,
             "tamper_attempts": list(self.tamper_attempts),
+            "jail_attempts": list(self.jail_attempts),
         }
 
 

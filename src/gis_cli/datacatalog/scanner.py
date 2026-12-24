@@ -28,15 +28,15 @@ _SKIP_DIRS = {
     ".gis_agent_memory", ".gis_agent_state", ".codegraph", ".claude", ".codex",
     ".pytest_cache", "temp", "tmp",
 }
-_VECTOR_EXT = {".shp", ".geojson", ".gpkg", ".kml"}
+_VECTOR_EXT = {".shp", ".geojson", ".gpkg", ".kml", ".parquet", ".geoparquet"}
 _RASTER_EXT = {".tif", ".tiff", ".img", ".dem", ".asc"}
 _TABLE_EXT = {".csv", ".xlsx", ".xlsm", ".xls", ".dbf"}
 _PROJECT_EXT = {".aprx", ".lyrx", ".mxd", ".mapx"}
 
 #: 不靠 arcpy 也能读的矢量格式（在 agent 进程里读，毫秒级）。
-#: .kml 是 XML、.gpkg 是 SQLite；交给内核只会白等十几秒，而且 .kml 根本
-#: 不是 arcpy 能直接 Describe 的数据集（要先 KMLToLayer）。
-_LOCAL_VECTOR_EXT = {".kml", ".gpkg"}
+#: .kml 是 XML、.gpkg 是 SQLite、.parquet/.geoparquet 走离线 DuckDB/pyarrow；
+#: 交给内核只会白等十几秒，而且 .kml / .geoparquet 不是 arcpy 能直接 Describe 的数据集。
+_LOCAL_VECTOR_EXT = {".kml", ".gpkg", ".parquet", ".geoparquet"}
 
 
 @dataclass
@@ -700,7 +700,7 @@ def refresh_catalog(
                 ws_path,
                 input_dir=target_dir,
                 save=True,
-                allow_fast_python=False,
+                allow_fast_python=True,
             )
             for rel_posix, ds in report.datasets.items():
                 summary = ds.catalog_summary()

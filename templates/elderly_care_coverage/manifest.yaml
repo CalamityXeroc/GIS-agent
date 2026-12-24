@@ -6,10 +6,9 @@ description: >-
   回答「这个社区的老人有多少还够不着服务」。不评估设施质量/床位/无障碍改造，
   也不做年龄结构细分（老年人口栅格需按 60+ 或 65+ 口径事先备好）。
 version: "1.0"
-# 只声明 arcpy：第 7 步的表格版分区统计（zonal_statistics）两端输出格式不通用
-# —— arcpy 写 .dbf、GDAL 只写 .csv/.gpkg，同一条链没有两边都能用的表格式。
-# GDAL-only 机器上这个模板在预检阶段就明确报「需 ArcGIS」，不会跑到第 7 步才炸。
-backend: [arcpy]
+# 双后端：arcpy 端沿用 .shp/.dbf 产物；gdal 端通过 params_by_backend.gdal 统一输出 .gpkg
+# （保留整型 COMM_ID 字段类型，避免 .csv 文本化导致挂接键类型冲突）。
+backend: [arcpy, gdal]
 
 data:
   communities:
@@ -53,12 +52,18 @@ pipeline:
       input_path: $data.communities
       output_path: $out/communities_proj.shp
       target_srid: $data.target_srid
+    params_by_backend:
+      gdal:
+        output_path: $out/communities_proj.gpkg
   - id: project_facilities
     recipe_id: project_to_crs
     params:
       input_path: $data.facilities
       output_path: $out/facilities_proj.shp
       target_srid: $data.target_srid
+    params_by_backend:
+      gdal:
+        output_path: $out/facilities_proj.gpkg
   - id: service_area
     recipe_id: buffer_dissolve
     params:
@@ -66,12 +71,18 @@ pipeline:
       output_path: $out/service_area.shp
       distance: $data.service_radius
       dissolve_type: ALL
+    params_by_backend:
+      gdal:
+        output_path: $out/service_area.gpkg
   - id: covered_parts
     recipe_id: clip_layer
     params:
       input_path: $steps.project_communities.output
       clip_path: $steps.service_area.output
       output_path: $out/covered_parts.shp
+    params_by_backend:
+      gdal:
+        output_path: $out/covered_parts.gpkg
   - id: covered_area
     recipe_id: field_calculate
     params:
@@ -95,6 +106,9 @@ pipeline:
       case_field: $data.community_id_field
       # 聚合字段名是 <统计类型>_<stat_fields>，所以 stat_fields 必须 ≤6 字符
       stat_fields: "COVA SUM;COVA COUNT"
+    params_by_backend:
+      gdal:
+        out_table: $out/coverage_stats.gpkg
   - id: coverage_by_community
     recipe_id: attribute_join_table
     params:
@@ -104,6 +118,9 @@ pipeline:
       join_key: $data.community_id_field
       join_fields: "SUM_COVA,COUNT_COVA"
       output_path: $out/coverage_by_community.shp
+    params_by_backend:
+      gdal:
+        output_path: $out/coverage_by_community.gpkg
   - id: elderly_by_community
     recipe_id: zonal_statistics
     params:
@@ -112,6 +129,9 @@ pipeline:
       output_table: $out/elderly_by_community.dbf
       zone_field: $data.community_id_field
       statistics: SUM
+    params_by_backend:
+      gdal:
+        output_table: $out/elderly_by_community.gpkg
   - id: community_metrics
     recipe_id: attribute_join_table
     params:
@@ -121,6 +141,9 @@ pipeline:
       join_key: $data.community_id_field
       join_fields: SUM
       output_path: $out/community_metrics.shp
+    params_by_backend:
+      gdal:
+        output_path: $out/community_metrics.gpkg
   - id: coverage_rate
     recipe_id: field_calculate
     params:
@@ -128,6 +151,10 @@ pipeline:
       field_name: COVER_RATE
       expression: "!SUM_COVA! / !shape.area@squaremeters! if !shape.area@squaremeters! else 0"
       field_type: DOUBLE
+    params_by_backend:
+      gdal:
+        # GPKG 保留左连接未覆盖社区的 NULL SUM_COVA，显式归零以与 .shp/dBASE 口径一致
+        expression: "(!SUM_COVA! or 0.0) / !shape.area@squaremeters! if !shape.area@squaremeters! else 0"
 
 assertions:
   - type: file_exists

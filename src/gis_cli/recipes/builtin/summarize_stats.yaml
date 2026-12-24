@@ -2,6 +2,7 @@ id: summarize_stats
 name: 汇总统计（Statistics）
 description: 按案例字段对数值字段做汇总统计（SUM/MEAN/COUNT 等），输出统计表。常用于“把区县人口汇总到地市”这类聚合。
 domain: spatial_analysis
+backend: [arcpy, gdal]
 triggers: [汇总, 统计, summarize, statistics, 求和, 均值, 聚合, 每个市, 每个区]
 preconditions:
   - 输入表/要素存在，案例字段与统计字段已确认
@@ -62,6 +63,101 @@ code_template: |
 
   count = int(arcpy.management.GetCount(out_table)[0])
   set_result({"output": out_table, "record_count": count, "stat_fields": parsed, "case_field": case_field})
+  print(f"Statistics done: {count} records")
+code_template_gdal: |
+  # GDAL 版：语义对齐 arcpy 版（stat_fields 解析 / case_field 分组 / 保留整数键 / .gpkg 或 .csv 输出）
+  import os, re, numpy as np, pandas as pd, pyogrio
+
+  in_table, out_table, stat_fields, case_field = {{in_table}}, {{out_table}}, {{stat_fields}}, {{case_field}}
+  _LAYERED = re.compile(r"^(.*\.(?:gdb|gpkg|sqlite))[\\/](.+)$", re.IGNORECASE)
+  _GDB_OUT = re.compile(r"^.*\.gdb(?:[\\/].*)?$", re.IGNORECASE)
+  _GPKG_OUT = re.compile(r"^(.*\.gpkg)[\\/]([^\\/]+)$", re.IGNORECASE)
+  _NUM_OPS = {"SUM": lambda s: float(s.sum()), "MEAN": lambda s: float(s.mean()),
+              "MIN": lambda s: float(s.min()), "MAX": lambda s: float(s.max()),
+              "STD": lambda s: float(np.std(s.to_numpy(dtype="float64"), ddof=0))}
+  _SUPPORTED = set(_NUM_OPS) | {"COUNT", "FIRST", "LAST"}
+
+  p = str(out_table)
+  if _GDB_OUT.match(p): raise ValueError(f"GDAL 版输出不支持 .gdb（收到 {p!r}）：请用 arcpy 后端")
+  mg = _GPKG_OUT.match(p)
+  if mg: out_ds, out_ext, out_lyr, is_sub = mg.group(1), ".gpkg", mg.group(2), True
+  else:
+      out_ds, out_ext, is_sub = p, os.path.splitext(p)[1].lower(), False
+      if out_ext not in (".gpkg", ".csv"):
+          raise ValueError(f"GDAL 版 summarize_stats 输出只支持 .gpkg / .csv（收到 {p!r}）；.dbf 请用 arcpy 后端")
+      bn = os.path.splitext(os.path.basename(p))[0]
+      out_lyr = ("lyr_" + bn) if (out_ext == ".gpkg" and bn.lower().startswith("gpkg")) else bn
+
+  ip = str(in_table); df, ogr_types = None, {}
+  if ip.lower().endswith(".csv"):
+      if not os.path.exists(ip): raise ValueError(f"输入不存在: {ip}")
+      for enc in ("utf-8-sig", "utf-8", "gbk"):
+          try: df = pd.read_csv(ip, encoding=enc); break
+          except UnicodeDecodeError: continue
+      if df is None: raise ValueError(f"CSV 无法解码: {ip}")
+  else:
+      mi = _LAYERED.match(ip)
+      ds, lyr = (mi.group(1), mi.group(2)) if (mi and os.path.exists(mi.group(1))) else (ip, None)
+      if lyr is None:
+          if not os.path.exists(ds): raise ValueError(f"输入不存在: {ds}")
+          if os.path.isdir(ds) or ds.lower().endswith((".gpkg", ".gdb")):
+              ls = pyogrio.list_layers(ds)
+              if len(ls) != 1: raise ValueError(f"输入 {ds} 含 {len(ls)} 个图层，请指明图层")
+              lyr = str(ls[0][0])
+      cands = dict.fromkeys([lyr] + ([re.split(r"[\\/]", lyr)[-1]] if (lyr and ds.lower().endswith(".gdb")) else [])) if lyr else [None]
+      for name in cands:
+          try:
+              kw = {"layer": name} if name else {}
+              df = pyogrio.read_dataframe(ds, read_geometry=False, **kw)
+              info = pyogrio.read_info(ds, **kw)
+              fl, ot = info.get("fields"), info.get("ogr_types")
+              ogr_types = {str(n): str(t) for n, t in zip(fl, ot)} if (fl is not None and ot is not None) else {}
+              break
+          except pyogrio.errors.DataLayerError: continue
+      if df is None: raise ValueError(f"输入 {ds} 无图层 {lyr!r}")
+
+  cols = [str(c) for c in df.columns]
+  _find = lambda n: n if n in cols else next((c for c in cols if c.lower() == n.lower()), None)
+  case_names = [t.strip() for t in str(case_field).split(";") if t.strip()]
+  if not case_names: raise ValueError("case_field 不能为空")
+  case_cols = [_find(cn) for cn in case_names]
+  if any(c is None for c in case_cols): raise ValueError(f"分组字段不存在: {case_field}；现有: {sorted(cols)}")
+
+  parsed, specs = [], []
+  for tok in [t.strip() for t in str(stat_fields).split(";") if t.strip()]:
+      parts = tok.split(); rf, st = parts[0], (parts[1].upper() if len(parts) > 1 else "SUM")
+      if st not in _SUPPORTED: raise ValueError(f"不支持的统计类型 {st!r}；可用: {sorted(_SUPPORTED)}")
+      actual = _find(rf)
+      if actual is None: raise ValueError(f"统计字段不存在: {rf}；现有: {sorted(cols)}")
+      parsed.append(f"{rf} {st}"); specs.append((actual, st, f"{st}_{actual}"))
+  if not specs: raise ValueError("stat_fields 不能为空")
+
+  rows = []
+  for keys, grp in df.groupby(case_cols, sort=False, dropna=False):
+      keys = keys if isinstance(keys, tuple) else (keys,)
+      row = dict(zip(case_cols, keys)); row["FREQUENCY"] = int(len(grp))
+      for col, st, ocol in specs:
+          s = grp[col]
+          if st == "COUNT": row[ocol] = int(s.notna().sum())
+          elif st in ("FIRST", "LAST"): nn = s.dropna(); row[ocol] = (nn.iloc[0 if st == "FIRST" else -1] if len(nn) else None)
+          else:
+              nums = pd.to_numeric(s, errors="coerce").dropna()
+              row[ocol] = _NUM_OPS[st](nums) if len(nums) else None
+      rows.append(row)
+
+  out_df = pd.DataFrame(rows, columns=case_cols + ["FREQUENCY"] + [o for _, _, o in specs])
+  for c in case_cols:
+      if pd.api.types.is_integer_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c]):
+          is32 = ogr_types.get(c) == "OFTInteger"
+          out_df[c] = out_df[c].astype(("Int32" if is32 else "Int64") if out_df[c].isna().any() else ("int32" if is32 else "int64"))
+
+  os.makedirs(os.path.dirname(os.path.abspath(out_ds)), exist_ok=True)
+  if os.path.exists(out_ds) and not is_sub: os.remove(out_ds)
+  if out_ext == ".csv": out_df.to_csv(out_ds, index=False, encoding="utf-8-sig")
+  else: pyogrio.write_dataframe(out_df, out_ds, driver="GPKG", layer=out_lyr)
+
+  count = int(len(out_df))
+  set_result({"output": str(out_table), "record_count": count, "stat_fields": parsed, "case_field": case_field})
   print(f"Statistics done: {count} records")
 validation:
   - type: file_exists

@@ -25,8 +25,11 @@ _COUNT_KINDS = (
     "feature_count_between",
 )
 
-#: 要读字段/字段统计的断言（arcpy 口径下走 SearchCursor，GDAL 这边走 pyogrio）
-_FIELD_KINDS = ("fields_present", "field_sum_gt")
+#: 要读字段/字段统计的断言（arcpy 口径下走 SearchCursor，GDAL 这边走 pyogrio / pandas）
+_FIELD_KINDS = ("fields_present", "field_sum_gt", "field_stats_between")
+
+#: 要比包围盒包含关系的断言（pyogrio.read_info total_bounds）
+_EXTENT_KINDS = ("extent_within_reference",)
 
 #: 要比 EPSG 码的断言。为什么必须由 GDAL 侧接管：内置实现走 ``arcpy.Describe(path)``，
 #: 而 GDAL 后端的产物常常是 ``x.gpkg`` 这个**容器路径**——Describe 拿到的 dataType 是
@@ -35,23 +38,52 @@ _FIELD_KINDS = ("fields_present", "field_sum_gt")
 _CRS_KINDS = ("crs_wkid", "crs_wkid_in")
 
 
+def _split_path_snippet() -> list[str]:
+    """生成在子进程内拆分 ``x.gpkg/layer`` / ``x.gdb/layer`` 的通用辅助函数。"""
+    return [
+        "import re as _re",
+        "_M = _re.match(r'^(.*\\.(?:gdb|gpkg|sqlite))[\\\\/](.+)$', str(_p), _re.IGNORECASE)",
+        "_ds, _lyr = (_M.group(1), _M.group(2)) if (_M and os.path.exists(_M.group(1))) else (str(_p), None)",
+    ]
+
+
+def _read_csv_snippet() -> list[str]:
+    """生成在子进程内按多编码读 CSV 的辅助函数。"""
+    return [
+        "def _read_csv(_path):",
+        "    import pandas as _pd",
+        "    for _enc in ('utf-8-sig', 'utf-8', 'gbk'):",
+        "        try:",
+        "            return _pd.read_csv(_path, encoding=_enc)",
+        "        except UnicodeDecodeError:",
+        "            continue",
+        "    return _pd.read_csv(_path)",
+    ]
+
+
 def _info_code(path: str) -> str:
-    """读数据集信息的代码（pyogrio 自带 libgdal，不需要 osgeo 模块）。"""
+    """读数据集信息的代码（.csv 走 pandas，矢量走 pyogrio，支持 x.gpkg/layer）。"""
     return "\n".join(
         [
             "import os",
-            "import json",
             f"_p = {path!r}",
+            *_split_path_snippet(),
+            *_read_csv_snippet(),
             "_rec = {'exists': False, 'reason': '文件不存在'}",
-            "if os.path.exists(_p):",
+            "if os.path.exists(_ds):",
             "    try:",
-            "        import pyogrio",
-            "        _i = pyogrio.read_info(_p)",
-            "        _fl = _i.get('fields')",
-            "        _rec = {'exists': True,",
-            "                'feature_count': int(_i['features']),",
-            "                'crs': str(_i.get('crs') or ''),",
-            "                'fields': [str(f) for f in (_fl if _fl is not None else [])]}",
+            "        if _lyr is None and _ds.lower().endswith('.csv'):",
+            "            _df = _read_csv(_ds)",
+            "            _rec = {'exists': True, 'feature_count': int(len(_df)),",
+            "                    'crs': '', 'fields': [str(c) for c in _df.columns]}",
+            "        else:",
+            "            import pyogrio",
+            "            _i = pyogrio.read_info(_ds, layer=_lyr) if _lyr else pyogrio.read_info(_ds)",
+            "            _fl = _i.get('fields')",
+            "            _rec = {'exists': True,",
+            "                    'feature_count': int(_i['features']),",
+            "                    'crs': str(_i.get('crs') or ''),",
+            "                    'fields': [str(f) for f in (_fl if _fl is not None else [])]}",
             "    except Exception as _e:",
             "        _rec = {'exists': False, 'reason': str(_e)[:200]}",
             "set_result(_rec)",
@@ -60,28 +92,76 @@ def _info_code(path: str) -> str:
 
 
 def _field_sum_code(path: str, field: str) -> str:
-    """读一个数值字段合计的代码（只读这一列，不拉几何）。"""
+    """读一个数值字段合计的代码（.csv 走 pandas，矢量走 pyogrio 且不拉几何）。"""
+    return _field_stats_code(path, field, "sum", value_key="sum")
+
+
+def _field_stats_code(path: str, field: str, stat: str, *, value_key: str = "value") -> str:
+    """读一个字段的指定统计量（sum/mean/min/max/count，支持 .gpkg/.shp/.csv 与 x.gpkg/layer）。"""
+    return "\n".join(
+        [
+            "import os",
+            f"_p, _f, _st = {path!r}, {field!r}, {str(stat or 'mean').strip().lower()!r}",
+            *_split_path_snippet(),
+            *_read_csv_snippet(),
+            "_rec = {'exists': False, 'found': False, 'reason': '文件不存在'}",
+            "if os.path.exists(_ds):",
+            "    try:",
+            "        import pandas as _pd",
+            "        if _lyr is None and _ds.lower().endswith('.csv'):",
+            "            _df = _read_csv(_ds)",
+            "            _fields = [str(c) for c in _df.columns]",
+            "        else:",
+            "            import pyogrio",
+            "            _fl = (pyogrio.read_info(_ds, layer=_lyr) if _lyr else pyogrio.read_info(_ds)).get('fields')",
+            "            _fields = [str(f) for f in (_fl if _fl is not None else [])]",
+            "            _df = None",
+            "        _col = _f if _f in _fields else next((c for c in _fields if c.lower() == _f.lower()), None)",
+            "        if _col is None:",
+            "            _rec = {'exists': True, 'found': False, 'reason': '字段不存在', 'fields': _fields}",
+            "        else:",
+            "            if _df is None:",
+            "                _kw = {'columns': [_col], 'read_geometry': False}",
+            "                if _lyr: _kw['layer'] = _lyr",
+            "                _df = pyogrio.read_dataframe(_ds, **_kw)",
+            "            if _st == 'count':",
+            "                _val = float(_df[_col].notna().sum())",
+            "            else:",
+            "                _s = _pd.to_numeric(_df[_col], errors='coerce').dropna()",
+            "                _ops = {'sum': lambda x: float(x.sum()), 'mean': lambda x: float(x.mean()),",
+            "                        'min': lambda x: float(x.min()), 'max': lambda x: float(x.max())}",
+            "                _val = _ops[_st](_s) if (len(_s) and _st in _ops) else None",
+            f"            _rec = {{'exists': True, 'found': True, {value_key!r}: _val}}",
+            "    except Exception as _e:",
+            "        _rec = {'exists': True, 'found': False, 'reason': str(_e)[:200]}",
+            "set_result(_rec)",
+        ]
+    )
+
+
+def _bounds_code(path: str) -> str:
+    """读矢量包围盒（优先 pyogrio.read_info total_bounds，空时退回几何 total_bounds）。"""
     return "\n".join(
         [
             "import os",
             f"_p = {path!r}",
-            f"_f = {field!r}",
-            "_rec = {'exists': False, 'found': False, 'reason': '文件不存在'}",
-            "if os.path.exists(_p):",
+            *_split_path_snippet(),
+            "_rec = {'exists': False, 'reason': '文件不存在'}",
+            "if os.path.exists(_ds):",
             "    try:",
             "        import pyogrio",
-            "        _fl = pyogrio.read_info(_p).get('fields')",
-            "        _fields = [str(f) for f in (_fl if _fl is not None else [])]",
-            "        if _f not in _fields:",
-            "            _rec = {'exists': True, 'found': False,",
-            "                    'reason': '字段不存在', 'fields': _fields}",
-            "        else:",
-            "            _df = pyogrio.read_dataframe(_p, columns=[_f], read_geometry=False)",
-            "            _s = _df[_f][_df[_f].notna()]",
-            "            _rec = {'exists': True, 'found': True,",
-            "                    'sum': float(_s.sum()) if len(_s) else None}",
+            "        _i = pyogrio.read_info(_ds, layer=_lyr) if _lyr else pyogrio.read_info(_ds)",
+            "        _b = _i.get('total_bounds')",
+            "        if _b is None:",
+            "            _kw = {'columns': [], 'read_geometry': True}",
+            "            if _lyr:",
+            "                _kw['layer'] = _lyr",
+            "            _df = pyogrio.read_dataframe(_ds, **_kw)",
+            "            if len(_df):",
+            "                _b = _df.total_bounds",
+            "        _rec = {'exists': True, 'bounds': [float(_v) for _v in _b] if _b is not None else None}",
             "    except Exception as _e:",
-            "        _rec = {'exists': True, 'found': False, 'reason': str(_e)[:200]}",
+            "        _rec = {'exists': False, 'reason': str(_e)[:200]}",
             "set_result(_rec)",
         ]
     )
@@ -98,10 +178,11 @@ def _crs_code(path: str) -> str:
             "import os",
             "import pyogrio",
             f"_p = {path!r}",
+            *_split_path_snippet(),
             "_rec = {'exists': False, 'reason': '文件不存在'}",
-            "if os.path.exists(_p):",
+            "if os.path.exists(_ds):",
             "    try:",
-            "        _crs = pyogrio.read_info(_p).get('crs')",
+            "        _crs = (pyogrio.read_info(_ds, layer=_lyr) if _lyr else pyogrio.read_info(_ds)).get('crs')",
             "        _rec = {'exists': True, 'wkid': None, 'low': None, 'name': ''}",
             "        if _crs:",
             "            from pyproj import CRS",
@@ -192,7 +273,7 @@ def _payload(runner: Any, code: str, *, timeout: int = 120) -> tuple[dict[str, A
 def _check_field(
     runner: Any, kind: str, target: str, expected: Any, raw: dict[str, Any]
 ) -> tuple[bool, str]:
-    """``fields_present`` / ``field_sum_gt`` 的 GDAL 实现（与内置 arcpy 口径同义）。"""
+    """``fields_present`` / ``field_sum_gt`` / ``field_stats_between`` 的 GDAL 实现。"""
     if kind == "fields_present":
         payload, error = _payload(runner, _info_code(target))
         if payload is None:
@@ -205,6 +286,29 @@ def _check_field(
     field = str(raw.get("field", "") or "")
     if not field:
         return False, "断言缺少 field"
+
+    if kind == "field_stats_between":
+        stat = str(raw.get("stat", "mean") or "mean").strip().lower()
+        if stat not in ("sum", "mean", "min", "max", "count"):
+            return False, f"不支持的统计量: {stat}"
+        try:
+            lo, hi = float(expected[0]), float(expected[1])
+        except Exception:
+            return False, f"非法区间: {expected}"
+        payload, error = _payload(runner, _field_stats_code(target, field, stat))
+        if payload is None:
+            return False, error
+        if not payload.get("exists"):
+            return False, f"数据集不存在（GDAL 侧读不出）: {payload.get('reason') or ''}"
+        if not payload.get("found"):
+            detail = str(payload.get("reason") or field)
+            if payload.get("fields") is not None:
+                detail += f"；现有 {payload.get('fields')}"
+            return False, detail
+        value = payload.get("value")
+        ok = value is not None and lo <= float(value) <= hi
+        return ok, f"{stat}({field})={value} expected in [{lo},{hi}]"
+
     payload, error = _payload(runner, _field_sum_code(target, field))
     if payload is None:
         return False, error
@@ -218,6 +322,34 @@ def _check_field(
     total = payload.get("sum")
     ok = total is not None and total > float(expected or 0)
     return ok, f"sum({field})={total} expected>{expected}"
+
+
+def _check_extent_within(
+    runner: Any, target: str, raw: dict[str, Any]
+) -> tuple[bool, str]:
+    """``extent_within_reference`` 的 GDAL 实现（包围盒落在参考包围盒内，容差 1e-3）。"""
+    reference = str(raw.get("reference", "") or "")
+    if not reference:
+        return False, "缺少 reference 参数"
+    t_payload, t_err = _payload(runner, _bounds_code(target))
+    if t_payload is None:
+        return False, t_err
+    if not t_payload.get("exists") or not t_payload.get("bounds"):
+        return False, f"目标范围读取失败: {t_payload.get('reason') or '无包围盒'}"
+    r_payload, r_err = _payload(runner, _bounds_code(reference))
+    if r_payload is None:
+        return False, r_err
+    if not r_payload.get("exists") or not r_payload.get("bounds"):
+        return False, f"参考范围读取失败: {r_payload.get('reason') or '无包围盒'}"
+    tb, rb = t_payload["bounds"], r_payload["bounds"]
+    tol = 1e-3
+    ok = (
+        float(tb[0]) >= float(rb[0]) - tol
+        and float(tb[1]) >= float(rb[1]) - tol
+        and float(tb[2]) <= float(rb[2]) + tol
+        and float(tb[3]) <= float(rb[3]) + tol
+    )
+    return ok, f"target={tb} reference={rb} tol={tol}"
 
 
 def gdal_raster_check(
@@ -254,6 +386,7 @@ def gdal_vector_check(
         and kind not in _COUNT_KINDS
         and kind not in _FIELD_KINDS
         and kind not in _CRS_KINDS
+        and kind not in _EXTENT_KINDS
     ):
         return None
     if runner is None:  # 没有执行器就没有 GDAL 侧答案，交给内置实现
@@ -262,6 +395,8 @@ def gdal_vector_check(
         return _check_field(runner, kind, target, expected, raw or {})
     if kind in _CRS_KINDS:
         return _check_crs(runner, kind, target, expected)
+    if kind in _EXTENT_KINDS:
+        return _check_extent_within(runner, target, raw or {})
     outcome = runner.run(_info_code(target), timeout=120)
     payload = outcome.result if outcome.ok and isinstance(outcome.result, dict) else None
     if not payload:

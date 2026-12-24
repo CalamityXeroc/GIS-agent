@@ -95,6 +95,17 @@ export interface PlanPayload {
   deadline?: string
 }
 
+export type RunProfile = 'standard' | 'verified_single' | 'high_assurance'
+
+export type PermissionMode = 'auto' | 'read-only' | 'ask'
+
+export interface ViewportContext {
+  bbox: [number, number, number, number] | number[] | null
+  zoom: number | null
+  visible_layers: string[]
+  selected_features: Record<string, string[]>
+}
+
 export interface RunDetail {
   id: string
   goal: string
@@ -116,6 +127,12 @@ export interface RunDetail {
   stop_requested: boolean
   plan: PlanPayload | null
   last_seq?: number
+  /** 三车道档位（P4-2a）。 */
+  profile?: RunProfile
+  /** 执行权限模式（P4-2a）。 */
+  permission_mode?: PermissionMode
+  /** 附加的地图视口上下文（P4-2a）。 */
+  viewport_context?: ViewportContext | null
   /** services 重启后 jobs.json 里没有的 run：详情由 trace 回放，只读 */
   readonly?: boolean
   source?: 'job' | 'trace'
@@ -147,6 +164,12 @@ export interface CreateRunInput {
   max_turns?: number
   /** false = 计划卡照发但不等确认，直接开始。 */
   plan_gate?: boolean
+  /** 三车道执行档位。 */
+  profile?: RunProfile
+  /** 执行权限模式。 */
+  permission_mode?: PermissionMode
+  /** 当前地图视口上下文（前置注入引擎，不污染列表标题）。 */
+  viewport_context?: ViewportContext | null
 }
 
 /** POST /api/runs：入队一个 run，返回 202 + 新 run 的初始状态。 */
@@ -184,6 +207,96 @@ export function decidePlan(
 
 export function resumeRun(runId: string): Promise<{ run: RunDetail }> {
   return request(`/api/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' })
+}
+
+// ---------------------------------------------------------------- Harness v2 审计（P4-2）
+
+export interface RunAuditFinding {
+  severity: string
+  code: string
+  dataset: string | null
+  message: string
+}
+
+export interface RunAuditForensics {
+  available: boolean
+  schema_version: string | null
+  generated_at: string | null
+  elapsed_ms: number | null
+  alert_count: number
+  severity_counts: Record<string, number>
+  affected_datasets: string[]
+  findings: RunAuditFinding[]
+  cross_layer_alerts: Record<string, unknown>[]
+  critical_alerts: string[]
+  dataset_count: number
+  trace_events: Array<{ event: string; ts: string | null; payload: Record<string, unknown> }>
+}
+
+export interface RunAuditInvariants {
+  available: boolean
+  passed: boolean | null
+  blocking_findings: unknown[]
+  advisory_findings: unknown[]
+  hard_block: boolean
+  gis_contract_block: boolean
+  lane: string | null
+  profile: string | null
+  refutation_executed: boolean
+  refutation: Record<string, unknown> | null
+  model_proof: Record<string, unknown> | null
+  summary: string
+}
+
+export interface RunAuditCompliance {
+  blocked: boolean
+  level: string
+  findings: Array<Record<string, unknown>>
+  watermark: string | null
+  notice: string | null
+}
+
+export interface RunAuditMapItem {
+  image_rel_path: string
+  before_image_rel_path: string | null
+  hard_passed: boolean | null
+  hard_failed_ids: string[]
+  quality_score: number | null
+  vlm_score: number | null
+  vlm_verdict: string | null
+  status: string | null
+  passed: boolean | null
+  redraw_round: number | null
+  remaining_defects: unknown[]
+  round_summaries: unknown[]
+  spec_title: string | null
+  compliance: RunAuditCompliance | null
+}
+
+export interface RunAuditCartography {
+  available: boolean
+  count: number
+  maps: RunAuditMapItem[]
+}
+
+export interface RunAuditReport {
+  run_id: string
+  trace_available: boolean
+  forensics: RunAuditForensics
+  invariants: RunAuditInvariants
+  cartography: RunAuditCartography
+}
+
+export function getRunAudit(runId: string): Promise<RunAuditReport> {
+  return request<RunAuditReport>(`/api/runs/${encodeURIComponent(runId)}/audit`)
+}
+
+/** 审计图片同源地址：img 标签带不了自定义请求头，token 走查询参数。 */
+export function auditImageUrl(runId: string, relPath: string): string {
+  const url = apiUrl(`/api/runs/${encodeURIComponent(runId)}/audit/image`, { path: relPath })
+  const token = readToken()
+  if (token) url.searchParams.set('token', token)
+  return url.toString()
 }
 
 // ---------------------------------------------------------------- 看板（S4）
@@ -259,6 +372,31 @@ export interface MetricsSummary {
 
 export function getMetrics(days = 7): Promise<MetricsSummary> {
   return request<MetricsSummary>(`/api/metrics/summary?days=${days}`)
+}
+
+export interface DiagnosticsErrorItem {
+  type: string
+  label: string
+  count: number
+  covered_count: number
+  coverage_ratio: number
+  covered: boolean
+  tools: string[]
+  sample_tasks: string[]
+  memory_keys: string[]
+}
+
+export interface DiagnosticsReport {
+  window_days: number
+  run_count: number
+  bad_lines: number
+  total_failures: number
+  top_errors: DiagnosticsErrorItem[]
+  model_cost_breakdown: ModelUsage[]
+}
+
+export function getDiagnostics(days = 7): Promise<DiagnosticsReport> {
+  return request<DiagnosticsReport>(`/api/metrics/diagnostics?days=${days}`)
 }
 
 export interface TraceRow {

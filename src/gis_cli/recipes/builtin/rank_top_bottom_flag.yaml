@@ -3,6 +3,7 @@ name: 排名与前后 N 名标记
 description: 按字段排序，标记前 N 名与后 N 名（可分别处理空值分支），并导出榜单。用于"前 500 名标杆社区 / 后 500 名需整改社区"这类排名筛选。
 domain: analysis
 category: analysis
+backend: [arcpy, gdal]
 triggers: [排名, 前N名, 后N名, 排序, top, bottom, 榜单, 标杆, 需整改]
 preconditions:
   - 排序字段为数值型；空值的处理策略必须显式声明
@@ -116,6 +117,95 @@ code_template: |
       "overlap": len(top_oids & bottom_oids),
   })
   print(f"Rank done: ranked={len(with_vals)} null={len(nulls)} top={len(top_oids)} bottom={len(bottom_oids)}")
+code_template_gdal: |
+  # GDAL 版：语义对齐 arcpy 版（RANK/TOP_FLAG/BOTTOM_FLAG/空值策略/second_field/selected_path）
+  import math, os, re, geopandas as gpd, numpy as np, pandas as pd, pyogrio
+
+  input_path, rank_field, output_path = {{input_path}}, {{rank_field}}, {{output_path}}
+  top_n, bottom_n, bottom_include_null = int({{top_n}}), int({{bottom_n}}), bool({{bottom_include_null}})
+  second_field, selected_path = str({{second_field}}).strip(), str({{selected_path}}).strip()
+  _LAYERED = re.compile(r"^(.*\.(?:gdb|gpkg|sqlite))[\\/](.+)$", re.IGNORECASE)
+  _GDB_OUT = re.compile(r"^.*\.gdb(?:[\\/].*)?$", re.IGNORECASE)
+  _GPKG_OUT = re.compile(r"^(.*\.gpkg)[\\/]([^\\/]+)$", re.IGNORECASE)
+  _DRV = {".gpkg": "GPKG", ".shp": "ESRI Shapefile"}
+
+  def _parse_out(path):
+      p = str(path)
+      if _GDB_OUT.match(p): raise ValueError(f"GDAL 版输出不支持 .gdb（收到 {p!r}）：请用 arcpy 后端")
+      mg = _GPKG_OUT.match(p)
+      if mg: return mg.group(1), ".gpkg", mg.group(2), True
+      ext = os.path.splitext(p)[1].lower()
+      if ext not in _DRV: raise ValueError(f"GDAL 版输出只支持 .gpkg / .shp（收到 {p!r}）")
+      bn = os.path.splitext(os.path.basename(p))[0]
+      return p, ext, ("lyr_" + bn if ext == ".gpkg" and bn.lower().startswith("gpkg") else bn), False
+
+  def _write_gdf(frame, path):
+      ds, ext, lyr, sub = _parse_out(path)
+      os.makedirs(os.path.dirname(os.path.abspath(ds)), exist_ok=True)
+      if os.path.exists(ds) and not sub:
+          for f in ([os.path.splitext(ds)[0] + e for e in (".shp",".shx",".dbf",".prj",".cpg",".qix")] if ext == ".shp" else [ds]):
+              if os.path.exists(f): os.remove(f)
+      frame.to_file(ds, driver=_DRV[ext], engine="pyogrio", **({"layer": lyr} if ext == ".gpkg" else {}))
+
+  def _num(v):
+      if v is None: return None
+      if isinstance(v, np.generic): v = v.item()
+      try:
+          if pd.isna(v): return None
+          f = float(v)
+          return f if math.isfinite(f) else None
+      except (TypeError, ValueError):
+          return None
+
+  _parse_out(output_path)
+  if selected_path: _parse_out(selected_path)
+  ip = str(input_path)
+  mi = _LAYERED.match(ip)
+  if mi and os.path.exists(mi.group(1)):
+      ds, lyr = mi.group(1), mi.group(2)
+      gdf = None
+      for name in dict.fromkeys([lyr] + ([re.split(r"[\\/]", lyr)[-1]] if ds.lower().endswith(".gdb") else [])):
+          try: gdf = gpd.read_file(ds, layer=name, engine="pyogrio"); break
+          except pyogrio.errors.DataLayerError: continue
+      if gdf is None: raise ValueError(f"输入 {ds} 无图层 {lyr!r}")
+  else:
+      if not os.path.exists(ip): raise ValueError(f"输入不存在: {ip}")
+      if os.path.isdir(ip) or ip.lower().endswith((".gpkg", ".gdb")):
+          ls = pyogrio.list_layers(ip)
+          if len(ls) != 1: raise ValueError(f"输入 {ip} 含 {len(ls)} 个图层，请指明图层")
+          gdf = gpd.read_file(ip, layer=str(ls[0][0]), engine="pyogrio")
+      else:
+          gdf = gpd.read_file(ip, engine="pyogrio")
+
+  cols = [str(c) for c in gdf.columns if c != "geometry"]
+  rank_col = str(rank_field) if str(rank_field) in cols else next((c for c in cols if c.lower() == str(rank_field).lower()), None)
+  if rank_col is None: raise ValueError(f"排序字段不存在: {rank_field}；可用: {sorted(cols)}")
+  sec_col = (second_field if second_field in cols else next((c for c in cols if c.lower() == second_field.lower()), None)) if second_field else None
+  if second_field and sec_col is None: raise ValueError(f"第二排序字段不存在: {second_field}")
+
+  rvals, svals = list(gdf[rank_col]), (list(gdf[sec_col]) if sec_col else [None] * len(gdf))
+  rows = [(i, _num(rvals[i]), _num(svals[i])) for i in range(len(gdf))]
+  with_vals = sorted([r for r in rows if r[1] is not None], key=lambda r: r[1], reverse=True)
+  nulls = [r for r in rows if r[1] is None]
+  top_idxs = {r[0] for r in with_vals[:top_n]}
+  non_top = [r for r in sorted(with_vals, key=lambda r: r[1]) if r[0] not in top_idxs]
+  cands = (sorted(nulls, key=lambda r: (r[2] if r[2] is not None else 0.0), reverse=True) + non_top) if bottom_include_null else non_top
+  bottom_idxs = {r[0] for r in cands[:bottom_n]}
+
+  rank_map = {idx: i + 1 for i, (idx, _, _) in enumerate(with_vals)}
+  out = gdf.drop(columns=[c for c in ("RANK", "TOP_FLAG", "BOTTOM_FLAG") if c in gdf.columns]).copy()
+  out["RANK"] = pd.Series([rank_map.get(i, pd.NA) for i in range(len(out))], index=out.index, dtype="Int64")
+  out["TOP_FLAG"] = pd.Series([1 if i in top_idxs else 0 for i in range(len(out))], index=out.index, dtype="int32")
+  out["BOTTOM_FLAG"] = pd.Series([1 if i in bottom_idxs else 0 for i in range(len(out))], index=out.index, dtype="int32")
+  _write_gdf(out, output_path)
+  if selected_path:
+      _write_gdf(out[(out["TOP_FLAG"] == 1) | (out["BOTTOM_FLAG"] == 1)].reset_index(drop=True), selected_path)
+
+  set_result({"output": str(output_path), "feature_count": len(rows), "ranked_count": len(with_vals),
+              "null_count": len(nulls), "top_n": top_n, "bottom_n": bottom_n, "top_count": len(top_idxs),
+              "bottom_count": len(bottom_idxs), "bottom_include_null": bottom_include_null,
+              "overlap": len(top_idxs & bottom_idxs)})
+  print(f"Rank done: ranked={len(with_vals)} null={len(nulls)} top={len(top_idxs)} bottom={len(bottom_idxs)}")
 validation:
   - type: vector_exists
     path: "{{output_path}}"

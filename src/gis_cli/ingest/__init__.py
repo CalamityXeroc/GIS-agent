@@ -45,6 +45,21 @@ from .csv_points import (
     to_feature_class,
 )
 from .formats import describe_geojson, describe_gpkg, describe_kml, describe_vector, kml_to_geojson
+from .cloud_native import (
+    convert_to_geoparquet,
+    describe_geoparquet,
+    geoparquet_aggregate,
+    query_geoparquet_duckdb,
+)
+from .remote_sources import (
+    describe_cog,
+    geocode_china_address,
+    query_ogc_api_features,
+    query_postgis_readonly,
+    read_cog_window,
+    search_stac_catalog,
+    validate_readonly_sql,
+)
 
 
 def register_dataset(
@@ -91,22 +106,33 @@ __all__ = [
     "build_arcpy_code",
     "build_source",
     "convert_csv_points",
+    "convert_to_geoparquet",
     "default_cache_dir",
+    "describe_cog",
     "describe_geojson",
+    "describe_geoparquet",
     "describe_gpkg",
     "describe_kml",
     "describe_vector",
     "detect_coord_columns",
     "ensure_boundary",
+    "geocode_china_address",
+    "geoparquet_aggregate",
     "kml_to_geojson",
     "lonlat_to_tile",
     "osm_spec",
     "parse_coord",
+    "query_geoparquet_duckdb",
+    "query_ogc_api_features",
+    "query_postgis_readonly",
+    "read_cog_window",
     "read_table",
     "register_dataset",
     "render_basemap",
+    "search_stac_catalog",
     "spec_for",
     "tianditu_spec",
     "tile_bounds",
     "to_feature_class",
+    "validate_readonly_sql",
 ]

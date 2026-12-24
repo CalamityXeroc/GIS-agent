@@ -102,9 +102,11 @@ class DualEngineRunner:
         fast_python_executable: str | None = None,
         arcpy_runner: Any | None = None,
         fast_runner: Any | None = None,
+        workspace_jail: bool = True,
     ):
         self.workspace = Path(workspace)
         self.prefer_fast_geo = bool(prefer_fast_geo)
+        self.workspace_jail = bool(workspace_jail)
         self.arcpy = arcpy_runner or CodeRunner(
             workspace=self.workspace,
             python_executable=python_executable,
@@ -117,6 +119,7 @@ class DualEngineRunner:
             python_executable=fast_python_executable,
             state_dir=(Path(state_dir) / "fast_geo") if state_dir else None,
             exec_timeout=exec_timeout,
+            workspace_jail=self.workspace_jail,
         )
         self.exec_timeout = float(exec_timeout or 120.0)
         self._mode = RouterMode.NORMAL
@@ -139,6 +142,7 @@ class DualEngineRunner:
         *,
         timeout: float | None = None,
         workspace: str | Path | None = None,
+        workspace_jail: bool | None = None,
     ) -> ExecResult:
         timeout = float(timeout or self.exec_timeout)
         ws = str(workspace or self.workspace)
@@ -166,7 +170,15 @@ class DualEngineRunner:
             if getattr(result, "kernel_wedged", False):
                 self.mark_arcpy_wedged()
             return result
-        result = self.fast.run(code, timeout=timeout, workspace=ws)
+        if isinstance(self.fast, FastGeoRunner):
+            result = self.fast.run(
+                code,
+                timeout=timeout,
+                workspace=ws,
+                workspace_jail=self.workspace_jail if workspace_jail is None else bool(workspace_jail),
+            )
+        else:
+            result = self.fast.run(code, timeout=timeout, workspace=ws)
         self.last_backend = "fast_geo"
         return result
 

@@ -9,6 +9,7 @@ the real traceback and the real data schema.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
@@ -27,7 +28,11 @@ from .repair import CodeRepairer
 from .state import Observation, Requirement, TaskState
 from .task_graph import TaskGraph
 from .tool_codec import Action, AutoCodec, Protocol
-from .tools import diff_created_output_artifacts, snapshot_output_artifacts
+from .tools import (
+    diff_created_output_artifacts,
+    discover_output_artifacts,
+    snapshot_output_artifacts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +42,7 @@ class LoopConfig:
     """Runtime knobs for the agent loop."""
 
     max_turns: int = 60
-    max_repairs: int = 4
+    max_repairs: int = 1
     #: 单次失败允许的总修复时长（墙钟秒）。修不好就该回主循环换思路。
     max_repair_seconds: float = 120.0
     #: 成功后要不要把这次运行沉淀成配方：
@@ -53,9 +58,20 @@ class LoopConfig:
     #: 的只读侦查计为证据（DAIR-569 P0/复验：预算耗尽后仍按连续 stalled_rounds 严格熔断）。
     #: 设为 0 表示只读侦查一律不算证据；任何新产物/断言检查/清单变化/finish 都会重置预算。
     stall_novel_exec_grace: int = 8
-    #: system prompt 里最多列多少个技能（每个约 120 字符）。子代理只给少数几个：
-    #: 111 个技能全列是 13k 字符，而子任务只需要其中一两个。
-    skills_max: int = 40
+    #: system prompt 里最多列多少个技能（每个约 120 字符）。P1-0 默认 8，full 模式恢复 40。
+    skills_max: int = 8
+    #: 是否扫描宿主机全局技能目录（~/.agents/skills 等）；默认 False 避免无关技能噪音。
+    skills_include_global: bool = False
+    #: 是否在 system prompt 展开全量 47 配方表；默认 False 仅给紧凑索引，设为 True 恢复完整表。
+    prompt_include_recipe_catalog: bool = False
+    #: 是否在 system prompt 注入推荐配方链；默认 False（计划卡 _build_plan_card 不受影响）。
+    prompt_include_recipe_plan: bool = False
+    #: execute_code 命中高分配方时是否改写 observation.hint（S6-A 事后提示）；默认 False，仅记 recipe_miss。
+    recipe_miss_hint: bool = False
+    #: auto_extract_requirements="auto" 时的长目标字符阈值（达标或传入 doc_paths 才触发 Turn-0 提取）。
+    auto_extract_min_goal_chars: int = 1200
+    #: 工具面口径（"slim" | "full"），写入 state.metadata 与 system_prompt trace 供 A/B 审计。
+    tool_surface: str = "slim"
     tool_protocol: str = "auto"
     context_soft_limit_tokens: int = 120_000
     keep_recent_messages: int = 24
@@ -130,6 +146,9 @@ class LoopConfig:
     #: ``reasoning_effort``。由 ``ttc_config.resolve_profile`` 产出，run 开始时
     #: 强制写进 ``state.metadata["model_proof"]``；缺它该次 run 不进结论表。
     model_proof: dict[str, Any] | None = None
+    #: P3-3：执行权限档位与工作区路径监狱开关（默认 auto + 开启路径监狱）。
+    permission_mode: str = "auto"
+    workspace_jail: bool = True
 
 
 _DIAGNOSIS_TOOLS = {"catalog_query", "read_document", "list_recipes"}
@@ -152,6 +171,9 @@ _NO_REPAIR_ERROR_TYPES = frozenset(
         "GisAgentTamperBlocked",
         "GisAgentTamperViolation",
         "StepBudgetExhausted",
+        "PermissionDenied",
+        "WorkspaceJailViolation",
+        "HookBlocked",
     }
 )
 
@@ -162,6 +184,9 @@ _NON_WEDGE_ERROR_TYPES = frozenset(
         "ArcpyDegradedBlocked",
         "StepBudgetExhausted",
         "SharedBudgetExhausted",
+        "PermissionDenied",
+        "WorkspaceJailViolation",
+        "HookBlocked",
     }
 )
 
@@ -201,7 +226,7 @@ def _phase3d_compact_critic(result: Mapping[str, Any]) -> dict[str, Any]:
     ]
     rejected = result.get("rejected")
     usage = result.get("usage")
-    return {
+    out = {
         "ok": result.get("ok"),
         "verdict": str(result.get("verdict") or "inconclusive"),
         "accepted": bool(result.get("accepted")),
@@ -211,12 +236,19 @@ def _phase3d_compact_critic(result: Mapping[str, Any]) -> dict[str, Any]:
         "isolation_level": str(result.get("isolation_level") or ""),
         "fallback_to_solver": bool(result.get("fallback_to_solver")),
         "model_swapped": bool(result.get("model_swapped")),
+        "finish_reason": str(result.get("finish_reason") or ""),
         "rejected": [str(x) for x in rejected][:20] if isinstance(rejected, (list, tuple)) else [],
         "findings": findings,
         "refutations": refs,
         "error": str(result.get("error") or "")[:500],
+        "parse_error": str(result.get("parse_error") or "")[:300],
+        "raw_length": int(result.get("raw_length") or 0),
         "usage": dict(usage) if isinstance(usage, Mapping) else {},
     }
+    raw_excerpt = str(result.get("raw_excerpt") or "")
+    if raw_excerpt and (not out["accepted"] or out["error"] or out["parse_error"]):
+        out["raw_excerpt"] = raw_excerpt[:500]
+    return out
 
 
 def _is_wedged_kernel_timeout(observation: Any) -> bool:
@@ -280,6 +312,28 @@ def _action_wedge_fingerprints(action: Action) -> set[str]:
     return fps
 
 
+def _normalize_tool_arg(value: Any) -> Any:
+    """递归规范化工具参数（去除首尾空白、统一路径分隔符）供探索信用去重。"""
+    if isinstance(value, str):
+        return value.strip().replace("\\", "/")
+    if isinstance(value, Mapping):
+        return {str(k): _normalize_tool_arg(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_tool_arg(v) for v in value]
+    return value
+
+
+def _tool_call_fingerprint(action: Action) -> str:
+    """为工具调用计算 `工具名 + 规范化参数` 指纹，防止重复相同调用刷探索预算。"""
+    import hashlib
+
+    tool = str(getattr(action, "tool", "") or "")
+    args = _normalize_tool_arg(getattr(action, "args", None) or {})
+    raw = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return f"{tool}:args:{digest}"
+
+
 class AgentLoop:
     """Bounded agent loop with tool calling and code repair."""
 
@@ -297,13 +351,15 @@ class AgentLoop:
         recorder: RunRecorder | None = None,
         config: LoopConfig | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
-        auto_extract_requirements: bool = True,
+        auto_extract_requirements: bool | str = "auto",
         use_error_memory: bool = True,
         use_project_log: bool = True,
         catalog_prewarmer: Any = None,
         should_stop: Callable[[], bool] | None = None,
         plan_gate: Any = None,
         provenance_tracker: Any = None,
+        permission_gate: Any = None,
+        hooks: Any = None,
     ):
         self.workspace = Path(workspace)
         self.llm = llm_client
@@ -327,6 +383,11 @@ class AgentLoop:
         #: ``None`` = 只打印计划卡、不等人（子代理与无头调用走这条路）。
         self.plan_gate = plan_gate
         self.provenance_tracker = provenance_tracker or getattr(context, "provenance", None)
+        #: P3-3 执行权限闸门与生命周期 Hooks（未传时从 context 取）。
+        self.permission_gate = (
+            permission_gate if permission_gate is not None else getattr(context, "permission_gate", None)
+        )
+        self.hooks = hooks if hooks is not None else getattr(context, "hooks", None)
         #: ``run()`` 的持久化开关：子代理只留 trace，不写 runs/ 与项目日志。
         self._persist_state = True
         self._hints_seen: list[str] = []
@@ -413,6 +474,8 @@ class AgentLoop:
         self._has_executed_code: bool = False
         #: 已成功执行过的 execute_code 代码指纹集合（区分「新代码探索分析」与「重复空转」）。
         self._seen_exec_fingerprints: set[str] = set()
+        #: 本周期是否已发过「探索预算耗尽、连续 1/N 轮无产物」提前收敛提示。
+        self._budget_exhausted_prompted: bool = False
         #: output/ 磁盘正式产物快照（用于每轮识别「未调 set_result 但新写盘」的产出，DAIR-569 P0）。
         self._disk_output_snapshot: dict[str, tuple[str, int, int]] = snapshot_output_artifacts(
             self.workspace
@@ -473,6 +536,7 @@ class AgentLoop:
         self._kernel_wedged_count = 0
         self._has_executed_code = False
         self._seen_exec_fingerprints = set()
+        self._budget_exhausted_prompted = False
         self._disk_output_snapshot = snapshot_output_artifacts(self.workspace)
         self._decisions_mtime = self._current_decisions_mtime()
         self._deadline = None
@@ -486,7 +550,7 @@ class AgentLoop:
                 self.state.requirements.append(Requirement.from_dict(item))
 
         # Auto-extract requirements when none were provided (doc -> checklist).
-        if not self.state.requirements and self.auto_extract_requirements:
+        if not self.state.requirements and self._should_auto_extract_requirements(goal, doc_paths):
             # 先给可见反馈再调模型：这一步是一次完整的 LLM 往返（数秒到二十几秒），
             # 静默时用户会以为提交没成功而重复输入（实测反馈）。
             self._emit("note", {"text": "正在分析需求…"})
@@ -546,18 +610,35 @@ class AgentLoop:
 
         self._start_catalog_prewarm()  # 计划已确认：现在才预热内核（扫描幂等，不会重跑）
 
+        sys_prompt_text = self._system_prompt()
         self._messages = [
-            {"role": "system", "content": self._system_prompt()},
+            {"role": "system", "content": sys_prompt_text},
             {"role": "user", "content": self._initial_user_message(goal, doc_paths)},
         ]
         # messages 在**计划确认之后**才拼：`e` 改的那一句已并回 state.requirements，
         # system prompt 会照 requirements_digest() 的口径带上去。留一条 trace，
-        # 事后能核实“模型当时看到的到底是哪一版需求”。
+        # 事后能核实“模型当时看到的到底是哪一版需求”，并落盘工具面元数据供 A/B 审计。
+        tool_names = list(self.registry.names()) if hasattr(self.registry, "names") else []
+        try:
+            schema_chars = len(json.dumps(self.registry.schemas(), ensure_ascii=False))
+        except Exception:
+            schema_chars = 0
+        auto_extract_mode = self._auto_extract_mode()
+        harness_surface = {
+            "tool_surface": str(getattr(self.config, "tool_surface", "slim") or "slim"),
+            "tool_count": len(tool_names),
+            "system_prompt_chars": len(sys_prompt_text),
+            "schema_chars": schema_chars,
+            "max_repairs": int(self.config.max_repairs),
+            "auto_extract_mode": auto_extract_mode,
+        }
+        self.state.metadata["harness_surface"] = harness_surface
         self.recorder.record(
             "system_prompt",
             {
-                "chars": len(self._messages[0]["content"]),
+                "chars": len(sys_prompt_text),
                 "requirements": self.state.requirements_digest(),
+                **harness_surface,
             },
         )
         self._deadline = (
@@ -926,7 +1007,8 @@ class AgentLoop:
             for act, obs in zip(actions, observations):
                 if (
                     getattr(act, "kind", "") == "tool"
-                    and getattr(act, "tool", "") in ("execute_code", "run_recipe")
+                    and getattr(act, "tool", "")
+                    in ("execute_code", "run_recipe", "run_primitive", "create_map")
                     and getattr(obs, "ok", False)
                 ):
                     existing_obs = set()
@@ -963,11 +1045,10 @@ class AgentLoop:
             seen_fps = set()
             self._seen_exec_fingerprints = seen_fps
         for act, obs in zip(actions, observations):
-            if (
-                getattr(act, "kind", "") == "tool"
-                and getattr(act, "tool", "") in ("execute_code", "run_recipe")
-                and getattr(obs, "ok", False)
-            ):
+            if getattr(act, "kind", "") != "tool" or not getattr(obs, "ok", False):
+                continue
+            tool_name = str(getattr(act, "tool", "") or "")
+            if tool_name in ("execute_code", "run_recipe", "run_primitive", "create_map"):
                 if self.state is not None and getattr(self.state, "kernel_wedged", False):
                     self.state.kernel_wedged = False
                     payload = {
@@ -977,12 +1058,17 @@ class AgentLoop:
                     if self.recorder is not None:
                         self.recorder.record("kernel_recovered", payload)
                     self._emit("kernel_recovered", payload)
-                if getattr(act, "tool", "") != "execute_code":
+                if tool_name == "execute_code":
+                    code_fps = {fp for fp in _action_wedge_fingerprints(act) if ":code:" in fp}
+                    if code_fps and not (code_fps <= seen_fps):
+                        novel_ok_exec = True
+                        seen_fps.update(code_fps)
                     continue
-                code_fps = {fp for fp in _action_wedge_fingerprints(act) if ":code:" in fp}
-                if code_fps and not (code_fps <= seen_fps):
+            if tool_name in ("run_primitive", "create_map", "view_image"):
+                tool_fp = _tool_call_fingerprint(act)
+                if tool_fp and tool_fp not in seen_fps:
                     novel_ok_exec = True
-                    seen_fps.update(code_fps)
+                    seen_fps.add(tool_fp)
         finish_called = any(a.kind == "tool" and a.tool == "finish" for a in actions)
         self._progress.observe(
             int(self.state.turn or 0),
@@ -996,6 +1082,8 @@ class AgentLoop:
         if self.state.status != "running":
             return False
         summary = self._progress.summary()
+        if self._progress.stalled_rounds == 0:
+            self._budget_exhausted_prompted = False
         if self.recorder is not None:
             self.recorder.record("progress_ledger", summary)
         self._emit("progress_ledger", summary)
@@ -1040,13 +1128,54 @@ class AgentLoop:
             self._emit("stall_circuit_breaker", payload)
             return True
 
+        if (
+            abort_at >= 2
+            and self._progress.stalled_rounds == 1
+            and int(summary.get("exploration_budget_left", 0) or 0) == 0
+            and not getattr(self, "_budget_exhausted_prompted", False)
+        ):
+            self._budget_exhausted_prompted = True
+            self._append_user(
+                f"[系统提示] 本阶段只读探索预算已用尽（连续 1/{abort_at} 轮无正式产物）。"
+                "请立即把已计算的核心结果写入 output/ 正式文件，或更新任务清单/调用 finish 交付；"
+                "再继续纯只读探索将触发熔断终止。"
+            )
+            return False
+
         if not self._progress.needs_stall_prompt():
             return False
         self._progress.mark_stall_prompted()
         used = f"已用 {self.state.turn}/{limit} 轮" if limit > 0 else f"已用 {self.state.turn} 轮"
+        warning_block = ""
+        if abort_at > 0 and self._progress.stalled_rounds == abort_at - 1:
+            existing_outputs: list[str] = []
+            for raw_path in discover_output_artifacts(self.workspace, limit=40):
+                if is_noise_artifact(raw_path, self._progress._ignore):
+                    continue
+                try:
+                    rel = (
+                        Path(raw_path)
+                        .resolve()
+                        .relative_to(self.workspace.resolve())
+                        .as_posix()
+                    )
+                except (OSError, ValueError):
+                    rel = str(raw_path).replace("\\", "/")
+                existing_outputs.append(rel)
+                if len(existing_outputs) >= 8:
+                    break
+            listing = ""
+            if existing_outputs:
+                listing = "\n当前 output/ 已有正式产物：" + "、".join(existing_outputs)
+            warning_block = (
+                f"{listing}\n"
+                "警告：下一轮若仍无新正式产出落盘且未调用 finish，"
+                "系统将直接触发熔断终止（status=stalled）。"
+                "若主要成果已在 output/ 中齐备，请立刻调用 finish 交付！"
+            )
         self._append_user(
             f"[系统提示] 最近 {self._progress.stalled_rounds} 轮没有新增产物、没有新增断言检查，"
-            f"任务清单也没有变化（{used}）。请二选一：\n"
+            f"任务清单也没有变化（{used}）。{warning_block}\n请二选一：\n"
             "1）交付物已齐备 → **立刻**调用 finish 说明成果与关键数值；\n"
             "2）还没做完 → 明确换一种方法重规划（换什么数据/工具/参数），"
             "不要重复同样的调用。"
@@ -1309,6 +1438,52 @@ class AgentLoop:
             )
         self._emit("tool_call", {"tool": action.tool, "args": self._safe_args(action.args)})
 
+        # P3-3：工具执行前依次过 ① PermissionGate 权限分层/路径监狱 ② pre_tool Hook
+        if self.permission_gate is not None:
+            is_ro = bool(self.registry.is_readonly(action.tool)) if self.registry is not None else False
+            allowed, err_type, reason = self.permission_gate.check_tool(
+                action.tool, action.args or {}, is_readonly=is_ro
+            )
+            if not allowed:
+                blocked_obs = Observation(
+                    ok=False,
+                    summary=f"权限拒绝：{reason}",
+                    error={"type": err_type or "PermissionDenied", "message": reason},
+                )
+                if self.recorder is not None:
+                    ev_name = "workspace_jail_blocked" if err_type == "WorkspaceJailViolation" else "permission_denied"
+                    self.recorder.record(ev_name, {"tool": action.tool, "error_type": err_type, "reason": reason})
+                    self.recorder.record(
+                        "tool_result",
+                        {"tool": action.tool, "ok": False, "summary": blocked_obs.summary, "artifacts": []},
+                    )
+                self._emit("tool_result", {"tool": action.tool, "ok": False, "summary": blocked_obs.summary})
+                return blocked_obs, False
+
+        if self.hooks is not None:
+            pre_dec = self.hooks.run(
+                "pre_tool",
+                {"tool": action.tool, "args": dict(action.args or {}), "workspace": str(self.workspace)},
+            )
+            if not pre_dec.allow:
+                blocked_obs = Observation(
+                    ok=False,
+                    summary=f"Hook 阻断（pre_tool）：{pre_dec.reason}",
+                    error={"type": "HookBlocked", "message": pre_dec.reason},
+                    hint=pre_dec.extra_hint,
+                )
+                if self.recorder is not None:
+                    self.recorder.record(
+                        "hook_blocked",
+                        {"event": "pre_tool", "tool": action.tool, "reason": pre_dec.reason},
+                    )
+                    self.recorder.record(
+                        "tool_result",
+                        {"tool": action.tool, "ok": False, "summary": blocked_obs.summary, "artifacts": []},
+                    )
+                self._emit("tool_result", {"tool": action.tool, "ok": False, "summary": blocked_obs.summary})
+                return blocked_obs, False
+
         if action.tool == "finish":
             return self._handle_finish(action)
         if action.tool == "ask_user":
@@ -1391,6 +1566,34 @@ class AgentLoop:
             self._frontload_decision_verify(action, observation)
         # 任务节点图（S4-B）：把本步产物/断言结论落到节点上（只记账）。
         self._track_task_graph(action, observation)
+        if self.hooks is not None:
+            post_dec = self.hooks.run(
+                "post_tool",
+                {
+                    "tool": action.tool,
+                    "args": dict(action.args or {}),
+                    "ok": observation.ok,
+                    "summary": observation.summary,
+                    "artifacts": list(observation.artifacts or []),
+                    "workspace": str(self.workspace),
+                },
+            )
+            if post_dec.extra_hint:
+                observation.hint = (
+                    (observation.hint + "\n" + post_dec.extra_hint)
+                    if observation.hint
+                    else post_dec.extra_hint
+                )
+            if self.recorder is not None and (post_dec.extra_hint or post_dec.reason or post_dec.metadata):
+                self.recorder.record(
+                    "hook_post_tool",
+                    {
+                        "tool": action.tool,
+                        "extra_hint": post_dec.extra_hint,
+                        "reason": post_dec.reason,
+                        "metadata": post_dec.metadata,
+                    },
+                )
         self._emit("tool_result", {"tool": action.tool, "ok": observation.ok, "summary": observation.summary})
         return observation, False
 
@@ -1537,6 +1740,9 @@ class AgentLoop:
         if self.state is None:
             return
         current = set(self.state.artifacts)
+        if not any(bool(getattr(req, "checks", None)) for req in (self.state.requirements or ())):
+            self._last_step_artifacts = current
+            return
         fresh = current - self._last_step_artifacts
         self._last_step_artifacts = current
         # 钩子本来只挂在 execute_code / run_recipe 成功后。再加一条：上一次因「事实还没到」
@@ -2256,6 +2462,32 @@ class AgentLoop:
             verdict["pass"] = True
             verdict["degraded"] = True
             verdict["summary"] = "验收降级通过（同一理由重复拒绝且产物未变）：" + str(verdict.get("summary", ""))
+        if self.hooks is not None:
+            verify_dec = self.hooks.run(
+                "on_verify",
+                {
+                    "verdict": dict(verdict),
+                    "artifacts": list(getattr(self.state, "artifacts", None) or []),
+                    "workspace": str(self.workspace),
+                    "summary": str(observation.summary or ""),
+                },
+            )
+            if not verify_dec.allow:
+                verdict = dict(verdict)
+                verdict["pass"] = False
+                v_reason = verify_dec.reason or "on_verify hook 未通过"
+                problems = list(verdict.get("problems") or [])
+                problems.append(f"HOOK_ON_VERIFY: {v_reason}")
+                verdict["problems"] = problems
+                verdict["summary"] = f"{verdict.get('summary') or ''}；Hook(on_verify) 阻断：{v_reason}".lstrip("；")
+                if verify_dec.extra_hint:
+                    old_hint = str(verdict.get("repair_hint") or "")
+                    verdict["repair_hint"] = f"{old_hint}\n{verify_dec.extra_hint}".strip()
+                if self.recorder is not None:
+                    self.recorder.record(
+                        "hook_blocked",
+                        {"event": "on_verify", "reason": v_reason},
+                    )
         self.recorder.record("verification", verdict)
         self._emit("verification", verdict)
 
@@ -2302,6 +2534,18 @@ class AgentLoop:
         if verdict.get("pass"):
             self.state.status = "completed"
             self._build_deliverables(verdict)
+            if self.hooks is not None:
+                self.hooks.run(
+                    "on_finish",
+                    {
+                        "verdict": dict(verdict),
+                        "artifacts": list(getattr(self.state, "artifacts", None) or []),
+                        "workspace": str(self.workspace),
+                        "summary": str(observation.summary or ""),
+                    },
+                )
+                if self.recorder is not None:
+                    self.recorder.record("hook_on_finish", {"ok": True})
             if verdict.get("degraded"):
                 prefix = "验收降级通过"
             elif sem_unavail:
@@ -2475,6 +2719,25 @@ class AgentLoop:
                 pass
         return tuple(sorted(paths))
 
+    def _auto_extract_mode(self) -> str:
+        mode = self.auto_extract_requirements
+        if isinstance(mode, bool):
+            return "always" if mode else "off"
+        text = str(mode or "").strip().lower()
+        if text == "auto":
+            return "auto"
+        return "always" if bool(mode) else "off"
+
+    def _should_auto_extract_requirements(self, goal: str, doc_paths: list[str] | None) -> bool:
+        mode = self.auto_extract_requirements
+        if isinstance(mode, bool):
+            return mode
+        text = str(mode or "").strip().lower()
+        if text == "auto":
+            threshold = max(0, int(getattr(self.config, "auto_extract_min_goal_chars", 1200)))
+            return bool(doc_paths) or len(str(goal or "").strip()) >= threshold
+        return bool(mode)
+
     def _extract_requirements(self, goal: str, doc_paths: list[str] | None) -> list[Requirement]:
         """Best-effort requirement extraction from the goal and documents.
 
@@ -2564,7 +2827,9 @@ class AgentLoop:
         return plans
 
     def _recipe_plan_section(self) -> str:
-        """系统提示里的「推荐配方链」段：没有候选就整段不出现。"""
+        """系统提示里的「推荐配方链」段：默认关闭（prompt_include_recipe_plan=False），开启且有候选时才出现。"""
+        if not getattr(self.config, "prompt_include_recipe_plan", False):
+            return ""
         try:
             from ..ui.plan_card import recipe_lines
 
@@ -2667,6 +2932,8 @@ class AgentLoop:
                     "description": description[:200],
                 },
             )
+            if not getattr(self.config, "recipe_miss_hint", False):
+                return
             scores = {str(item.get("recipe_id")): item.get("score") for item in plans}
             # 一步最多提示一条，且只提示分数最高的那条；它已经提示过就不再叨叨
             # （同一 recipe 重复 miss 时再贴第二条候选，等于把 hint 变成操作目录）。
@@ -2732,7 +2999,7 @@ class AgentLoop:
         """把用户的一句话改动并回需求清单（重抽一次；失败就当成一条新需求）。"""
         amended = f"{goal}\n\n## 用户修正（以此为准）\n{revision}"
         revised: list[Requirement] = []
-        if self.auto_extract_requirements:
+        if self._should_auto_extract_requirements(amended, doc_paths):
             revised = self._extract_requirements(amended, doc_paths)
         if not revised:
             revised = list(self.state.requirements)
@@ -2903,8 +3170,56 @@ class AgentLoop:
             logger.warning("error memory failed: %s", exc)
         return observation
 
+    def _task_contract_hint(self) -> str:
+        """按需注入任务特定契约细则（如 decisions.json/ops），避免污染常规任务。"""
+        goal = str(getattr(self.state, "goal", "") or "") if self.state is not None else ""
+        req_digest = self.state.requirements_digest() if self.state is not None else ""
+        haystack = f"{goal}\n{req_digest}".lower()
+        has_decisions = (
+            "decisions.json" in haystack
+            or (self.workspace / "output" / "decisions.json").is_file()
+        )
+        if not has_decisions:
+            return ""
+        return (
+            "## 决策与溯源契约（按需）\n"
+            "- 写完 `output/decisions.json` 后系统会自动执行前置决策与守恒校验；"
+            "若当轮提示未通过请立即修正。\n"
+            "- `ops` 是数组：保留已有条目原样，只把新步骤 append 到末尾"
+            "（元素用字符串或 `{op, detail}` 对象），禁止整段重写。\n\n"
+        )
+
+    def _has_tool(self, name: str) -> bool:
+        try:
+            return self.registry is not None and self.registry.get(name) is not None
+        except Exception:
+            return False
+
     def _system_prompt(self) -> str:
         output_dir = self.workspace / "output"
+        req_digest = self.state.requirements_digest() if self.state is not None else ""
+        recipe_count = len(self.recipes.all()) if self.recipes is not None else 0
+        if getattr(self.config, "prompt_include_recipe_catalog", False):
+            recipe_section = (
+                f"## 操作目录（可用配方，共 {recipe_count} 个；"
+                "按需选用配方或高阶原语，常规操作直接用 execute_code）\n"
+                f"{self._recipe_catalog()}"
+            )
+        else:
+            recipe_section = (
+                f"## 操作目录（可用配方，共 {recipe_count} 个）\n"
+                "常规分析直接用 `execute_code`；需要标准流程时先调 `list_recipes(query)` 按关键词检索，再按需 `run_recipe`。"
+            )
+        ask_clause = (
+            "能从数据目录/文档推断的信息不要问用户；只在关键信息确实缺失时用 ask_user。"
+            if self._has_tool("ask_user")
+            else "能从数据目录/文档推断的信息自行核实并直接执行，不中断等待。"
+        )
+        map_check_clause = (
+            "check_map_project 看 .aprx 里的渲染器与版面要素；"
+            if self._has_tool("check_map_project")
+            else ""
+        )
         return (
             (self.config.role_preamble + "\n" if self.config.role_preamble else "")
             + "你是一个资深 GIS 智能体，目标是把用户的自然语言需求转化为可复现的 GIS 方法论并完成实际操作。\n\n"
@@ -2918,59 +3233,53 @@ class AgentLoop:
             f"0. **输出位置（硬性）**：所有产出（.gdb/.shp/.tif/地图/表）必须写入 {output_dir} 下，"
             "例如 CreateFileGDB 的第一参数用输出目录，不要直接写到工作区根目录。\n"
             "1. **数据先行**：写任何代码前先用 catalog_query 确认真实字段名、几何类型、坐标系；禁止臆造字段名。\n"
-            "2. **可见计划**：开始任务先用 update_tasklist 建立 3-8 条任务清单，之后每完成一步更新状态。\n"
-            "   **动手前先判断这步属于哪类操作**：投影/坐标系、缓冲、叠加、分区统计、"
-            "栅格重采样、空间统计、属性连接、拓扑修复。\n"
-            "   → 查下文「操作目录」里该类目有没有配方。\n"
-            "   → 有则优先 run_recipe（更稳、自带校验）；但配方不是硬性前置，不适用就直接写代码。\n"
-            "   → 常规矢量/栅格/表格计算直接用 execute_code（优先 geopandas/pyogrio/shapely/rasterio/pyproj）；\n"
-            "     仅复杂专业流程与出版级制图（create_map）按需调用高阶专家原语/配方。\n"
-            "3. **代码即行动**：具体 GIS 操作通过 execute_code 完成。代码失败时系统会自动修复；你应关注错误是否属于需求理解偏差。\n"
+            "2. **可见计划与工具选择**：超过 3 步的复杂任务建议使用 `update_tasklist` 呈现进度，简单任务无需先建清单。\n"
+            "   - 常规矢量/栅格/表格计算直接用 execute_code（优先 geopandas/pyogrio/shapely/rasterio/pyproj）；\n"
+            "   - 仅复杂专业流程与出版级制图（create_map）按需调用高阶专家原语/配方；"
+            "有现成配方时可优先 run_recipe（更稳、自带校验），但配方不是硬性前置，不适用就直接写代码。\n"
+            "3. **代码即行动**：具体 GIS 操作通过 execute_code 完成。代码失败时根据真实 traceback 修正思路。\n"
             "4. **投影正确**：距离/面积/密度分析必须先投影到合适的投影坐标系（全国用 Albers，局部用高斯-克吕格/UTM）；仅展示可用 Web Mercator。\n"
-            "5. **制图完整**：专题图必须包含图名、图例、比例尺、指北针，并确保地图框已绑定数据图层。"
-            "出图优先用 `create_map`（一次性传图层 + 意图，自动做版面与体检并回写可编辑 .aprx）；"
-            "多张图要共用一套图例时，每张都传**同一个** explicit_bounds。\n"
-            "6. **自检交付**：写完 `output/decisions.json` 后系统会自动执行前置决策与守恒校验；"
-            "若当轮提示未通过请立即修正，确认产出满足需求后再调用 verify_outputs（最多 1 次，勿在尾部反复调用）与 finish。"
-            "`ops` 是数组：保留已有条目原样，只把新步骤 append 到末尾（元素用字符串或 `{op, detail}` 对象），禁止整段重写。\n"
-            "7. **少问多做**：能从数据目录/文档推断的信息不要问用户；只在关键信息确实缺失时用 ask_user。\n"
+            "5. **按需制图与制图完整**：仅当用户明确要求出图/专题图/可视化地图时才调用 `create_map`（纯数值、表格或图层/栅格处理任务交付规定产物后直接验收 `finish`，勿额外画图）。"
+            "出图必须包含图名、图例、比例尺、指北针并绑定数据图层，优先用 `create_map`；多张图共用图例时每张都传**同一个** explicit_bounds。\n"
+            "6. **自检交付**：确认产出满足需求后再调用 verify_outputs（最多 1 次，勿在尾部反复调用）与 finish。\n"
+            f"7. **少问多做**：{ask_clause}\n"
             "8. **中文输出**：与用户交流、任务清单、方法论说明全部用中文。\n\n"
             + self._delegate_hint()
             + self._review_hint()
             + "## 关于工具边界（省时间用）\n"
-            "- 每个工具的 description 就是它的全部参数说明。**不要去读 gis_cli 的源码**来猜开关——"
-            "实测有任务为此白跑了 200+ 次调用。工具里没写的参数，就是没有。\n"
-            "- 需要“看效果再调”时：catalog_query 看数据字段/坐标系；view_image 看自己出的图；"
-            "check_map_project 看 .aprx 里的渲染器与版面要素；这些都比读源码直接。\n"
-            "- 制图相关的一律走 `create_map` / `graduated_colors_map` / `category_map` 这类入口，"
-            "不要在 execute_code 里自己拼 arcpy.mp 代码（易错且不会自动体检）。\n\n"
+            "- 每个工具的 description 就是它的全部参数说明，**不要去读 gis_cli 的源码**猜开关。\n"
+            f"- 查数据用 catalog_query；看图用 view_image；{map_check_clause}"
+            "出图走 `create_map`，不要在 execute_code 里手拼 arcpy.mp 布局代码。\n\n"
             "## 方法论纪律（常驻，违反会导致返工）\n"
-            "- **先看后算**：任何计算前先确认真实字段名/几何类型/坐标系/要素数；名字一律从 catalog_query 或"
-            "`arcpy.ListFields` 拿，禁止凭常识猜（中文名会被 DBF 截断）。\n"
-            "- **坐标系最贵**：距离/面积/密度/缓冲必须先投影到投影坐标系并使用同一坐标系；写代码前打印"
-            "`Describe(路径).spatialReference.factoryCode` 核对，错一次全盘重做。\n"
-            "- **缺失值不编造**：空值/null/NoData 必须如实报告或按方法说明处理（补 0 要写清楚），"
-            "不得静默当成 0、也不得直接丟弃；空值数量写进结论。\n"
-            "- **单位与量纲**：面积 m²/km²、人口 人/万人、比例 0-1/0-100 要统一并写明；换算系数写进说明。\n"
-            "- **数字要守恒**：交付前用独立途径核对总量（如分摊前后合计、分区合计 vs 全体合计），"
-            "差异超 1% 必须查清或如实说明。\n"
-            "- **方法可复现**：结论里写清公式与口径（数据源、筛选条件、统计范围），让第三者能重跑。\n"
-            "- **按规范命名**：分类编码的类别名一律用任务给定的代码表（如土地覆盖 1=水域 2=林地 5=耕地 7=建筑区 8=裸地 11=牧场），"
-            "报告与图例都不能只给编码或自创名称。\n"
-            "- **输出防锁（write-once）**：`output/` 下正式交付产物默认 write-once，禁止运行中用 `os.remove` 删写同名 shapefile（易触发 ArcPy 锁死）；"
-            "确需覆盖已有产物时必须在 `execute_code` 中显式传 `overwrite=true`（系统会先释放句柄）。"
-            "下划线开头的临时件/过程目录（如 `output/_work/`）留待 run 收尾自动清理即可，无需中途删除。\n"
-            "- **坑要记下**：踩到的工具/API/数据坑写进 finish 说明，系统会记入项目日志供后续任务使用。\n\n"
-            f"## 数据目录摘要\n{self._catalog_digest()}\n\n"
+            "- **先看后算**：任何计算前先确认真实字段名/几何类型/坐标系/要素数；禁止凭常识猜字段名（中文名会被 DBF 截断）。\n"
+            "- **坐标系最贵**：距离/面积/密度/缓冲必须先投影到同一投影坐标系；动手前核对源 CRS，错一次全盘重做。\n"
+            "- **缺失值不编造**：空值/null/NoData 必须如实报告或按方法说明处理，不得静默当 0 或直接丢弃；空值数量写进结论。\n"
+            "- **单位与量纲**：面积 m²/km²、人口 人/万人、比例 0-1/0-100 要统一并写明换算系数。\n"
+            "- **数字要守恒**：交付前用独立途径核对总量（如分摊前后合计、分区合计 vs 全体合计），差异超 1% 必须查清或说明。\n"
+            "- **方法可复现**：结论里写清公式、数据源、筛选条件与统计范围。\n"
+            "- **按规范命名**：分类编码的类别名一律用任务给定的代码表，报告与图例都不能只给编码或自创名称。\n"
+            "- **输出防锁（write-once）**：`output/` 下正式交付产物默认 write-once，禁止运行中用 `os.remove` 删写同名 shapefile；"
+            "确需覆盖时在 `execute_code` 显式传 `overwrite=true`。下划线开头的临时目录（如 `output/_work/`）留待收尾自动清理。\n"
+            "- **坑要记下**：踩到的工具/API/数据坑写进 finish 说明，系统会记入项目日志。\n\n"
+            + self._task_contract_hint()
+            + f"## 数据目录摘要\n{self._catalog_digest()}\n\n"
             + self._forensics_alerts_section()
             + self._primitives_hint_section()
-            + f"## 需求清单\n{self.state.requirements_digest() or '（由你从用户需求中提炼，并用 update_tasklist 呈现）'}\n\n"
+            + f"## 需求清单\n{req_digest or '（由你从用户需求中提炼，复杂任务可用 update_tasklist 呈现）'}\n\n"
             + self._recipe_plan_section()
-            + f"## 操作目录（可用配方，共 {len(self.recipes.all()) if self.recipes is not None else 0} 个；"
-            "按需选用配方或高阶原语，常规操作直接用 execute_code）\n"
-            f"{self._recipe_catalog()}"
+            + recipe_section
             + self._skills_section()
+            + self._project_instructions_section()
         )
+
+    def _project_instructions_section(self) -> str:
+        """注入 ``<workspace>/AGENTS.md``（仅读工作区自身，绝不向上遍历父目录；缺失返回空串）。"""
+        from .security import load_workspace_instructions
+
+        text, _path = load_workspace_instructions(self.workspace)
+        if not text:
+            return ""
+        return f"\n\n## 项目指令（workspace/AGENTS.md）\n{text}"
 
     def _delegate_hint(self) -> str:
         """有 delegate 工具时，明说什么时候该拆（否则模型一律自己干）。
@@ -3019,12 +3328,15 @@ class AgentLoop:
         try:
             from ..skills.catalog import discover_skills, skills_prompt_section
 
-            found = discover_skills(self.workspace)
+            cfg = getattr(self, "config", None)
+            include_global = bool(getattr(cfg, "skills_include_global", False))
+            found = discover_skills(self.workspace, include_global=include_global)
             if not found:
                 return ""
             logger.info("已发现 %s 个技能", len(found))
-            limit = int(getattr(getattr(self, "config", None), "skills_max", 40) or 40)
-            return "\n\n" + skills_prompt_section(found, max_skills=max(1, limit))
+            limit = int(getattr(cfg, "skills_max", 8) or 8)
+            is_slim = str(getattr(cfg, "tool_surface", "slim") or "slim").lower() != "full"
+            return "\n\n" + skills_prompt_section(found, max_skills=max(1, limit), compact=is_slim)
         except Exception as exc:  # pragma: no cover - 技能扫描失败不影响主流程
             logger.warning("技能发现失败: %s", exc)
             return ""
@@ -3047,7 +3359,7 @@ class AgentLoop:
         if doc_paths:
             text += "\n相关文档（可先用 read_document 读取）：\n"
             text += "\n".join(f"- {p}" for p in doc_paths)
-        text += "\n请开始：先建立任务清单，再逐步执行。"
+        text += "\n请开始执行。"
         return text
 
     def _recipe_catalog(self) -> str:
@@ -3773,6 +4085,16 @@ class AgentLoop:
         except Exception:
             pass
 
+        tracker = ProvenanceTracker(path_ws)
+        parent_verifier = self.verifier or getattr(self.context, "verifier", None)
+        child_verifier: Any = None
+        if parent_verifier is not None and hasattr(parent_verifier, "for_workspace"):
+            child_verifier = parent_verifier.for_workspace(
+                path_ws,
+                code_runner=self.code_runner,
+                provenance_tracker=tracker,
+            )
+
         if isinstance(self.context, EngineContext):
             child_context = replace(self.context)
             child_context.workspace = path_ws
@@ -3780,10 +4102,11 @@ class AgentLoop:
             child_context.recorder = None
             child_context.code_runner = self.code_runner
             child_context.catalog = self.catalog
+            child_context.verifier = child_verifier
             child_context.recipes = self.recipes
             child_context.llm = self.llm
             child_context.gis_agent_frozen = False
-            child_context.output_dir = out_root
+            child_context.output_dir = real_output
             child_context.backup_dir = path_ws / ".gis_agent" / "backups"
             try:
                 child_context.extra = dict(child_context.extra or {})
@@ -3791,7 +4114,6 @@ class AgentLoop:
                 pass
         else:
             child_context = self.context
-        tracker = ProvenanceTracker(path_ws)
         child_context.provenance = tracker
 
         requirements: list[Any] = []
@@ -3808,7 +4130,7 @@ class AgentLoop:
             context=child_context,
             code_runner=self.code_runner,
             catalog=self.catalog,
-            verifier=None,
+            verifier=child_verifier,
             recipes=self.recipes,
             recorder=None,
             config=child_config,
@@ -3878,12 +4200,13 @@ class AgentLoop:
             if math.isfinite(number):
                 metrics[str(key)] = number
 
-        decision_path = out_root / "decisions.json"
-        if decision_path.is_file():
+        def _collect_json_metrics(json_path: Path) -> None:
+            if not json_path.is_file():
+                return
             try:
-                data = json.loads(decision_path.read_text(encoding="utf-8-sig"))
+                data = json.loads(json_path.read_text(encoding="utf-8-sig"))
             except Exception:
-                data = None
+                return
 
             def _walk(node: Mapping[str, Any], prefix: str = "") -> None:
                 for key, value in node.items():
@@ -3898,6 +4221,16 @@ class AgentLoop:
 
             if isinstance(data, Mapping):
                 _walk(data)
+
+        _collect_json_metrics(out_root / "decisions.json")
+        if not metrics:
+            # 无 decisions.json 时，读取顶层 summary.json / *_summary.json 的确定性数值字段供跨路径共识比较
+            for cand in sorted(out_root.glob("*.json")):
+                low = cand.name.lower()
+                if low.startswith("_") or low == "decisions.json":
+                    continue
+                if low == "summary.json" or low.endswith("_summary.json"):
+                    _collect_json_metrics(cand)
 
         try:
             from .cheap_facts import read_shapefile_summary
@@ -3931,7 +4264,13 @@ class AgentLoop:
 
     @staticmethod
     def _merge_move_ttc_path(src: Path, dst: Path) -> None:
-        if src.is_dir() and not src.is_symlink() and dst.is_dir() and not dst.is_symlink():
+        if src.is_dir() and not src.is_symlink():
+            if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+                try:
+                    dst.unlink()
+                except OSError:
+                    pass
+            dst.mkdir(parents=True, exist_ok=True)
             for child in list(src.iterdir()):
                 AgentLoop._merge_move_ttc_path(child, dst / child.name)
             try:
@@ -3946,7 +4285,17 @@ class AgentLoop:
                 dst.unlink()
         except OSError:
             pass
-        shutil.move(str(src), str(dst))
+        try:
+            shutil.move(str(src), str(dst))
+        except (PermissionError, OSError):
+            if not src.is_file():
+                raise
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(src), str(dst))
+            try:
+                src.unlink()
+            except OSError:
+                pass
 
     def _publish_ttc_selection(
         self, spec: Any, child_state: Any, *, path_ws: Path | None = None
@@ -3971,12 +4320,15 @@ class AgentLoop:
                         rel_files.append(path.relative_to(source).as_posix())
                     except ValueError:
                         pass
+            gc.collect()
             for entry in list(source.iterdir()):
                 self._merge_move_ttc_path(entry, formal / entry.name)
         # 被选路径已被发布：移除其正式隔离根链接/空目录（非选路径的 output/path_{i}/ 保留留证）。
         if out_root.resolve() != formal.resolve():
             try:
-                if self._is_ttc_dir_link(out_root):
+                if out_root.is_symlink():
+                    out_root.unlink()
+                elif self._is_ttc_dir_link(out_root):
                     os.rmdir(str(out_root))
                 elif out_root.is_dir():
                     out_root.rmdir()
@@ -4003,6 +4355,13 @@ class AgentLoop:
             self.state.verification = dict(getattr(child_state, "verification", None) or {})
             self.state.status = str(getattr(child_state, "status", "") or "failed")
             self.state.error = str(getattr(child_state, "error", "") or "")
+            child_meta = getattr(child_state, "metadata", None)
+            if isinstance(child_meta, Mapping):
+                for key in ("refutation", "hetero_critic"):
+                    if key in child_meta:
+                        self.state.metadata[key] = child_meta[key]
+                        if self.recorder is not None:
+                            self.recorder.record(key, child_meta[key])
         else:
             self.state.status = "completed"
         turns = 0
@@ -4098,6 +4457,7 @@ class AgentLoop:
             template = str(task.get("template") or "")
             params = dict(task.get("params") or {})
             target = str(task.get("target") or "")
+            advisory_only = bool(task.get("advisory_only", False))
             if runner is not None and hasattr(runner, "refute"):
                 try:
                     raw = runner.refute(template, params, timeout=60.0)
@@ -4114,6 +4474,17 @@ class AgentLoop:
                 item["verdict"] = None
             item["template"] = str(item.get("template") or template)
             item["target"] = target
+            target_norm = target.replace("\\", "/")
+            item["target_scope"] = (
+                "input"
+                if (advisory_only or target_norm.startswith("input/"))
+                else ("output" if target_norm.startswith("output/") else "workspace")
+            )
+            if task.get("reason"):
+                item["task_reason"] = str(task.get("reason"))[:200]
+            item["advisory_only"] = advisory_only
+            if advisory_only:
+                item["blocking"] = False
             item["status"] = (
                 "refuted"
                 if item["verdict"] is True
@@ -4121,12 +4492,24 @@ class AgentLoop:
             )
             results.append(item)
 
-        refuted = [item for item in results if item.get("verdict") is True]
-        inconclusive = [item for item in results if item.get("verdict") is None]
+        blocking_refuted = [
+            item for item in results
+            if item.get("verdict") is True and not item.get("advisory_only")
+        ]
+        advisory_refuted = [
+            item for item in results
+            if item.get("verdict") is True and item.get("advisory_only")
+        ]
+        blocking_inconclusive = [
+            item for item in results
+            if item.get("verdict") is None and not item.get("advisory_only")
+        ]
         payload = {
             "enabled": True, "tasks": len(tasks), "results": results,
-            "refuted": len(refuted), "inconclusive": len(inconclusive),
-            "ok": not refuted and not inconclusive,
+            "refuted": len(blocking_refuted),
+            "advisory_refuted": len(advisory_refuted),
+            "inconclusive": len(blocking_inconclusive),
+            "ok": not blocking_refuted and not blocking_inconclusive,
         }
         out["refutation"] = payload
         if self.state is not None:
@@ -4135,7 +4518,18 @@ class AgentLoop:
             self.recorder.record("refutation", payload)
         self._emit("refutation", payload)
 
-        for item in refuted:
+        if advisory_refuted:
+            adv = list(out.get("advisory") or [])
+            for item in advisory_refuted:
+                msg = (
+                    f"REFUTATION_ADVISORY: 只读输入 {item.get('target') or 'input'} "
+                    f"命中 {item.get('template')}（不阻断交付，请确认产出口径已去重）"
+                )
+                if msg not in adv:
+                    adv.append(msg)
+            out["advisory"] = adv
+
+        for item in blocking_refuted:
             evidence = item.get("evidence")
             reason = ""
             if isinstance(evidence, Mapping):
@@ -4153,8 +4547,8 @@ class AgentLoop:
                 detail=detail,
                 hint=f"按反证证据修正 {item.get('target') or '工作区'} 的口径/做法后重新 finish。",
             )
-        if not refuted:
-            for item in inconclusive:
+        if not blocking_refuted:
+            for item in blocking_inconclusive:
                 evidence = item.get("evidence")
                 reason = ""
                 if isinstance(evidence, Mapping):
@@ -4180,10 +4574,19 @@ class AgentLoop:
         llm = getattr(self, "llm", None)
         solver_model = str(getattr(getattr(llm, "config", None), "model", "") or "")
         critic_model = "glm-5.2"
+        llm_max_tokens = int(getattr(getattr(llm, "config", None), "max_tokens", 0) or 0)
+        remaining = self._ttc_remaining_deadline_s()
+        critic_budget = (
+            min(240.0, max(60.0, float(remaining)))
+            if remaining is not None
+            else 240.0
+        )
         critic = HeteroCritic(
             llm_client=llm,
             solver_model=solver_model,
             critic_model=critic_model,
+            max_tokens=max(24000, llm_max_tokens),
+            budget_seconds=critic_budget,
         )
         refutation_payload = (
             out.get("refutation") if isinstance(out.get("refutation"), Mapping) else {}
@@ -4299,7 +4702,7 @@ class AgentLoop:
             return ""
 
         lines = [
-            "## GIS 专家原语（按需选用；常规操作直接用 execute_code）",
+            "## GIS 专家原语（水文/3D路网/Moran·Gi*/栅格守恒/GCJ02/NC·GDB·DXF优先run_primitive，常规execute_code）",
             sheet,
         ]
 

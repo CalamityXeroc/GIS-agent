@@ -210,7 +210,7 @@ def discover_skills(
     workspace: str | Path,
     *,
     extra_roots: list[tuple[Path, str]] | None = None,
-    include_global: bool = True,
+    include_global: bool = False,
     limit: int = 200,
 ) -> list[SkillInfo]:
     """扫描所有技能目录，返回去重后的技能列表（重名保留先找到的）。
@@ -297,7 +297,13 @@ def read_skill_text(info: SkillInfo, *, max_chars: int = 60_000) -> str:
     return text
 
 
-def skills_prompt_section(skills: list[SkillInfo], *, max_skills: int = 40) -> str:
+def skills_prompt_section(
+    skills: list[SkillInfo],
+    *,
+    max_skills: int = 8,
+    max_desc_chars: int = 0,
+    compact: bool = False,
+) -> str:
     """生成 system prompt 里的技能段（只放名字 + 描述，省 context）。
 
     技能可能有上百个（扫了 ``~/.agents/skills`` / ``~/.claude/skills``）；
@@ -305,6 +311,8 @@ def skills_prompt_section(skills: list[SkillInfo], *, max_skills: int = 40) -> s
 
     - 先排**优先类**（文档/办公/GIS 相关，即“写 word、看 pdf”这类真实需求）；
     - 剩下的按名字排在后面，总共最多 ``max_skills`` 条；
+    - ``compact=True``（slim 工具面默认）：单行截断描述且省去绝对目录路径，
+      避免仓库 ``workspace/skills`` 中冗长的英文文档技能撑大 system prompt；
     - 取不完的只报数量——反正 ``/skills`` 能看全，而模型需要时也知道
       还有别的（并可用 ``run_skill`` 试探）。
     """
@@ -313,6 +321,18 @@ def skills_prompt_section(skills: list[SkillInfo], *, max_skills: int = 40) -> s
     ordered = _prioritized(skills)
     shown = ordered[:max_skills]
     hidden = len(ordered) - len(shown)
+
+    if compact:
+        cap = max_desc_chars if max_desc_chars > 0 else 56
+        lines = ["## 可用技能（按需调 run_skill(name) 读全文）"]
+        for item in shown:
+            description = " ".join(item.description.split())
+            if len(description) > cap:
+                description = description[:cap].rstrip() + "…"
+            lines.append(f"- **{item.name}**：{description}")
+        if hidden > 0:
+            lines.append(f"（另有 {hidden} 个技能，/skills 查看全部）")
+        return "\n".join(lines)
 
     lines = [
         "## 可用技能（SKILL.md）",
@@ -323,6 +343,8 @@ def skills_prompt_section(skills: list[SkillInfo], *, max_skills: int = 40) -> s
     ]
     for item in shown:
         description = " ".join(item.description.split())
+        if max_desc_chars > 0 and len(description) > max_desc_chars:
+            description = description[:max_desc_chars].rstrip() + "…"
         lines.append(f"- **{item.name}**：{description}")
         lines.append(f"  （目录：{item.root}）")
     if hidden > 0:
@@ -334,9 +356,9 @@ def skills_prompt_section(skills: list[SkillInfo], *, max_skills: int = 40) -> s
 
 #: 优先展示的技能关键词（命中越多越靠前）——真实高频需求所在
 _PRIORITY_HINTS = (
-    "docx", "word", "pdf", "pptx", "xlsx", "excel", "office", "md-to-office",
-    "doc-coauthoring", "gis", "geospatial", "map", "chart", "cartograph",
-    "report", "paper", "notes", "skill", "pdf", "document",
+    "create-map", "create_map", "docx", "word", "pdf", "pptx", "xlsx", "excel",
+    "office", "md-to-office", "doc-coauthoring", "gis", "geospatial", "map",
+    "chart", "cartograph", "report", "paper", "notes", "skill", "document",
 )
 
 

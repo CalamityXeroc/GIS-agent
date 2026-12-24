@@ -393,6 +393,40 @@ class Verifier:
         #: 空间物理与守恒硬门禁缓存：``(产物签名, 血缘事件数) -> audit_dict``。
         self._invariant_cache: dict[tuple, dict[str, Any]] = {}
 
+    def for_workspace(
+        self,
+        workspace: str | Path,
+        *,
+        code_runner: Any = None,
+        provenance_tracker: Any = None,
+    ) -> "Verifier":
+        """构造绑定到隔离工作区（如 TTC 子路径 ``.ttc/path_i``）的独立 Verifier。
+
+        保留父 Verifier 的验收策略开关，但清空全部缓存与预算计时器，并使
+        ``workspace`` / ``provenance_tracker`` 与隔离工作区严格同源。
+        """
+        return Verifier(
+            workspace=workspace,
+            code_runner=self.code_runner if code_runner is None else code_runner,
+            llm_client=self.llm_client,
+            min_image_bytes=self.min_image_bytes,
+            hygiene_mode=self.hygiene_mode,
+            vision_mode=self.vision_mode,
+            hygiene_max_duplicate_families=self.hygiene_max_duplicate_families,
+            hygiene_ratio_limit=self.hygiene_ratio_limit,
+            hygiene_forbid_suffixes=(
+                list(self.hygiene_forbid_suffixes)
+                if self.hygiene_forbid_suffixes
+                else None
+            ),
+            verify_budget_seconds=self.verify_budget_seconds,
+            invariant_gate_enabled=self.invariant_gate_enabled,
+            provenance_tracker=provenance_tracker,
+            provenance_autofill_missing=self.provenance_autofill_missing,
+            carto_gate_mode=self.carto_gate_mode,
+            carto_critic_enabled=self.carto_critic_enabled,
+        )
+
     # --------------------------------------------------------------- budget
     def _current_verify_elapsed(self) -> float:
         """本次 run 迄今累计验收耗时（含当前正在进行的 verify 调用）。"""

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { AreaChart, BarChart3, LayoutDashboard, TriangleAlert } from 'lucide-react'
+import { AreaChart, BarChart3, Bug, LayoutDashboard, TriangleAlert } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
 
 import { PageHeader } from '@/components/layout/page-header'
@@ -11,7 +11,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { StatCell, StatRow } from '@/components/ui/stat-card'
 import { TitledCard } from '@/components/ui/titled-card'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
-import { getMetrics } from '@/lib/api'
+import { getDiagnostics, getMetrics } from '@/lib/api'
 import { formatDuration, formatTokens } from '@/lib/run-events'
 
 // VChart 全量包约 2MB（gzip 530KB）：只在总览页按需拉，别把首屏和运行历史拖慢。
@@ -51,7 +51,13 @@ export function OverviewPage() {
     queryFn: () => getMetrics(days),
     refetchInterval: 15000,
   })
+  const diagnosticsQuery = useQuery({
+    queryKey: ['diagnostics', days],
+    queryFn: () => getDiagnostics(days),
+    refetchInterval: 15000,
+  })
   const data = metricsQuery.data
+  const diagnostics = diagnosticsQuery.data
 
   return (
     <>
@@ -196,6 +202,108 @@ export function OverviewPage() {
               )}
             </TitledCard>
           </div>
+
+          <TitledCard
+            title="失败类型与错误记忆覆盖诊断"
+            icon={Bug}
+            iconTone={diagnostics && diagnostics.total_failures > 0 ? 'warning' : 'primary'}
+            meta={
+              diagnostics ? (
+                <span className="tabular-nums">
+                  {diagnostics.total_failures} 次失败 · {diagnostics.run_count} run
+                  {diagnostics.bad_lines > 0 ? ` · 忽略坏行 ${diagnostics.bad_lines}` : ''}
+                </span>
+              ) : undefined
+            }
+            bodyClassName="p-0"
+          >
+            {diagnosticsQuery.isLoading ? (
+              <div className="space-y-2 p-4">
+                <Skeleton className="h-6 w-full" />
+                <Skeleton className="h-6 w-full" />
+              </div>
+            ) : diagnosticsQuery.isError ? (
+              <p className="px-4 py-6 text-center text-xs text-muted-foreground">
+                诊断数据加载失败：{(diagnosticsQuery.error as Error)?.message ?? '未知错误'}
+              </p>
+            ) : !diagnostics || diagnostics.top_errors.length === 0 ? (
+              <p className="px-4 py-6 text-center text-xs text-muted-foreground">
+                窗口内没有工具失败记录。
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-border bg-muted/40 text-[11px] text-muted-foreground">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">错误类型</th>
+                      <th className="px-4 py-2.5 text-right font-medium">发生次数</th>
+                      <th className="min-w-[180px] px-4 py-2.5 font-medium">error_memory 覆盖率</th>
+                      <th className="px-4 py-2.5 font-medium">典型任务</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {diagnostics.top_errors.map((err) => {
+                      const pct = Math.round(err.coverage_ratio * 100)
+                      return (
+                        <tr key={err.type} className="hover:bg-muted/20">
+                          <td className="px-4 py-2.5 align-top">
+                            <div className="font-medium text-foreground">{err.label || err.type}</div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
+                              <span className="font-mono">{err.type}</span>
+                              {err.tools.slice(0, 3).map((tool) => (
+                                <span
+                                  key={tool}
+                                  className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]"
+                                >
+                                  {tool}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-right align-top font-medium text-foreground tabular-nums">
+                            {err.count}
+                          </td>
+                          <td className="px-4 py-2.5 align-top">
+                            <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                              <span
+                                className={
+                                  pct >= 80
+                                    ? 'text-success'
+                                    : pct > 0
+                                      ? 'text-warning'
+                                      : 'text-destructive'
+                                }
+                              >
+                                {pct}%
+                              </span>
+                              <span className="text-muted-foreground">
+                                {err.covered_count}/{err.count}
+                              </span>
+                            </div>
+                            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
+                              <div
+                                className="h-full rounded-full bg-primary transition-all"
+                                style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
+                              />
+                            </div>
+                          </td>
+                          <td className="max-w-[260px] px-4 py-2.5 align-top text-muted-foreground">
+                            {err.sample_tasks.length > 0 ? (
+                              <span className="line-clamp-2" title={err.sample_tasks.join(' / ')}>
+                                {err.sample_tasks.join(' · ')}
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </TitledCard>
         </div>
       ) : null}
     </>

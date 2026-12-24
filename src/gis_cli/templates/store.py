@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ..recipes.backends import (
+    DEFAULT_BACKEND,
     backend_hint,
     pick_backend,
     runner_backends,
@@ -153,7 +156,7 @@ class TemplateLibrary:
         try:
             inputs = self._resolve_inputs(template, data)
             out_dir = self._output_dir(ctx, template, output_dir)
-            plan = self._preflight(template, recipes, inputs, available)
+            plan = self._preflight(template, recipes, inputs, available, backend=backend)
         except TemplateError as exc:
             return self._error(exc)
 
@@ -190,45 +193,54 @@ class TemplateLibrary:
                 f"但步骤 {binding.step} 的结果里没有这个键（可用: {known}）。"
             )
 
-        for index, (step, _recipe) in enumerate(plan, start=1):
+        for index, (step, _target, effective_params) in enumerate(plan, start=1):
             try:
-                params = resolve_bindings(step.params, resolve)
+                params = resolve_bindings(effective_params, resolve)
             except TemplateError as exc:
                 return self._error(exc, template, step_records)
-            observation = recipes.run(step.recipe_id, params, ctx, timeout=timeout)
-            payload = observation.data.get("result") if isinstance(observation.data, dict) else None
-            step_backend = observation.data.get("backend") if isinstance(observation.data, dict) else None
-            artifacts = [str(item) for item in (observation.artifacts or [])]
-            output = None
-            if isinstance(payload, dict) and payload.get("output"):
-                output = str(payload["output"])
-            elif artifacts:
-                output = artifacts[0]
-            record = {
-                "index": index,
-                "step": step.id,
-                "recipe_id": step.recipe_id,
-                "params": params,
-                "ok": bool(observation.ok),
-                "backend": step_backend,
-                "output": output,
-                "artifacts": artifacts,
-                "assertions": (
-                    observation.data.get("assertions", []) if isinstance(observation.data, dict) else []
-                ),
-                "summary": observation.summary,
-            }
-            if observation.error:
-                record["error"] = observation.error
+
+            if step.kind == "recipe":
+                observation = recipes.run(step.recipe_id, params, ctx, timeout=timeout)
+                payload = observation.data.get("result") if isinstance(observation.data, dict) else None
+                step_backend = observation.data.get("backend") if isinstance(observation.data, dict) else None
+                artifacts = [str(item) for item in (observation.artifacts or [])]
+                output = (
+                    str(payload["output"])
+                    if isinstance(payload, dict) and payload.get("output")
+                    else (artifacts[0] if artifacts else None)
+                )
+                record = {
+                    "index": index, "step": step.id, "kind": "recipe", "recipe_id": step.recipe_id,
+                    "params": params, "ok": bool(observation.ok), "backend": step_backend,
+                    "output": output, "artifacts": artifacts,
+                    "assertions": observation.data.get("assertions", []) if isinstance(observation.data, dict) else [],
+                    "summary": observation.summary,
+                }
+                if observation.error:
+                    record["error"] = observation.error
+                label = step.recipe_id
+            elif step.kind == "primitive":
+                observation, payload, record = self._run_primitive_step(
+                    index, step, params, ctx, runner=runner, backend=backend, timeout=timeout
+                )
+                label = step.primitive_id
+            elif step.kind == "create_map":
+                observation, payload, record = self._run_create_map_step(
+                    index, step, params, ctx, runner=runner, backend=backend, timeout=timeout
+                )
+                label = "create_map"
+            else:
+                return self._error(
+                    TemplateBindingError(f"模板 {template.id} 第 {index} 步 ({step.id}) 未知 kind: {step.kind}"),
+                    template, step_records,
+                )
+
             step_records.append(record)
-            results[step.id] = {"payload": payload, "artifacts": artifacts}
+            results[step.id] = {"payload": payload, "artifacts": record["artifacts"]}
             if not observation.ok:
                 return Observation(
                     ok=False,
-                    summary=(
-                        f"模板 {template.id} 在第 {index} 步 ({step.id}/{step.recipe_id}) 失败: "
-                        f"{observation.summary}"
-                    ),
+                    summary=f"模板 {template.id} 在第 {index} 步 ({step.id}/{label}) 失败: {observation.summary}",
                     data=self._payload(template, backend, out_dir, step_records, []),
                     artifacts=self._artifacts(step_records),
                     error=observation.error or {"type": "StepFailed", "message": observation.summary},
@@ -240,7 +252,14 @@ class TemplateLibrary:
             raw_assertions = [resolve_bindings(item, resolve) for item in template.assertions]
         except TemplateError as exc:
             return self._error(exc, template, step_records)
-        checks = recipes.run_assertions(raw_assertions, backend=backend)
+        prev_runner = getattr(recipes, "code_runner", None)
+        if prev_runner is None and runner is not None:
+            recipes.code_runner = runner
+        try:
+            checks = recipes.run_assertions(raw_assertions, backend=backend)
+        finally:
+            if prev_runner is None and runner is not None:
+                recipes.code_runner = prev_runner
         failed = [check for check in checks if not check.ok]
         summary = f"模板 {template.id} 跑通：{len(step_records)} 步"
         if checks:
@@ -343,55 +362,177 @@ class TemplateLibrary:
             )
         return values
 
+    def _run_primitive_step(
+        self, index: int, step: Any, params: dict[str, Any], ctx: Any,
+        *, runner: Any, backend: str, timeout: float | None,
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        """执行 kind == 'primitive' 步骤（通过 code_runner 优先 runner.fast 调模块 C 原语）。"""
+        from ..engine.state import Observation
+
+        def _rec(ok: bool, summary: str, *, output=None, outputs=None, artifacts=None, assertions=None, error=None, engine_used=""):
+            r = {
+                "index": index, "step": step.id, "kind": "primitive",
+                "recipe_id": step.recipe_id, "primitive_id": step.primitive_id,
+                "params": params, "ok": ok, "backend": backend, "engine_used": engine_used,
+                "output": output, "outputs": dict(outputs or {}),
+                "artifacts": list(artifacts or []), "assertions": list(assertions or []),
+                "summary": summary,
+            }
+            if error:
+                r["error"] = error
+            return r
+
+        if runner is None:
+            err = {"type": "NoRunner", "message": "code_runner is None"}
+            return Observation(ok=False, summary="没有可用的代码执行器", error=err), {}, _rec(False, "没有可用的代码执行器", error=err)
+
+        ws_root = Path(getattr(ctx, "workspace", ".")).resolve()
+        exec_runner = getattr(runner, "fast", None) or runner
+        payload_lit = repr(json.dumps({"primitive_id": step.primitive_id, "params": dict(params), "workspace": str(ws_root)}, ensure_ascii=False))
+        invoke_code = (
+            "import inspect, json\n"
+            "from gis_cli.primitives.registry import resolve_primitive_callable\n"
+            f"_p = json.loads({payload_lit})\n"
+            "_fn = resolve_primitive_callable(_p['primitive_id'])\n"
+            "_kw = dict(_p['params'])\n"
+            "if 'workspace' in inspect.signature(_fn).parameters and 'workspace' not in _kw:\n"
+            "    _kw['workspace'] = _p['workspace']\n"
+            "_res = _fn(**_kw)\n"
+            "set_result(_res.to_dict() if hasattr(_res, 'to_dict') else _res)\n"
+        )
+        exec_res = exec_runner.run(
+            invoke_code,
+            timeout=float(timeout or getattr(ctx, "exec_timeout", 0) or 600.0),
+            workspace=str(ws_root),
+        )
+        try:
+            tracker = getattr(ctx, "provenance", None)
+            if tracker is not None and hasattr(tracker, "sync_primitive_events"):
+                tracker.sync_primitive_events()
+        except Exception:
+            pass
+
+        if not exec_res.ok:
+            err = dict(exec_res.error) if isinstance(exec_res.error, dict) else {"type": "PrimitiveExecError", "message": "原语执行失败"}
+            summary = f"原语 {step.primitive_id} 执行失败: [{err.get('type')}] {err.get('message')}"
+            obs = Observation(ok=False, summary=summary, error=err, data={"stdout": (exec_res.stdout or "")[-2000:], "stderr": (exec_res.stderr or "")[-1500:]})
+            return obs, {}, _rec(False, summary, error=err)
+
+        raw_res = exec_res.result if isinstance(exec_res.result, dict) else {}
+        prim_ok = bool(raw_res.get("ok", True))
+        outputs_raw = raw_res.get("outputs") if isinstance(raw_res.get("outputs"), dict) else {}
+        resolved_outputs, artifacts = {}, []
+        for out_key, out_val in outputs_raw.items():
+            val = out_val
+            if isinstance(val, str) and val.strip():
+                p = Path(val)
+                if not p.is_absolute() and (ws_root / p).exists():
+                    val = str(ws_root / p)
+                if val not in artifacts:
+                    artifacts.append(val)
+            resolved_outputs[out_key] = val
+
+        # 将 res.outputs 全部键平铺到 payload，供下游直接 $steps.<id>.<output_key> 与 $steps.<id>.output 引用
+        flat_payload = {**raw_res, "outputs": dict(resolved_outputs), **resolved_outputs}
+        output = str(flat_payload["output"]) if flat_payload.get("output") else (artifacts[0] if artifacts else None)
+        if output:
+            flat_payload["output"] = output
+
+        invariants = raw_res.get("invariants_checked") if isinstance(raw_res.get("invariants_checked"), list) else []
+        if not prim_ok:
+            err = raw_res.get("error")
+            err_msg = (str(err.get("message") or err.get("type") or "") if isinstance(err, dict) else str(err or "")) or "；".join(
+                str(c.get("name") or c.get("detail") or "invariant") for c in invariants if isinstance(c, dict) and not c.get("passed", True)
+            ) or "PrimitiveResult.ok=False"
+            summary = f"原语 {step.primitive_id} 未通过: {err_msg}"
+            err_obj = dict(err) if isinstance(err, dict) else {"type": "PrimitiveFailed", "message": err_msg}
+            obs = Observation(ok=False, summary=summary, data=flat_payload, artifacts=artifacts, error=err_obj)
+        else:
+            passed_cnt = sum(1 for c in invariants if isinstance(c, dict) and c.get("passed", True))
+            summary = f"原语 {step.primitive_id} 执行成功" + (f"，不变量 {passed_cnt}/{len(invariants)} 通过" if invariants else "")
+            obs = Observation(ok=True, summary=summary, data=flat_payload, artifacts=artifacts)
+
+        return obs, flat_payload, _rec(
+            prim_ok, summary, output=output, outputs=resolved_outputs,
+            artifacts=artifacts, assertions=invariants, error=obs.error if not prim_ok else None,
+            engine_used=str(raw_res.get("engine_used") or ""),
+        )
+
+    def _run_create_map_step(
+        self, index: int, step: Any, params: dict[str, Any], ctx: Any,
+        *, runner: Any, backend: str, timeout: float | None,
+    ) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        """执行 kind == 'create_map' 步骤（复用 engine.tools._create_map）。"""
+        from ..engine.tools import build_default_registry
+
+        map_params = dict(params)
+        if backend == "gdal" and not str(map_params.get("backend") or "").strip():
+            map_params["backend"] = "python"
+        if timeout and "timeout_seconds" not in map_params:
+            map_params["timeout_seconds"] = timeout
+        map_ctx = ctx if (hasattr(ctx, "state") and getattr(ctx, "code_runner", None) is not None) else SimpleNamespace(
+            workspace=getattr(ctx, "workspace", "."), code_runner=runner,
+            catalog=getattr(ctx, "catalog", None), state=getattr(ctx, "state", None),
+        )
+        observation = build_default_registry().execute("create_map", map_params, map_ctx)
+        artifacts = [str(item) for item in (observation.artifacts or [])]
+        payload = dict(observation.data) if isinstance(observation.data, dict) else {}
+        output = payload.get("output") or (artifacts[0] if artifacts else map_params.get("output_path"))
+        if output:
+            output = str(output)
+            payload["output"] = output
+        record = {
+            "index": index, "step": step.id, "kind": "create_map", "recipe_id": step.recipe_id,
+            "params": map_params, "ok": bool(observation.ok), "backend": backend,
+            "output": output, "artifacts": artifacts, "assertions": [], "summary": observation.summary,
+        }
+        if observation.error:
+            record["error"] = observation.error
+        return observation, payload, record
+
     def _preflight(
         self,
         template: Template,
         recipes: Any,
         inputs: dict[str, Any],
         available: set[str] | None,
-    ) -> list[tuple[Any, Any]]:
-        """执行前的全部静态检查：配方在、后端在、必填参数齐、绑定指得着。"""
-        plan: list[tuple[Any, Any]] = []
+        *,
+        backend: str | None = None,
+    ) -> list[tuple[Any, Any, dict[str, Any]]]:
+        """执行前的全部静态检查：后端筛选、配方/原语/出图存在、必填参数齐、绑定指得着。"""
+        selected_backend = (
+            str(backend).strip().lower()
+            if backend
+            else (pick_backend(template.backend, available) or DEFAULT_BACKEND)
+        )
+        plan: list[tuple[Any, Any, dict[str, Any]]] = []
         earlier: list[str] = []
-        for index, step in enumerate(template.pipeline, start=1):
-            recipe = recipes.get(step.recipe_id)
-            if recipe is None:
-                raise TemplateBindingError(
-                    f"模板 {template.id} 的第 {index} 步 ({step.id}) 引用了不存在的配方: "
-                    f"{step.recipe_id}"
-                )
-            step_backend = pick_backend(recipe.backend, available)
-            if step_backend is None:
-                message = unavailable_message(recipe.backend, available)
-                raise TemplateBackendError(
-                    f"模板 {template.id} 的第 {index} 步 ({step.id}/{step.recipe_id}) 在本机跑不了: "
-                    f"{message}",
-                    required=recipe.backend,
-                    available=available,
-                )
-            try:
-                recipe.template_for(step_backend)
-            except ValueError as exc:
-                raise TemplateBindingError(
-                    f"模板 {template.id} 的第 {index} 步 ({step.id}) 配方不可用: {exc}"
-                ) from exc
+        skipped_optional: set[str] = set()
 
-            missing = [
-                name
-                for name, spec in recipe.params.items()
-                if spec.required and name not in step.params and spec.default is None
-            ]
-            if missing:
-                raise TemplateBindingError(
-                    f"模板 {template.id} 的第 {index} 步 ({step.id}) 没给配方 {step.recipe_id} 的必填参数: "
-                    f"{'、'.join(missing)}"
-                )
-            unknown = [name for name in step.params if name not in recipe.params]
-            if unknown:
-                raise TemplateBindingError(
-                    f"模板 {template.id} 的第 {index} 步 ({step.id}) 给配方 {step.recipe_id} 传了不认识的参数: "
-                    f"{'、'.join(unknown)}（可用: {'、'.join(recipe.params) or '无'}）"
-                )
+        for index, step in enumerate(template.pipeline, start=1):
+            if not step.applies_to(selected_backend):
+                continue
+
+            effective_params = step.effective_params(selected_backend)
+
+            # optional=True 时若缺少某个可选 $data 输入或依赖了已跳过的 optional 步骤，则跳过本步
+            if step.optional:
+                skip_reason: list[str] = []
+
+                def _probe_optional(binding: Binding, _path: str) -> None:
+                    if binding.kind == "data" and binding.name in template.data and binding.name not in inputs:
+                        skip_reason.append(f"$data.{binding.name}")
+                    elif binding.kind == "step" and binding.step in skipped_optional:
+                        skip_reason.append(f"$steps.{binding.step}.{binding.key}")
+
+                try:
+                    resolve_bindings(effective_params, _probe_optional)
+                except TemplateBindingError:
+                    # 绑定语法本身写错仍然要在下面按正常报错抛出
+                    skip_reason = []
+                if skip_reason:
+                    skipped_optional.add(step.id)
+                    continue
 
             def check(binding: Binding, path: str, _step=step, _index=index, _earlier=earlier) -> None:
                 where = f"模板 {template.id} 的第 {_index} 步 ({_step.id})"
@@ -421,9 +562,86 @@ class TemplateLibrary:
                             f"{where} 的参数 {path} 用了 $out/{binding.path}：{problem}"
                         )
 
-            resolve_bindings(step.params, check)
-            plan.append((step, recipe))
-            earlier.append(step.id)
+            if step.kind == "recipe":
+                recipe = recipes.get(step.recipe_id)
+                if recipe is None:
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) 引用了不存在的配方: "
+                        f"{step.recipe_id}"
+                    )
+                if selected_backend in recipe.backend and (
+                    available is None or selected_backend in available
+                ):
+                    step_backend = selected_backend
+                else:
+                    step_backend = pick_backend(recipe.backend, available)
+                if step_backend is None:
+                    message = unavailable_message(recipe.backend, available)
+                    raise TemplateBackendError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}/{step.recipe_id}) 在本机跑不了: "
+                        f"{message}",
+                        required=recipe.backend,
+                        available=available,
+                    )
+                try:
+                    recipe.template_for(step_backend)
+                except ValueError as exc:
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) 配方不可用: {exc}"
+                    ) from exc
+
+                missing = [
+                    name
+                    for name, spec in recipe.params.items()
+                    if spec.required and name not in effective_params and spec.default is None
+                ]
+                if missing:
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) 没给配方 {step.recipe_id} 的必填参数: "
+                        f"{'、'.join(missing)}"
+                    )
+                unknown = [name for name in effective_params if name not in recipe.params]
+                if unknown:
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) 给配方 {step.recipe_id} 传了不认识的参数: "
+                        f"{'、'.join(unknown)}（可用: {'、'.join(recipe.params) or '无'}）"
+                    )
+
+                resolve_bindings(effective_params, check)
+                plan.append((step, recipe, effective_params))
+                earlier.append(step.id)
+            elif step.kind == "primitive":
+                from ..primitives.registry import get_primitive_spec
+
+                spec = get_primitive_spec(step.primitive_id)
+                if spec is None:
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) 引用了不存在的原语: "
+                        f"{step.primitive_id}"
+                    )
+                resolve_bindings(effective_params, check)
+                plan.append((step, spec, effective_params))
+                earlier.append(step.id)
+            elif step.kind == "create_map":
+                if not effective_params.get("output_path"):
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) create_map 缺少必填参数: output_path"
+                    )
+                raw_layers = effective_params.get("layers")
+                if not raw_layers or (
+                    not isinstance(raw_layers, list)
+                    and not (isinstance(raw_layers, str) and raw_layers.strip().startswith("$"))
+                ):
+                    raise TemplateBindingError(
+                        f"模板 {template.id} 的第 {index} 步 ({step.id}) create_map 缺少合法的 layers 列表"
+                    )
+                resolve_bindings(effective_params, check)
+                plan.append((step, None, effective_params))
+                earlier.append(step.id)
+            else:
+                raise TemplateBindingError(
+                    f"模板 {template.id} 的第 {index} 步 ({step.id}) 不支持的步骤类型: {step.kind}"
+                )
 
         # 模板断言的绑定同样先查一遍（此时各步骤都已在前，任何 $steps 引用都合法）。
         for index, assertion in enumerate(template.assertions, start=1):

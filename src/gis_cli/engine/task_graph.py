@@ -16,6 +16,7 @@ S4-B（DAIR-464）补的是 ``ProgressLedger`` 之外的另一半：账本只回
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -48,6 +49,21 @@ def _str_list(raw: Any) -> list[str]:
     return [str(item).strip() for item in raw if str(item).strip()]
 
 
+def _dep_list(raw: Any) -> list[str]:
+    """保留非空依赖 id 并按声明顺序去重（保留自依赖以便 ``validate_dependencies`` 检出环）。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        dep = str(item).strip()
+        if not dep or dep in seen:
+            continue
+        seen.add(dep)
+        out.append(dep)
+    return out
+
+
 @dataclass
 class TaskNode:
     """一个计划节点：带需求绑定与验收口径，完成与否由证据/断言决定。"""
@@ -62,6 +78,8 @@ class TaskNode:
     evidence: str = ""
     #: 绑定需求上判失败的检查（``<req>:<type> <detail>``）。非空 = 不许 done。
     failed_checks: list[str] = field(default_factory=list)
+    #: 前置依赖节点 id（P4-3）：全部 ``done`` 后节点才进入就绪队列。
+    depends_on: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,11 +90,12 @@ class TaskNode:
             "status": self.status,
             "evidence": self.evidence,
             "failed_checks": list(self.failed_checks),
+            "depends_on": list(self.depends_on),
         }
 
     @classmethod
     def from_dict(cls, data: Any) -> "TaskNode":
-        # 旧 state / 旧 trace 里没有 requirement_ids / failed_checks：给默认值。
+        # 旧 state / 旧 trace 里没有 requirement_ids / failed_checks / depends_on：给默认值。
         if not isinstance(data, dict):
             return cls(id="")
         status = str(data.get("status") or "pending").lower()
@@ -88,6 +107,7 @@ class TaskNode:
             status=status if status in NODE_STATUS else "pending",
             evidence=str(data.get("evidence") or ""),
             failed_checks=_str_list(data.get("failed_checks")),
+            depends_on=_dep_list(data.get("depends_on")),
         )
         _apply_done_rule(node)
         return node
@@ -141,6 +161,7 @@ class TaskGraph:
                 requirement_ids=_str_list(getattr(item, "requirement_ids", None)),
                 status=_ITEM_STATUS.get(raw_status, "pending"),
                 evidence=_clip(str(getattr(item, "evidence", "") or "")),
+                depends_on=_dep_list(getattr(item, "depends_on", None)),
             )
             old = carried.get(node_id)
             if old is not None:
@@ -184,6 +205,116 @@ class TaskGraph:
     def unfinished(self) -> list[TaskNode]:
         """还没做完、也不是 blocked 的节点（``finish`` 前提示用）。"""
         return [node for node in self.nodes if node.status not in ("done", "blocked")]
+
+    # ------------------------------------------------------------- DAG 依赖
+    def find_cycles(self) -> list[str]:
+        """检测自环与多节点有向环（DFS 三色法），返回可读环路描述列表。"""
+        by_id = self._by_id()
+        color: dict[str, int] = {node.id: 0 for node in self.nodes}  # 0=未访 1=栈中 2=完成
+        stack: list[str] = []
+        cycles: list[str] = []
+        seen_cycles: set[tuple[str, ...]] = set()
+
+        for node in self.nodes:
+            if node.id in node.depends_on:
+                key = (node.id, node.id)
+                if key not in seen_cycles:
+                    seen_cycles.add(key)
+                    cycles.append(f"自环依赖: {node.id} -> {node.id}")
+
+        def _dfs(nid: str) -> None:
+            color[nid] = 1
+            stack.append(nid)
+            node = by_id.get(nid)
+            if node is not None:
+                for dep in node.depends_on:
+                    if dep == nid or dep not in by_id:
+                        continue
+                    state = color.get(dep, 0)
+                    if state == 0:
+                        _dfs(dep)
+                    elif state == 1:
+                        idx = stack.index(dep)
+                        loop_nodes = stack[idx:] + [dep]
+                        canonical = tuple(sorted(stack[idx:]))
+                        if canonical not in seen_cycles:
+                            seen_cycles.add(canonical)
+                            cycles.append(f"依赖环路: {' -> '.join(loop_nodes)}")
+            stack.pop()
+            color[nid] = 2
+
+        for node in self.nodes:
+            if color.get(node.id, 0) == 0:
+                _dfs(node.id)
+        return cycles
+
+    def validate_dependencies(self) -> list[str]:
+        """检测缺失依赖节点引用与有向环，空列表表示合法 DAG。"""
+        by_id = self._by_id()
+        errors: list[str] = []
+        for node in self.nodes:
+            for dep in node.depends_on:
+                if dep != node.id and dep not in by_id:
+                    errors.append(f"缺失依赖节点: {node.id} -> {dep}")
+        errors.extend(self.find_cycles())
+        return errors
+
+    def unmet_dependencies(self, node_id: str) -> list[str]:
+        """返回该节点尚未 ``done`` 的前置依赖 id 列表（含缺失引用）。"""
+        by_id = self._by_id()
+        node = by_id.get(str(node_id or "").strip())
+        if node is None:
+            return []
+        unmet: list[str] = []
+        seen: set[str] = set()
+        for dep in node.depends_on:
+            if dep in seen:
+                continue
+            seen.add(dep)
+            target = by_id.get(dep)
+            if target is None or target.status != "done":
+                unmet.append(dep)
+        return unmet
+
+    def ready_nodes(self) -> list[TaskNode]:
+        """返回状态为 ``pending`` 且所有前置依赖均已 ``done`` 的可执行节点。"""
+        return [
+            node
+            for node in self.nodes
+            if node.status == "pending" and not self.unmet_dependencies(node.id)
+        ]
+
+    def topological_order(self) -> list[str]:
+        """合法 DAG 时返回稳定拓扑序（按声明顺序消歧）；含环时回退声明顺序不抛异常。"""
+        declared = [node.id for node in self.nodes]
+        if self.find_cycles():
+            return declared
+        index = {nid: idx for idx, nid in enumerate(declared)}
+        by_id = self._by_id()
+        indegree: dict[str, int] = {nid: 0 for nid in declared}
+        dependents: dict[str, list[str]] = {nid: [] for nid in declared}
+        for node in self.nodes:
+            seen_deps: set[str] = set()
+            for dep in node.depends_on:
+                if dep in by_id and dep != node.id and dep not in seen_deps:
+                    seen_deps.add(dep)
+                    dependents[dep].append(node.id)
+                    indegree[node.id] += 1
+        heap: list[tuple[int, str]] = [
+            (index[nid], nid) for nid in declared if indegree[nid] == 0
+        ]
+        heapq.heapify(heap)
+        order: list[str] = []
+        while heap:
+            _, nid = heapq.heappop(heap)
+            order.append(nid)
+            for child_id in dependents[nid]:
+                indegree[child_id] -= 1
+                if indegree[child_id] == 0:
+                    heapq.heappush(heap, (index[child_id], child_id))
+        if len(order) != len(declared):
+            return declared
+        return order
 
     # ------------------------------------------------------------- 记账
     def record_hits(self, requirement_ids: Sequence[str] | None) -> None:
@@ -254,6 +385,13 @@ class TaskGraph:
         for node in self.nodes:
             counts[node.status] = counts.get(node.status, 0) + 1
         unfinished = self.unfinished()
+        ready = self.ready_nodes()
+        waiting_on_deps = sum(
+            1
+            for node in self.nodes
+            if node.status == "pending" and self.unmet_dependencies(node.id)
+        )
+        dep_errors = self.validate_dependencies()
         return {
             "nodes": len(self.nodes),
             "done": counts["done"],
@@ -268,6 +406,9 @@ class TaskGraph:
             "checks_judged": len(self.check_facts),
             "checks_failed": sum(1 for ok in self.check_facts.values() if not ok),
             "unfinished_ids": [node.id for node in unfinished][:8],
+            "ready_ids": [node.id for node in ready][:8],
+            "waiting_on_deps": waiting_on_deps,
+            "dependency_errors": dep_errors[:4],
         }
 
     # ------------------------------------------------------------- 内部

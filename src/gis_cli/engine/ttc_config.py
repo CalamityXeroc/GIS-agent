@@ -308,16 +308,21 @@ def resolve_profile(
     engine_cfg: Mapping[str, Any] | None,
     *,
     environ: Mapping[str, str] | None = None,
+    override_profile: Any = None,
 ) -> TTCProfile:
     """解析本次 run 的档位。
 
-    优先级：``GIS_AGENT_PROFILE`` 环境变量 > ``engine.profile`` > ``standard``。
+    优先级：显式 ``override_profile`` > ``GIS_AGENT_PROFILE`` 环境变量 > ``engine.profile`` > ``standard``。
     ``high_assurance`` **绝不**成为默认值（§1.1.2 硬规则）。
     """
     cfg = dict(engine_cfg or {})
     env = os.environ if environ is None else environ
+    override_value = str(override_profile or "").strip()
     env_value = str(env.get("GIS_AGENT_PROFILE") or "").strip()
-    if env_value:
+    if override_value:
+        source = "override"
+        requested = override_value
+    elif env_value:
         source = "env"
         requested = env_value
     elif str(cfg.get("profile") or "").strip():

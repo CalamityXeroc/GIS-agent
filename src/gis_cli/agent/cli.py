@@ -84,6 +84,23 @@ def _profile_env(profile: Optional[str]) -> Iterator[None]:
             os.environ["GIS_AGENT_PROFILE"] = previous
 
 
+@contextmanager
+def _permission_mode_env(permission_mode: Optional[str]) -> Iterator[None]:
+    """在 ``build_engine`` 期间临时设置 ``GIS_PERMISSION_MODE``，结束后恢复原值。"""
+    if not permission_mode:
+        yield
+        return
+    previous = os.environ.get("GIS_PERMISSION_MODE")
+    os.environ["GIS_PERMISSION_MODE"] = str(permission_mode)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("GIS_PERMISSION_MODE", None)
+        else:
+            os.environ["GIS_PERMISSION_MODE"] = previous
+
+
 @app.command()
 def chat(
     message: str = typer.Argument(None, help="首条任务（可省略，进入后再输入）"),
@@ -99,6 +116,9 @@ def chat(
     no_web: bool = typer.Option(False, "--no-web", help="不自动启动 Web 控制台（等价 GIS_NO_WEB=1）"),
     profile: Optional[str] = typer.Option(
         None, "--profile", help="算力档位：standard / verified_single / high_assurance（默认 standard）"
+    ),
+    permission_mode: Optional[str] = typer.Option(
+        None, "--permission-mode", help="执行权限档位：read-only / ask / auto（默认 auto）"
     ),
 ):
     """交互式对话（新引擎）：工具动作/结果实时呈现，运行中可纠偏，Esc 中断。"""
@@ -117,7 +137,7 @@ def chat(
         resume_id=resume,
         continue_last=continue_last,
     )
-    with _profile_env(profile):
+    with _profile_env(profile), _permission_mode_env(permission_mode):
         code = chat_session.run(message or "")
     raise typer.Exit(code=code)
 
@@ -456,6 +476,7 @@ def _run_engine_task(
     color: bool = False,
     yes: bool = False,
     profile: Optional[str] = None,
+    permission_mode: Optional[str] = None,
 ) -> int:
     """Run one task with the new observe-decide-act engine.
 
@@ -499,7 +520,7 @@ def _run_engine_task(
     interactive_ok = can_ask()
     with ui_console.status("[gis.dim]启动引擎（加载数据目录/内核）…[/]"):
         try:
-            with _profile_env(profile):
+            with _profile_env(profile), _permission_mode_env(permission_mode):
                 bundle = build_engine(
                     workspace=ws,
                     config_path=config,
@@ -606,12 +627,24 @@ def loop(
     profile: Optional[str] = typer.Option(
         None, "--profile", help="算力档位：standard / verified_single / high_assurance（默认 standard）"
     ),
+    permission_mode: Optional[str] = typer.Option(
+        None, "--permission-mode", help="执行权限档位：read-only / ask / auto（默认 auto）"
+    ),
 ):
     """使用新引擎（观察-决策-执行循环 + 代码自修复）执行 GIS 任务。"""
     _startup_envcheck(workspace)
     raise typer.Exit(
         code=_run_engine_task(
-            task, workspace, config, refresh_catalog, max_turns, theme, no_color, yes=yes, profile=profile
+            task,
+            workspace,
+            config,
+            refresh_catalog,
+            max_turns,
+            theme,
+            no_color,
+            yes=yes,
+            profile=profile,
+            permission_mode=permission_mode,
         )
     )
 
@@ -684,9 +717,9 @@ def doctor_cmd(
         False, "--fix-install", help="把本包装进探测到的 arcgispro-py3，然后重新体检"
     ),
 ):
-    """体检本机环境：arcpy 能不能 import、能不能真跑一行代码。
+    """双轨体检本机环境：零授权 OpenGeo 地理栈 + 可选 ArcGIS Pro / arcpy。
 
-    退出码：0 全部 pass/warn；1 有 fail；2 doctor 自己崩了。
+    退出码：0 全部 pass/warn（含无 Pro 但 OpenGeo + 核心依赖就绪）；1 有 fail；2 doctor 自己崩了。
     """
     from ..envcheck import fix_install as run_fix_install
     from ..envcheck import run_checks
@@ -830,6 +863,180 @@ def web_cmd(
         )
     finally:
         restore_panel_state(ws, os.getpid(), previous)
+
+
+# === MCP 服务端（P3-1：纯标准库 stdio JSON-RPC 2.0） ===
+mcp_app = typer.Typer(name="mcp", help="MCP 服务端与客户端工具")
+app.add_typer(mcp_app, name="mcp")
+
+
+@mcp_app.command("serve")
+def mcp_serve_cmd(
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    stdio: bool = typer.Option(True, "--stdio/--no-stdio", help="stdio JSON-RPC 传输（默认开启）"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="llm_config.json 路径（预留）"),
+):
+    """启动 MCP stdio 服务端：stdout 只输出合法 JSON-RPC，诊断日志走 stderr。"""
+    if not stdio:
+        typer.echo("mcp serve 仅支持 --stdio 传输", err=True)
+        raise typer.Exit(code=2)
+    # MCP stdio 协议要求 UTF-8 与 LF：覆盖 cli import 时按控制台代码页做的流配置。
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:
+        pass
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="strict", newline="\n")  # type: ignore[union-attr]
+    except Exception:
+        pass
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    except Exception:
+        pass
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    from ..mcp.server import create_mcp_server
+
+    server = create_mcp_server(ws, config_path=config)
+    try:
+        code = server.serve_stdio()
+    finally:
+        server.close()
+    raise typer.Exit(code=code)
+
+
+@mcp_app.command("list-tools")
+def mcp_list_tools_cmd(
+    as_json: bool = typer.Option(False, "--as-json", "--json", help="机器可读 JSON 输出"),
+):
+    """列出 MCP Server 暴露的 6 个受控工具（绝不暴露 execute_code）。"""
+    from ..mcp.server import list_tool_schemas
+
+    tools = list_tool_schemas()
+    if as_json:
+        typer.echo(json.dumps({"tools": tools}, ensure_ascii=True, indent=2))
+        raise typer.Exit(code=0)
+    table = Table(title="MCP 工具（6 个受控工具，绝不暴露 execute_code）", header_style="bold")
+    table.add_column("工具", no_wrap=True)
+    table.add_column("只读", no_wrap=True)
+    table.add_column("说明", overflow="fold")
+    for tool in tools:
+        read_only = bool((tool.get("annotations") or {}).get("readOnlyHint"))
+        table.add_row(tool["name"], "是" if read_only else "否", tool["description"])
+    console.print(table)
+    raise typer.Exit(code=0)
+
+
+@mcp_app.command("install")
+def mcp_install_cmd(
+    client: str = typer.Argument(..., help="MCP 客户端：claude / cursor / codex"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    config_path: Optional[Path] = typer.Option(None, "--config-path", help="自定义客户端配置文件路径"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="只预览合并结果，不写盘"),
+):
+    """把 GISagent MCP Server 合并进客户端配置（保留已有其他 server）。"""
+    from ..mcp.installer import install_mcp_client_config
+
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    try:
+        result = install_mcp_client_config(client, ws, config_path=config_path, dry_run=dry_run)
+    except ValueError as exc:
+        typer.echo(f"安装失败：{exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+    raise typer.Exit(code=0)
+
+
+@mcp_app.command("status")
+def mcp_status_cmd(
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="mcp_servers.json 路径"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """列出已配置的外部 MCP server 名称、只读策略与连通状态。"""
+    from ..mcp.client import MCPClientManager, load_mcp_server_configs
+
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    configs = load_mcp_server_configs(ws, config_path=config)
+    manager = MCPClientManager(configs)
+    try:
+        manager.discover_tools()
+        rows = manager.status()
+    finally:
+        manager.close()
+    if as_json:
+        typer.echo(json.dumps({"workspace": str(ws), "servers": rows}, ensure_ascii=True, indent=2))
+        raise typer.Exit(code=0)
+    if not rows:
+        typer.echo("未配置外部 MCP server（config/mcp_servers.json 不存在或为空）")
+        raise typer.Exit(code=0)
+    table = Table(title="外部 MCP Server 状态", header_style="bold")
+    table.add_column("名称", no_wrap=True)
+    table.add_column("只读策略", no_wrap=True)
+    table.add_column("连通", no_wrap=True)
+    table.add_column("工具数", no_wrap=True)
+    table.add_column("熔断", no_wrap=True)
+    table.add_column("说明", overflow="fold")
+    for row in rows:
+        policy = "只读" if row["readonly_only"] else "可写"
+        if row["readonly_only"] and row["allowed_write_tools"]:
+            policy += f"(白名单 {len(row['allowed_write_tools'])})"
+        table.add_row(
+            str(row["name"]),
+            policy,
+            "是" if row["connected"] else "否",
+            str(row["tool_count"]),
+            "是" if row["circuit_open"] else "否",
+            str(row["last_error"] or row["command"]),
+        )
+    console.print(table)
+    raise typer.Exit(code=0)
+
+
+@mcp_app.command("ping")
+def mcp_ping_cmd(
+    server_name: str = typer.Argument(..., help="外部 MCP server 名称"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    config: Optional[Path] = typer.Option(None, "--config", "-c", help="mcp_servers.json 路径"),
+):
+    """单次连接并 ping 指定外部 MCP server，返回工具数与耗时。"""
+    import time
+
+    from ..mcp.client import StdioMCPClient, load_mcp_server_configs
+
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    configs = load_mcp_server_configs(ws, config_path=config)
+    cfg = next((item for item in configs if item.name == server_name), None)
+    if cfg is None:
+        available = ", ".join(item.name for item in configs) or "无"
+        typer.echo(f"未找到外部 MCP server: {server_name}（已配置: {available}）", err=True)
+        raise typer.Exit(code=1)
+    started = time.perf_counter()
+    client = StdioMCPClient(cfg)
+    ok = False
+    tool_names: list[str] = []
+    error = ""
+    try:
+        client.connect()
+        ok = client.ping()
+        if ok:
+            tools = client.list_tools()
+            tool_names = [str(item.get("name")) for item in tools if item.get("name")]
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        client.close()
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    payload = {
+        "server": cfg.name,
+        "ok": bool(ok),
+        "tool_count": len(tool_names),
+        "tools": tool_names,
+        "elapsed_ms": elapsed_ms,
+    }
+    if error:
+        payload["error"] = error
+    typer.echo(json.dumps(payload, ensure_ascii=True, indent=2))
+    raise typer.Exit(code=0 if ok else 1)
 
 
 def main():

@@ -111,10 +111,20 @@ MAX_CACHE_ROWS = 50_000
 MAX_CELL_CHARS = 1_000
 
 
-#: 数据来源（P0-2）：接入时就登记，扫描器不覆盖。
-SOURCES = ("local", "csv_upload", "boundary", "download")
-#: 许可（P0-2）：未知就写 unknown，绝不猜。
-LICENSES = ("unknown", "ODbL", "天地图条款", "用户自有")
+#: 数据来源（P0-2 / P4-1a）：接入时就登记，扫描器不覆盖。
+SOURCES = (
+    "local",
+    "csv_upload",
+    "boundary",
+    "download",
+    "cloud",
+    "stac",
+    "postgis",
+    "ogc_api",
+    "geocoder",
+)
+#: 许可（P0-2 / P4-1a）：未知就写 unknown，绝不猜。
+LICENSES = ("unknown", "ODbL", "天地图条款", "用户自有", "公开数据")
 
 #: 老库补列用的迁移表（SQLite 只能 ALTER TABLE ADD COLUMN）。
 _ADDED_COLUMNS = {

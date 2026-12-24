@@ -2,6 +2,7 @@ id: field_calculate
 name: 字段添加与计算
 description: 给要素类添加数值/文本字段，并用 Python 表达式批量计算（支持已有字段运算）。
 domain: data_management
+backend: [arcpy, gdal]
 triggers: [字段计算, calculate field, 新增字段, 计算占比, 面积计算, 属性计算]
 preconditions:
   - 已确认字段名不存在（避免覆盖）
@@ -52,6 +53,195 @@ code_template: |
           if row[0] is not None:
               filled += 1
   set_result({"output": input_path, "field": field_name, "filled": filled})
+  print(f"Calculated {field_name}: {filled} non-null")
+code_template_gdal: |
+  # GDAL 版：受限 AST 白名单求值器 + ArcPy 几何/字段占位符，写回 .gpkg / .shp（禁止裸 eval）
+  import ast, math, operator, os, re
+  import geopandas as gpd
+  import numpy as np
+  import pandas as pd
+  import pyogrio
+
+  input_path = {{input_path}}
+  field_name = {{field_name}}
+  expression = {{expression}}
+  field_type = {{field_type}}
+
+  _GDB_PATH = re.compile(r"^.*\.gdb(?:[\\/].*)?$", re.IGNORECASE)
+  _GPKG_LAYER = re.compile(r"^(.*\.gpkg)[\\/]([^\\/]+)$", re.IGNORECASE)
+  _PLACEHOLDER = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|!([^!]+)!")
+  _OUT_DRIVERS = {".gpkg": "GPKG", ".shp": "ESRI Shapefile"}
+  _SAFE_FUNCS = {"abs": abs, "round": round, "min": min, "max": max, "int": int, "float": float, "str": str, "len": len}
+  _UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg, ast.Not: operator.not_}
+  _BIN = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+          ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow}
+  _CMP_EQ = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Is: operator.is_, ast.IsNot: operator.is_not,
+             ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b}
+  _CMP_ORD = {ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+  _GEOM_SCALES = {
+      "shape.area": ("area", 1.0), "shape.area@squaremeters": ("area", 1.0),
+      "shape.area@hectares": ("area", 1e-4), "shape.area@squarekilometers": ("area", 1e-6),
+      "shape.length": ("length", 1.0), "shape.length@meters": ("length", 1.0), "shape.length@kilometers": ("length", 1e-3),
+  }
+
+  def _validate_ast(node, allowed):
+      if isinstance(node, ast.Expression):
+          _validate_ast(node.body, allowed)
+      elif isinstance(node, ast.Constant):
+          return
+      elif isinstance(node, ast.Name):
+          if node.id not in allowed:
+              raise ValueError(f"表达式包含不允许的标识符: {node.id}")
+      elif isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
+          _validate_ast(node.operand, allowed)
+      elif isinstance(node, ast.BinOp) and type(node.op) in _BIN:
+          _validate_ast(node.left, allowed); _validate_ast(node.right, allowed)
+      elif isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+          for v in node.values: _validate_ast(v, allowed)
+      elif isinstance(node, ast.Compare):
+          _validate_ast(node.left, allowed)
+          for op in node.ops:
+              if type(op) not in _CMP_EQ and type(op) not in _CMP_ORD:
+                  raise ValueError(f"不支持的比较符: {type(op).__name__}")
+          for c in node.comparators: _validate_ast(c, allowed)
+      elif isinstance(node, ast.IfExp):
+          _validate_ast(node.test, allowed); _validate_ast(node.body, allowed); _validate_ast(node.orelse, allowed)
+      elif isinstance(node, ast.Call):
+          if not isinstance(node.func, ast.Name) or node.func.id not in _SAFE_FUNCS:
+              raise ValueError(f"表达式不允许调用: {getattr(node.func, 'id', type(node.func).__name__)}")
+          for a in node.args: _validate_ast(a, allowed)
+          for kw in node.keywords:
+              if kw.arg is None: raise ValueError("不允许 **kwargs")
+              _validate_ast(kw.value, allowed)
+      elif isinstance(node, (ast.Tuple, ast.List)):
+          for e in node.elts: _validate_ast(e, allowed)
+      else:
+          raise ValueError(f"表达式包含不允许的语法: {type(node).__name__}")
+
+  def _eval_ast(node, env):
+      if isinstance(node, ast.Expression): return _eval_ast(node.body, env)
+      if isinstance(node, ast.Constant): return node.value
+      if isinstance(node, ast.Name): return env[node.id]
+      if isinstance(node, ast.UnaryOp): return _UNARY[type(node.op)](_eval_ast(node.operand, env))
+      if isinstance(node, ast.BinOp): return _BIN[type(node.op)](_eval_ast(node.left, env), _eval_ast(node.right, env))
+      if isinstance(node, ast.BoolOp):
+          is_and = isinstance(node.op, ast.And)
+          val = is_and
+          for item in node.values:
+              val = _eval_ast(item, env)
+              if (not val) if is_and else bool(val):
+                  return val
+          return val
+      if isinstance(node, ast.Compare):
+          left = _eval_ast(node.left, env)
+          for op, comp in zip(node.ops, node.comparators):
+              right = _eval_ast(comp, env)
+              t = type(op)
+              ok = _CMP_EQ[t](left, right) if t in _CMP_EQ else (False if (left is None or right is None) else _CMP_ORD[t](left, right))
+              if not ok:
+                  return False
+              left = right
+          return True
+      if isinstance(node, ast.IfExp):
+          return _eval_ast(node.body, env) if _eval_ast(node.test, env) else _eval_ast(node.orelse, env)
+      if isinstance(node, ast.Call):
+          return _SAFE_FUNCS[node.func.id](*[_eval_ast(a, env) for a in node.args], **{k.arg: _eval_ast(k.value, env) for k in node.keywords})
+      if isinstance(node, ast.Tuple): return tuple(_eval_ast(e, env) for e in node.elts)
+      if isinstance(node, ast.List): return [_eval_ast(e, env) for e in node.elts]
+      raise ValueError(f"不允许的语法: {type(node).__name__}")
+
+  def _clean(v):
+      if v is None: return None
+      if isinstance(v, np.generic): v = v.item()
+      if isinstance(v, float) and math.isnan(v): return None
+      try:
+          return None if pd.isna(v) else v
+      except Exception:
+          return v
+
+  p = str(input_path)
+  if _GDB_PATH.match(p):
+      raise ValueError(f"GDAL 版 field_calculate 不支持写回 .gdb（收到 {p!r}）：请用 arcpy 后端")
+  m = _GPKG_LAYER.match(p)
+  if m:
+      ds_path, ds_ext, layer_name = m.group(1), ".gpkg", m.group(2)
+      if not os.path.exists(ds_path):
+          raise ValueError(f"输入数据不存在: {p}")
+  else:
+      if not os.path.exists(p):
+          raise ValueError(f"输入数据不存在: {p}")
+      ds_path, ds_ext = p, os.path.splitext(p)[1].lower()
+      if ds_ext not in _OUT_DRIVERS:
+          raise ValueError(f"GDAL 版 field_calculate 只支持 .gpkg / .shp（收到 {p!r}）")
+      if ds_ext == ".gpkg":
+          layers = pyogrio.list_layers(p)
+          if len(layers) != 1:
+              raise ValueError(f"输入 {p} 含 {len(layers)} 个图层，请指明图层（如 {p}/图层名）")
+          layer_name = str(layers[0][0])
+      else:
+          layer_name = None
+
+  gdf = gpd.read_file(ds_path, engine="pyogrio") if ds_ext == ".shp" else gpd.read_file(ds_path, layer=layer_name, engine="pyogrio")
+  existing = [str(c) for c in gdf.columns if c != "geometry"]
+  if str(field_name) in existing:
+      raise ValueError(f"字段已存在: {field_name}；请换名或先删除")
+
+  bindings, token_map = {}, {}
+  def _replace(match):
+      tok = match.group(1)
+      if tok is None:
+          return match.group(0)
+      raw_key = tok.strip()
+      if raw_key in token_map:
+          return token_map[raw_key]
+      syn = f"__dair_v{len(bindings)}__"
+      low = raw_key.lower()
+      if low in _GEOM_SCALES:
+          bindings[syn] = _GEOM_SCALES[low]
+      else:
+          col = raw_key if raw_key in existing else next((c for c in existing if c.lower() == low), None)
+          if col is None:
+              raise ValueError(f"表达式引用的字段不存在: {raw_key}；现有: {existing}")
+          bindings[syn] = ("col", col)
+      token_map[raw_key] = syn
+      return syn
+
+  try:
+      tree = ast.parse(_PLACEHOLDER.sub(_replace, str(expression)), mode="eval")
+  except SyntaxError as exc:
+      raise ValueError(f"表达式语法错误: {expression!r}（{exc.msg}）")
+  _validate_ast(tree, set(bindings))
+
+  geoms = list(gdf.geometry) if "geometry" in gdf.columns else [None] * len(gdf)
+  cols_data = {arg: list(gdf[arg]) for kind, arg in bindings.values() if kind == "col"}
+  values = []
+  for idx in range(len(gdf)):
+      g = geoms[idx]
+      env = {}
+      for syn, (bk, arg) in bindings.items():
+          if bk == "area": env[syn] = 0.0 if (g is None or g.is_empty) else float(g.area) * arg
+          elif bk == "length": env[syn] = 0.0 if (g is None or g.is_empty) else float(g.length) * arg
+          else: env[syn] = _clean(cols_data[arg][idx])
+      values.append(_clean(_eval_ast(tree, env)))
+
+  ft = str(field_type or "DOUBLE").strip().upper()
+  if ft in ("DOUBLE", "FLOAT"):
+      ser = pd.Series([np.nan if v is None else float(v) for v in values], index=gdf.index, dtype="float64")
+  elif ft in ("SHORT", "SMALLINTEGER", "LONG", "INTEGER"):
+      ser = pd.Series([pd.NA if v is None else int(round(float(v))) for v in values], index=gdf.index, dtype=("Int32" if ft in ("SHORT", "SMALLINTEGER") else "Int64"))
+  elif ft in ("TEXT", "STRING"):
+      ser = pd.Series([None if v is None else str(v) for v in values], index=gdf.index, dtype="object")
+  else:
+      ser = pd.Series(values, index=gdf.index)
+
+  gdf[str(field_name)] = ser
+  kw = {"driver": _OUT_DRIVERS[ds_ext], "engine": "pyogrio"}
+  if ds_ext == ".gpkg":
+      kw["layer"] = layer_name
+  gdf.to_file(ds_path, **kw)
+
+  filled = int(sum(1 for v in values if v is not None))
+  set_result({"output": str(input_path), "field": str(field_name), "filled": filled})
   print(f"Calculated {field_name}: {filled} non-null")
 validation:
   - type: fields_present

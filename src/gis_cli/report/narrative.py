@@ -41,6 +41,11 @@ _SOURCE_PLAIN = {
     "csv_upload": "用户上传的表格/点位",
     "boundary": "在线获取的行政边界",
     "download": "下载的数据",
+    "cloud": "云原生空间数据（GeoParquet/COG）",
+    "stac": "STAC 卫星影像目录",
+    "postgis": "PostGIS 只读数据库",
+    "ogc_api": "OGC API 要素服务",
+    "geocoder": "境内合规地理编码",
 }
 
 #: 值里超过这个长度就截断（报告不是日志）。

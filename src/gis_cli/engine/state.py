@@ -28,6 +28,9 @@ class TaskItem:
     #: 绑定的需求 id（S4-B）：节点是否完成由这些需求的 ``checks`` 判定；
     #: 模型没给就留空，**不猜**（旧 state / 旧 trace 同样回落空列表）。
     requirement_ids: list[str] = field(default_factory=list)
+    #: 前置依赖节点 id 列表（P4-3）：全部前置 ``done`` 后节点才进入就绪队列；
+    #: 旧 state / 旧 trace 缺失时默认 ``[]``。
+    depends_on: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,24 +40,37 @@ class TaskItem:
             "evidence": self.evidence,
             "detail": self.detail,
             "requirement_ids": list(self.requirement_ids),
+            "depends_on": list(self.depends_on),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TaskItem":
         status = str(data.get("status", "pending")).lower()
+        item_id = str(data.get("id", "") or f"t{id(data) % 10000}")
         raw_ids = data.get("requirement_ids")
         requirement_ids = (
             [str(item).strip() for item in raw_ids if str(item).strip()]
             if isinstance(raw_ids, (list, tuple))
             else []
         )
+        raw_deps = data.get("depends_on")
+        depends_on: list[str] = []
+        if isinstance(raw_deps, (list, tuple)):
+            seen: set[str] = set()
+            for raw_dep in raw_deps:
+                dep = str(raw_dep).strip()
+                if not dep or dep == item_id or dep in seen:
+                    continue
+                seen.add(dep)
+                depends_on.append(dep)
         return cls(
-            id=str(data.get("id", "") or f"t{id(data) % 10000}"),
+            id=item_id,
             title=str(data.get("title", "") or ""),
             status=status if status in VALID_STATUS else "pending",
             evidence=str(data.get("evidence", "") or ""),
             detail=str(data.get("detail", "") or ""),
             requirement_ids=requirement_ids,
+            depends_on=depends_on,
         )
 
 
@@ -211,6 +227,8 @@ class TaskState:
                 # 不该把已有绑定清掉（``from_dict`` 缺字段得到的是空列表）。
                 if "requirement_ids" in raw:
                     existing.requirement_ids = list(item.requirement_ids)
+                if "depends_on" in raw:
+                    existing.depends_on = list(item.depends_on)
             else:
                 by_id[item.id] = item
                 order.append(item.id)

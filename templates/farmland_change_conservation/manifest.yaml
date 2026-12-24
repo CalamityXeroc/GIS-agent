@@ -1,0 +1,80 @@
+id: farmland_change_conservation
+name: 两期耕地/生态红线变化与占补守恒台账
+description: >-
+  口径：前后两期分类土地利用栅格（整数编码）→ 以基期栅格为严格参考格网执行 NEAREST 分类近邻对齐
+  （锁定 categorical + nearest，0 插值伪地类编码 + 格网相位残差硬校验 + 双引擎交叉复核）
+  → 计算两期土地利用转移矩阵长表与透视矩阵（行列边际与总面积零误差守恒审计 + 交叉复核）
+  → 模块 D 无头出版级唯一值专题图（含 .spec.json 与合规边车）。
+  全程零 ArcGIS Pro 依赖。不自动修改输入地类编码映射表，不做行政耕地质量等别折算。
+version: "1.0"
+backend: [gdal]
+
+data:
+  pre_landuse:
+    type: raster
+    required: true
+    purpose: 基期（前期）整数分类土地利用栅格（GeoTIFF），作为统一对齐的参考坐标系与基准格网
+  post_landuse:
+    type: raster
+    required: true
+    purpose: 末期（后期）整数分类土地利用栅格（GeoTIFF）；允许与基期不同分辨率或偏移原点，模板强制 NEAREST 对齐
+  area_unit:
+    type: string
+    required: false
+    default: km2
+    purpose: 转移矩阵面积汇总单位（km2 / ha / m2，默认 km2）
+  map_title:
+    type: string
+    required: false
+    default: 两期土地利用变化对齐与占补守恒图
+    purpose: 无头出版级专题图主标题
+
+pipeline:
+  - id: align_post
+    kind: primitive
+    primitive_id: align_and_resample_raster
+    params:
+      src_raster: $data.post_landuse
+      dst_raster: $out/post_aligned.tif
+      reference_raster: $data.pre_landuse
+      resampling: nearest
+      data_nature: categorical
+      cross_check: true
+  - id: transition
+    kind: primitive
+    primitive_id: landuse_transition_matrix
+    params:
+      pre_raster: $data.pre_landuse
+      post_raster: $steps.align_post.output
+      out_csv: $out/transition_matrix.csv
+      auto_align: false
+      area_unit: $data.area_unit
+      out_pivot_csv: $out/transition_pivot.csv
+      cross_check: true
+  - id: change_map
+    kind: create_map
+    params:
+      layers: [$steps.align_post.output]
+      output_path: $out/landuse_change_map.png
+      title: $data.map_title
+      mode: unique
+      backend: python
+      audience: internal
+      watermark: 内部评估·未送审
+
+assertions:
+  - type: file_exists
+    path: $out/post_aligned.tif
+  - type: file_exists
+    path: $out/transition_matrix.csv
+  - type: file_exists
+    path: $out/transition_pivot.csv
+  - type: file_exists
+    path: $out/landuse_change_map.png
+  - type: file_exists
+    path: $out/landuse_change_map.spec.json
+  - type: file_exists
+    path: $out/landuse_change_map.compliance.json
+  - type: feature_count_gt
+    path: $out/transition_matrix.csv
+    value: 0

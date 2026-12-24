@@ -3,6 +3,7 @@ name: 裁剪（Clip）
 description: 用一个面图层裁剪另一个图层，保留落在裁剪范围内的部分（属性不变）。常用于把研究区限定到目标范围。
 domain: overlay
 category: overlay
+backend: [arcpy, gdal]
 triggers: [裁剪, clip, 裁切, 限定范围, 裁出, 研究区]
 preconditions:
   - 两图层坐标系一致（不一致先投影）
@@ -61,6 +62,68 @@ code_template: |
       "input_count": int(arcpy.management.GetCount(input_path)[0]),
   })
   print(f"Clip done: {count} features (from {arcpy.management.GetCount(input_path)[0]})")
+code_template_gdal: |
+  # GDAL 版：语义对齐 arcpy 版（CRS 校验 / gpd.clip / 剔空几何 / .gpkg、x.gpkg/layer、.shp）
+  import os, re, geopandas as gpd, pyogrio
+
+  input_path, clip_path, output_path = {{input_path}}, {{clip_path}}, {{output_path}}
+  _LAYERED = re.compile(r"^(.*\.(?:gdb|gpkg|sqlite))[\\/](.+)$", re.IGNORECASE)
+  _GDB_OUT = re.compile(r"^.*\.gdb(?:[\\/].*)?$", re.IGNORECASE)
+  _GPKG_OUT = re.compile(r"^(.*\.gpkg)[\\/]([^\\/]+)$", re.IGNORECASE)
+  _DRV = {".gpkg": "GPKG", ".shp": "ESRI Shapefile"}
+
+  def _read(path, what):
+      p = str(path)
+      m = _LAYERED.match(p)
+      if m and os.path.exists(m.group(1)):
+          ds, lyr = m.group(1), m.group(2)
+          for name in dict.fromkeys([lyr] + ([re.split(r"[\\/]", lyr)[-1]] if ds.lower().endswith(".gdb") else [])):
+              try: return gpd.read_file(ds, layer=name, engine="pyogrio")
+              except pyogrio.errors.DataLayerError: continue
+          raise ValueError(f"{what} {ds} 无图层 {lyr!r}")
+      if not os.path.exists(p): raise ValueError(f"{what}不存在: {p}")
+      if os.path.isdir(p) or p.lower().endswith((".gpkg", ".gdb")):
+          ls = pyogrio.list_layers(p)
+          if len(ls) != 1: raise ValueError(f"{what} {p} 含 {len(ls)} 个图层，请指明图层（如 {p}/图层名）")
+          return gpd.read_file(p, layer=str(ls[0][0]), engine="pyogrio")
+      return gpd.read_file(p, engine="pyogrio")
+
+  def _same_crs(c1, c2):
+      if c1 is None or c2 is None: return False
+      for kw in ({}, {"min_confidence": 20}):
+          e1, e2 = c1.to_epsg(**kw), c2.to_epsg(**kw)
+          if e1 is not None and e1 == e2: return True
+      return bool(c1.equals(c2, ignore_axis_order=True))
+
+  p = str(output_path)
+  if _GDB_OUT.match(p): raise ValueError(f"GDAL 版输出不支持 .gdb（收到 {p!r}）：请用 arcpy 后端")
+  mg = _GPKG_OUT.match(p)
+  if mg: out_ds, out_ext, out_lyr, is_sub = mg.group(1), ".gpkg", mg.group(2), True
+  else:
+      out_ds, out_ext, is_sub = p, os.path.splitext(p)[1].lower(), False
+      if out_ext not in _DRV: raise ValueError(f"GDAL 版输出只支持 .gpkg / .shp（收到 {p!r}）")
+      bn = os.path.splitext(os.path.basename(p))[0]
+      out_lyr = ("lyr_" + bn) if (out_ext == ".gpkg" and bn.lower().startswith("gpkg")) else bn
+
+  in_gdf, clip_gdf = _read(input_path, "输入数据"), _read(clip_path, "裁剪范围")
+  if in_gdf.crs is None or clip_gdf.crs is None or not _same_crs(in_gdf.crs, clip_gdf.crs):
+      raise ValueError(f"坐标系缺失或不一致（{in_gdf.crs} vs {clip_gdf.crs}），请先统一投影")
+  in_count = int(len(in_gdf))
+  if clip_gdf.crs != in_gdf.crs: clip_gdf = clip_gdf.set_crs(in_gdf.crs, allow_override=True)
+  clipped = gpd.clip(in_gdf[in_gdf.geometry.notna() & ~in_gdf.geometry.is_empty],
+                     clip_gdf[clip_gdf.geometry.notna() & ~clip_gdf.geometry.is_empty])
+  clipped = clipped[clipped.geometry.notna() & ~clipped.geometry.is_empty].reset_index(drop=True)
+  count = int(len(clipped))
+  if count == 0: raise ValueError("裁剪结果为空：请检查两图层是否空间重叠、坐标系是否一致")
+
+  os.makedirs(os.path.dirname(os.path.abspath(out_ds)), exist_ok=True)
+  if os.path.exists(out_ds) and not is_sub:
+      for f in ([os.path.splitext(out_ds)[0] + e for e in (".shp",".shx",".dbf",".prj",".cpg",".qix")] if out_ext == ".shp" else [out_ds]):
+          if os.path.exists(f): os.remove(f)
+  clipped.to_file(out_ds, driver=_DRV[out_ext], engine="pyogrio", **({"layer": out_lyr} if out_ext == ".gpkg" else {}))
+  set_result({"output": str(output_path), "feature_count": count,
+              "extent": [float(v) for v in clipped.total_bounds], "input_count": in_count})
+  print(f"Clip done: {count} features (from {in_count})")
 validation:
   - type: vector_exists
     path: "{{output_path}}"

@@ -13,11 +13,14 @@ ArcPy 内核、workspace、CodeRunner 仍然共享：内核是单例 + 串行执
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 from ..review import (
     ReviewClaim,
@@ -25,6 +28,8 @@ from ..review import (
     assertion_catalog,
     parse_review_payload,
 )
+from ..runtime.fast_geo_runner import FastGeoRunner
+from ..runtime.router import DualEngineRunner
 from ..trace.recorder import RunRecorder
 from .loop import AgentLoop
 from .state import Observation
@@ -201,6 +206,8 @@ class SubtaskResult:
     error: str = ""
     #: 子代理跑的时候内核被看门狗硬杀并重启过（父的内核变量已丢）
     kernel_restarted: bool = False
+    #: 执行模式（``parallel_fast_geo`` / ``sequential_fast_geo`` / ``sequential_arcpy_safe``）
+    execution_mode: str = ""
     #: 回给父的观察体上限（``engine.subagent_result_max_chars``）
     max_chars: int = 4000
 
@@ -209,7 +216,7 @@ class SubtaskResult:
         return self.status == "completed"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "subtask_id": self.subtask_id,
             "status": self.status,
             "summary": self.summary,
@@ -222,6 +229,9 @@ class SubtaskResult:
             "error": self.error,
             "kernel_restarted": self.kernel_restarted,
         }
+        if self.execution_mode:
+            payload["execution_mode"] = self.execution_mode
+        return payload
 
     def to_observation(self) -> Observation:
         """转成父代理看到的那条工具返回。
@@ -290,8 +300,179 @@ class SubAgentRunner:
         self.review_exec_timeout = max(60.0, float(review_exec_timeout_seconds or 300.0))
         self._used = 0
         self._reviews = 0
+        self._lock = threading.Lock()
+        self._emit_lock = threading.Lock()
 
     # ------------------------------------------------------------------ public
+    def can_run_parallel(
+        self, subtasks: Sequence[Mapping[str, Any]] | None = None
+    ) -> bool:
+        """当前父执行器是否处于无 ArcPy 独占锁的安全并发路径（FastGeo/GDAL）。"""
+        runner = getattr(self.parent, "code_runner", None)
+        if runner is None:
+            return False
+        if isinstance(runner, FastGeoRunner):
+            return True
+        if isinstance(runner, DualEngineRunner):
+            fast = getattr(runner, "fast", None)
+            if not isinstance(fast, FastGeoRunner):
+                return False
+            items = list(subtasks or [])
+            explicit_backends = [
+                str(item.get("backend") or "").strip().lower()
+                for item in items
+                if isinstance(item, Mapping) and str(item.get("backend") or "").strip()
+            ]
+            if any(b == "arcpy" for b in explicit_backends):
+                return False
+            if items and len(explicit_backends) == len(items) and all(
+                b == "fast_geo" for b in explicit_backends
+            ):
+                return True
+            if bool(getattr(runner, "prefer_fast_geo", False)):
+                return True
+            arcpy_state = str(getattr(getattr(runner, "arcpy", None), "kernel_state", "") or "")
+            return arcpy_state == "unavailable"
+        return False
+
+    def _spawn_isolated_fast_geo_runner(self, state_dir: Path) -> FastGeoRunner:
+        """为并发子代理新实例化独立 ``FastGeoRunner``（绝不共享进程或命名空间）。"""
+        parent_runner = getattr(self.parent, "code_runner", None)
+        base: Any = None
+        if isinstance(parent_runner, FastGeoRunner):
+            base = parent_runner
+        elif isinstance(parent_runner, DualEngineRunner) and isinstance(
+            getattr(parent_runner, "fast", None), FastGeoRunner
+        ):
+            base = parent_runner.fast
+        ws = Path(getattr(base, "workspace", self.parent.workspace)) if base is not None else self.parent.workspace
+        py_exec = (getattr(base, "python_executable", None) or None) if base is not None else None
+        base_timeout = float(getattr(base, "exec_timeout", self.exec_timeout) or self.exec_timeout) if base is not None else self.exec_timeout
+        startup_timeout = float(getattr(base, "startup_timeout", 30.0) or 30.0) if base is not None else 30.0
+        ws_jail = bool(getattr(base, "workspace_jail", True)) if base is not None else True
+        return FastGeoRunner(
+            workspace=ws,
+            python_executable=py_exec,
+            state_dir=state_dir,
+            exec_timeout=min(base_timeout, self.exec_timeout),
+            startup_timeout=startup_timeout,
+            workspace_jail=ws_jail,
+        )
+
+    def run_parallel(
+        self,
+        subtasks: Sequence[Mapping[str, Any]],
+        *,
+        max_parallel: int = 3,
+    ) -> list[SubtaskResult]:
+        """批量执行子任务：FastGeo 无 Pro 路径并发隔离，ArcPy 路径强制串行。"""
+        items = list(subtasks or [])
+        if not items:
+            return []
+        can_parallel = self.can_run_parallel(items)
+        cap = max(1, min(int(max_parallel or 3), 3))
+
+        results: list[SubtaskResult | None] = [None] * len(items)
+        runnable: list[tuple[int, str, Mapping[str, Any]]] = []
+        with self._lock:
+            for idx, raw in enumerate(items):
+                self._used += 1
+                sid = f"sa{self._used}"
+                if self._used > self.max_per_run:
+                    results[idx] = SubtaskResult(
+                        subtask_id=sid,
+                        status="refused",
+                        summary=f"本次运行最多派 {self.max_per_run} 个子代理，已达上限，剩下的请自己做。",
+                        error="subagent limit reached",
+                    )
+                    continue
+                task_text = str((raw or {}).get("task") or "").strip() if isinstance(raw, Mapping) else ""
+                if len(task_text) < 10:
+                    results[idx] = SubtaskResult(
+                        subtask_id=sid,
+                        status="refused",
+                        summary="task 太短：子代理看不到你的对话，任务必须自包含",
+                        error="task must be self-contained",
+                    )
+                    continue
+                runnable.append((idx, sid, raw))
+
+        if can_parallel and len(runnable) > 1 and cap > 1:
+            mode = "parallel_fast_geo"
+        elif can_parallel:
+            mode = "sequential_fast_geo"
+        else:
+            mode = "sequential_arcpy_safe"
+
+        for idx, res in enumerate(results):
+            if res is not None and not res.execution_mode:
+                res.execution_mode = mode
+
+        def _run_one(entry: tuple[int, str, Mapping[str, Any]]) -> tuple[int, SubtaskResult]:
+            idx, sid, raw = entry
+            task_text = str(raw.get("task") or "").strip()
+            acceptance = str(raw.get("acceptance") or "")
+            max_turns = raw.get("max_turns")
+            tools = raw.get("tools")
+            if mode == "parallel_fast_geo":
+                sub_state_dir = self.parent.workspace / ".gis_agent" / "subagents" / sid
+                sub_state_dir.mkdir(parents=True, exist_ok=True)
+                isolated_runner = self._spawn_isolated_fast_geo_runner(sub_state_dir)
+                try:
+                    res = self._execute(
+                        sid=sid,
+                        task=task_text,
+                        acceptance=acceptance,
+                        max_turns=max_turns,
+                        tools=tools,
+                        role_preamble=ROLE_PREAMBLE,
+                        kind="子代理",
+                        timeout_seconds=self.timeout_seconds,
+                        exec_timeout=self.exec_timeout,
+                        result_max_chars=self.result_max_chars,
+                        code_runner_override=isolated_runner,
+                        state_dir_override=sub_state_dir,
+                        execution_mode=mode,
+                    )
+                finally:
+                    try:
+                        isolated_runner.shutdown()
+                    except Exception:
+                        logger.warning("failed to shutdown isolated FastGeoRunner for %s", sid)
+                return idx, res
+            res = self._execute(
+                sid=sid,
+                task=task_text,
+                acceptance=acceptance,
+                max_turns=max_turns,
+                tools=tools,
+                role_preamble=ROLE_PREAMBLE,
+                kind="子代理",
+                timeout_seconds=self.timeout_seconds,
+                exec_timeout=self.exec_timeout,
+                result_max_chars=self.result_max_chars,
+                execution_mode=mode,
+            )
+            return idx, res
+
+        if mode == "parallel_fast_geo":
+            workers = min(cap, len(runnable))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_run_one, entry) for entry in runnable]
+                for fut in concurrent.futures.as_completed(futures):
+                    idx, res = fut.result()
+                    if not res.execution_mode:
+                        res.execution_mode = mode
+                    results[idx] = res
+        else:
+            for entry in runnable:
+                idx, res = _run_one(entry)
+                if not res.execution_mode:
+                    res.execution_mode = mode
+                results[idx] = res
+
+        return [r for r in results if r is not None]
+
     def run(
         self,
         *,
@@ -301,9 +482,11 @@ class SubAgentRunner:
         tools: list[str] | None = None,
     ) -> SubtaskResult:
         """跑一段子任务；任何失败都折成 ``SubtaskResult``，不抛异常。"""
-        self._used += 1
-        sid = f"sa{self._used}"
-        if self._used > self.max_per_run:
+        with self._lock:
+            self._used += 1
+            sid = f"sa{self._used}"
+            over_limit = self._used > self.max_per_run
+        if over_limit:
             return SubtaskResult(
                 subtask_id=sid,
                 status="refused",
@@ -376,6 +559,9 @@ class SubAgentRunner:
         timeout_seconds: float,
         exec_timeout: float,
         result_max_chars: int,
+        code_runner_override: Any | None = None,
+        state_dir_override: Path | None = None,
+        execution_mode: str = "",
     ) -> SubtaskResult:
         budget = self._clamp_turns(max_turns or self.max_turns)
         deadline_budget = self._deadline_budget(timeout_seconds)
@@ -385,6 +571,7 @@ class SubAgentRunner:
                 status="refused",
                 summary=f"父任务剩余时间不足（{deadline_budget:.0f}s），{kind}来不及跑完，请自己完成。",
                 error="insufficient parent budget",
+                execution_mode=execution_mode,
             )
             self._emit_end(sid, result)
             return result
@@ -406,6 +593,7 @@ class SubAgentRunner:
                 status="refused",
                 summary=f"{kind}的工具表为空（tools 收窄过度），请放宽 tools 或自己完成。",
                 error="empty tool subset",
+                execution_mode=execution_mode,
             )
             self._emit_end(sid, result)
             return result
@@ -439,6 +627,17 @@ class SubAgentRunner:
         # 不能直接复用父的 ctx：run() 会把 context.state 覆盖成子状态，
         # 父的工具随后读到的就是子状态了。
         context = replace(self.parent.context) if isinstance(self.parent.context, EngineContext) else self.parent.context
+        if isinstance(context, EngineContext):
+            context.extra = dict(context.extra)
+            if state_dir_override is not None:
+                context.extra["subagent_state_dir"] = str(state_dir_override)
+                context.provenance = None
+        active_runner = code_runner_override if code_runner_override is not None else self.parent.code_runner
+        if code_runner_override is not None:
+            try:
+                context.code_runner = code_runner_override
+            except Exception:
+                pass
         # execute_code 的默认超时取的是 ctx.exec_timeout，不只是 config
         try:
             context.exec_timeout = config.exec_timeout
@@ -453,7 +652,7 @@ class SubAgentRunner:
             llm_client=self.parent.llm,
             registry=self.parent.registry.subset(allowed),
             context=context,
-            code_runner=self.parent.code_runner,
+            code_runner=active_runner,
             catalog=self.parent.catalog,
             # 验收交给父代理：子层的 finish 若跑父的 Verifier，会拿**父任务的整任务要求**
             # 去判一段子任务（还要对整个 output/ 做结构体检），子任务必然被拒 3 次后记 failed。
@@ -475,7 +674,7 @@ class SubAgentRunner:
             else None
         )
         tokens_before = _usage_total(self.parent.llm)
-        kernel_before = getattr(self.parent.code_runner, "_kernel", None)
+        kernel_before = getattr(active_runner, "_kernel", None)
         started = time.monotonic()
         try:
             state = child.run(task, requirements=requirements, reset_runner=False, persist_state=False)
@@ -507,9 +706,11 @@ class SubAgentRunner:
             # 看门狗硬杀内核后 CodeRunner 会重建一个新的：父的内核变量已经没了，
             # 这个信号必须回给父，否则它会拿旧变量名继续写代码然后连错几次。
             kernel_restarted=(
-                kernel_before is not None
-                and getattr(self.parent.code_runner, "_kernel", None) is not kernel_before
+                code_runner_override is None
+                and kernel_before is not None
+                and getattr(active_runner, "_kernel", None) is not kernel_before
             ),
+            execution_mode=execution_mode,
             max_chars=result_max_chars,
         )
         self._emit_end(sid, result)
@@ -550,7 +751,8 @@ class SubAgentRunner:
         emit = getattr(self.parent, "_emit", None)
         if callable(emit):
             try:
-                emit(event, payload)
+                with self._emit_lock:
+                    emit(event, payload)
             except Exception:  # pragma: no cover - 事件只是展示
                 pass
 

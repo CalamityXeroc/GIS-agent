@@ -7,16 +7,27 @@ import {
   FolderOpen,
   ListChecks,
   LoaderCircle,
+  MapPin,
   Play,
+  ShieldCheck,
   Target,
   Terminal,
+  X,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 
+import { useGisStore } from '@/components/gis/store'
 import { Button } from '@/components/ui/button'
 import { TitledCard } from '@/components/ui/titled-card'
-import { ApiError, createRun, getConfig } from '@/lib/api'
+import {
+  ApiError,
+  createRun,
+  getConfig,
+  type PermissionMode,
+  type RunProfile,
+  type ViewportContext,
+} from '@/lib/api'
 import {
   helpText,
   matchSlashCommands,
@@ -31,6 +42,80 @@ const INPUT_CLASS =
   'w-full rounded-md border border-border bg-background px-3 text-sm text-foreground outline-none placeholder:text-muted-foreground/70 focus:border-primary/50'
 
 const HINT_CLASS = 'text-[11px] text-muted-foreground'
+
+const PROFILE_OPTIONS: Array<{ value: RunProfile; label: string; desc: string }> = [
+  { value: 'standard', label: '常规', desc: '单路径快速交付' },
+  { value: 'verified_single', label: '反证核验', desc: '附加守恒与反证检查' },
+  { value: 'high_assurance', label: '多路径高保障', desc: '多路径交叉核验与硬门禁' },
+]
+
+const PERMISSION_OPTIONS: Array<{ value: PermissionMode; label: string; desc: string }> = [
+  { value: 'auto', label: '正常交付', desc: '按任务要求直接写盘产物' },
+  { value: 'read-only', label: '仅分析不写盘', desc: '只读核查与问答，不改工作区' },
+  { value: 'ask', label: '写盘前询问', desc: '涉及落盘改动前请求确认' },
+]
+
+function hasViewportData(ctx: ViewportContext | null): boolean {
+  if (!ctx) return false
+  const hasBbox = Array.isArray(ctx.bbox) && ctx.bbox.length >= 4
+  const hasLayers = ctx.visible_layers.length > 0
+  const hasSelection = Object.values(ctx.selected_features).some((ids) => ids.length > 0)
+  return hasBbox || ctx.zoom !== null || hasLayers || hasSelection
+}
+
+function formatBbox(bbox: number[] | null): string {
+  if (!bbox || bbox.length < 4) return '未锁定'
+  return bbox
+    .slice(0, 4)
+    .map((val) => (Number.isFinite(val) ? val.toFixed(4) : String(val)))
+    .join(', ')
+}
+
+function selectedFeatureCount(selected: Record<string, string[]>): number {
+  return Object.values(selected).reduce((sum, ids) => sum + ids.length, 0)
+}
+
+function SegmentedChoice<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string
+  value: T
+  options: Array<{ value: T; label: string; desc: string }>
+  onChange: (next: T) => void
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card p-1"
+    >
+      {options.map((opt) => {
+        const active = opt.value === value
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            title={opt.desc}
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              'rounded-md px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+              active
+                ? 'border border-primary/40 bg-accent text-accent-foreground'
+                : 'border border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+            )}
+          >
+            {opt.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
 
 /** 留空合法（走配置默认）；只接受 ≥ 1 的整数。 */
 function maxTurnsError(raw: string): string | null {
@@ -83,8 +168,12 @@ function Switch({
  */
 export function NewRunForm() {
   const navigate = useNavigate()
+  const pendingViewport = useGisStore((state) => state.pendingViewportContext)
+  const clearPendingViewport = useGisStore((state) => state.clearPendingViewportContext)
   const [goal, setGoal] = useState('')
   const [maxTurns, setMaxTurns] = useState('')
+  const [profile, setProfile] = useState<RunProfile>('standard')
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>('auto')
   // 免确认直执行模式：存 localStorage，刷新后保持；默认关（仍弹计划卡）。
   const [autoMode, setAutoMode] = useState(() => readAutoMode())
   // 每次提交的计划卡确认开关：免确认模式关着时才显示，模式开着时整块隐藏。
@@ -173,11 +262,16 @@ export function NewRunForm() {
     setSubmitting(true)
     setError('')
     try {
+      const viewportContext = hasViewportData(pendingViewport) ? pendingViewport : undefined
       const { run } = await createRun({
         goal: next.goal,
         plan_gate: next.planGate,
+        profile,
+        permission_mode: permissionMode,
+        ...(viewportContext ? { viewport_context: viewportContext } : {}),
         ...(maxTurns.trim() ? { max_turns: Number(maxTurns.trim()) } : {}),
       })
+      if (viewportContext) clearPendingViewport()
       toast.success('已提交运行', {
         description: `run ${run.id} 已入队，正在打开实时详情…`,
       })
@@ -203,6 +297,36 @@ export function NewRunForm() {
           本机控制台 · 队列串行执行：同一时刻只跑一个 run，提交后详情页会显示排队位置与实时时间线。
         </p>
       </div>
+
+      {hasViewportData(pendingViewport) && pendingViewport ? (
+        <div
+          data-testid="attached-viewport-context"
+          className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-primary/30 bg-card px-3.5 py-2.5 text-xs"
+        >
+          <div className="flex min-w-0 items-start gap-2">
+            <MapPin className="mt-0.5 size-3.5 shrink-0 text-primary" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-medium text-foreground">已附加地图视口上下文</div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
+                <span>bbox: {formatBbox(pendingViewport.bbox)}</span>
+                {pendingViewport.zoom !== null ? <span>zoom: {pendingViewport.zoom}</span> : null}
+                <span>可见图层: {pendingViewport.visible_layers.length} 个</span>
+                <span>选中要素: {selectedFeatureCount(pendingViewport.selected_features)} 项</span>
+              </div>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={clearPendingViewport}
+            className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <X className="size-3.5" />
+            清除
+          </Button>
+        </div>
+      ) : null}
 
       <TitledCard
         title="任务目标"
@@ -390,6 +514,39 @@ export function NewRunForm() {
                 </p>
               ) : null}
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-start justify-between gap-3 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <ShieldCheck className="size-3.5 text-muted-foreground" />
+                执行档位
+              </div>
+              <p className={cn(HINT_CLASS, 'mt-1')}>
+                {PROFILE_OPTIONS.find((item) => item.value === profile)?.desc}
+              </p>
+            </div>
+            <SegmentedChoice
+              label="执行档位"
+              value={profile}
+              options={PROFILE_OPTIONS}
+              onChange={setProfile}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-start justify-between gap-3 py-3">
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-foreground">执行权限</div>
+              <p className={cn(HINT_CLASS, 'mt-1')}>
+                {PERMISSION_OPTIONS.find((item) => item.value === permissionMode)?.desc}
+              </p>
+            </div>
+            <SegmentedChoice
+              label="执行权限"
+              value={permissionMode}
+              options={PERMISSION_OPTIONS}
+              onChange={setPermissionMode}
+            />
           </div>
 
           {autoMode ? null : (

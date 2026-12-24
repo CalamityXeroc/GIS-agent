@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -768,6 +769,27 @@ def _scan_with_fast_python_subprocess(
         return None
 
 
+def _gpkg_blob_to_wkb(blob: bytes | memoryview | bytearray) -> bytes | None:
+    """剥离 GeoPackage Standard Binary Geometry 头（GPB）返回标准 WKB；空几何或损坏返回 None。"""
+    raw = bytes(blob)
+    if len(raw) < 8:
+        return None
+    if raw[:2] != b"GP":
+        return raw if len(raw) >= 5 else None
+    flags = raw[3]
+    if flags & 0x10:  # empty geometry
+        return None
+    env_code = (flags >> 1) & 0x07
+    env_sizes = {0: 0, 1: 32, 2: 48, 3: 48, 4: 64}
+    env_len = env_sizes.get(env_code)
+    if env_len is None:
+        return None
+    offset = 8 + env_len
+    if offset >= len(raw):
+        return None
+    return raw[offset:]
+
+
 def _scan_pure_python_fallback(
     path: Path,
     *,
@@ -862,6 +884,79 @@ def _scan_pure_python_fallback(
             boxes.append(bb)
             areas.append(max(0.0, area_m2))
             buckets.append(_fast_geom_bucket(all_rings, bb, max(0.0, area_m2)))
+    elif suffix == ".gpkg":
+        from ..report.filegdb_view import esri_geometry_from_wkb
+
+        conn: sqlite3.Connection | None = None
+        try:
+            try:
+                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            except sqlite3.Error:
+                conn = sqlite3.connect(str(path))
+            row_meta = conn.execute(
+                """
+                SELECT c.table_name, g.column_name
+                FROM gpkg_contents c
+                LEFT JOIN gpkg_geometry_columns g ON c.table_name = g.table_name
+                WHERE c.data_type = 'features'
+                ORDER BY c.table_name
+                LIMIT 1
+                """
+            ).fetchone()
+            if row_meta and row_meta[0] and row_meta[1]:
+                table_name = str(row_meta[0])
+                geom_col = str(row_meta[1])
+                q_table = '"' + table_name.replace('"', '""') + '"'
+                q_geom = '"' + geom_col.replace('"', '""') + '"'
+                col_rows = conn.execute(f"PRAGMA table_info({q_table})").fetchall()
+                key_cols = [
+                    str(c[1])
+                    for c in col_rows
+                    if str(c[1]).lower() in _KEY_FIELD_CANDIDATES and str(c[1]) != geom_col
+                ]
+                select_cols = [q_geom] + ['"' + k.replace('"', '""') + '"' for k in key_cols]
+                cursor = conn.execute(f"SELECT {', '.join(select_cols)} FROM {q_table}")
+                for idx, db_row in enumerate(cursor):
+                    total_count += 1
+                    attrs.append({k: db_row[pos + 1] for pos, k in enumerate(key_cols)} if key_cols else {})
+                    blob = db_row[0]
+                    if not isinstance(blob, (bytes, bytearray, memoryview)):
+                        continue
+                    wkb = _gpkg_blob_to_wkb(blob)
+                    if not wkb:
+                        continue
+                    try:
+                        g = esri_geometry_from_wkb(wkb)
+                    except Exception:
+                        continue
+                    rings = g.get("rings")
+                    if not rings:
+                        continue
+                    if len(rings) > 1:
+                        outers = [r for r in rings if _ring_signed_area(r) <= 0]
+                        if len(outers) > 1:
+                            multipart += 1
+                    if (time.monotonic() - started) < max_seconds * 0.25 and any(
+                        len(r) <= 250 and _ring_self_intersects(r) for r in rings
+                    ):
+                        self_inter += 1
+                    bb = _bbox_of_rings(rings)
+                    if bb is None:
+                        continue
+                    if is_geo:
+                        area_m2 = _polygon_area_geodesic_m2(rings)
+                    else:
+                        area_m2 = abs(sum(_ring_signed_area(r) for r in rings))
+                    poly_indices.append(idx)
+                    rings_list.append(rings)
+                    boxes.append(bb)
+                    areas.append(area_m2)
+                    buckets.append(_fast_geom_bucket(rings, bb, area_m2))
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
 
     sum_area = float(sum(areas))
     candidates = _bbox_overlap_pairs(boxes)

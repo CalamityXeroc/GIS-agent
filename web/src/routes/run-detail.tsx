@@ -6,11 +6,13 @@ import { toast } from 'sonner'
 
 import { PageHeader } from '@/components/layout/page-header'
 import { PlanDialog } from '@/components/runs/plan-dialog'
+import { RunAuditPanel } from '@/components/runs/run-audit-panel'
 import { RunStatusStrip } from '@/components/runs/run-status-strip'
 import { RunTimeline } from '@/components/runs/run-timeline'
 import { Button } from '@/components/ui/button'
 import { Empty } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { TitledCard } from '@/components/ui/titled-card'
 import { useRunStream } from '@/hooks/use-run-stream'
 import { ApiError, getRun, injectRun, isTerminal, resumeRun, stopRun } from '@/lib/api'
@@ -235,41 +237,54 @@ export function RunDetailPage() {
 
       <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
         <div className="space-y-4">
-          <RunTimeline
-            items={items}
-            connected={connected}
-            truncated={truncated}
-            loading={runQuery.isLoading}
-            finished={finished || terminal}
-          />
+          <Tabs defaultValue="timeline">
+            <TabsList aria-label="运行详情视图">
+              <TabsTrigger value="timeline">实时时间线</TabsTrigger>
+              <TabsTrigger value="audit">质量与审图审计</TabsTrigger>
+            </TabsList>
 
-          <TitledCard title="插话" meta={canInject ? '运行中可插话' : '当前不可插话'}>
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <input
-                value={injectText}
-                onChange={(event) => setInjectText(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) void handleInject()
-                }}
-                disabled={!canInject || pending === 'inject'}
-                placeholder={
-                  readonly
-                    ? '历史 run（只读），不支持插话'
-                    : canInject
-                      ? '补充一句要求，引擎下一轮读到'
-                      : 'run 未在运行'
-                }
-                className="h-9 min-w-0 flex-1 rounded-full border border-border bg-background px-4 text-xs text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
+            <TabsContent value="timeline" className="space-y-4">
+              <RunTimeline
+                items={items}
+                connected={connected}
+                truncated={truncated}
+                loading={runQuery.isLoading}
+                finished={finished || terminal}
               />
-              <Button
-                size="sm"
-                onClick={handleInject}
-                disabled={!canInject || pending === 'inject' || !injectText.trim()}
-              >
-                <Send /> {pending === 'inject' ? '发送中…' : '发送'}
-              </Button>
-            </div>
-          </TitledCard>
+
+              <TitledCard title="插话" meta={canInject ? '运行中可插话' : '当前不可插话'}>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    value={injectText}
+                    onChange={(event) => setInjectText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && !event.nativeEvent.isComposing) void handleInject()
+                    }}
+                    disabled={!canInject || pending === 'inject'}
+                    placeholder={
+                      readonly
+                        ? '历史 run（只读），不支持插话'
+                        : canInject
+                          ? '补充一句要求，引擎下一轮读到'
+                          : 'run 未在运行'
+                    }
+                    className="h-9 min-w-0 flex-1 rounded-full border border-border bg-background px-4 text-xs text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
+                  />
+                  <Button
+                    size="sm"
+                    onClick={handleInject}
+                    disabled={!canInject || pending === 'inject' || !injectText.trim()}
+                  >
+                    <Send /> {pending === 'inject' ? '发送中…' : '发送'}
+                  </Button>
+                </div>
+              </TitledCard>
+            </TabsContent>
+
+            <TabsContent value="audit">
+              <RunAuditPanel runId={run.id} />
+            </TabsContent>
+          </Tabs>
         </div>
 
         <TitledCard title="运行信息" meta={run.model || undefined}>
@@ -280,6 +295,9 @@ export function RunDetailPage() {
               <InfoRow label="结束时间" value={run.ended_at ? new Date(run.ended_at).toLocaleString('zh-CN', { hour12: false }) : '—'} />
               <InfoRow label="总耗时" value={terminal ? formatDuration(run.duration_s) : formatDuration(elapsed)} />
               <InfoRow label="验收" value={run.verdict === 'pass' ? '通过' : run.verdict === 'fail' ? '未通过' : '—'} />
+              <InfoRow label="执行档位" value={run.profile ?? 'standard'} />
+              <InfoRow label="执行权限" value={run.permission_mode ?? 'auto'} />
+              <InfoRow label="视口上下文" value={run.viewport_context ? '已附加' : '—'} />
               <InfoRow label="自动修复" value={`${run.repairs} 次`} />
               <InfoRow label="引擎 run" value={<span className="font-mono">{run.engine_run_id ?? '—'}</span>} />
               <InfoRow label="trace" value={<span className="font-mono">{run.trace_path ? run.trace_path.split(/[\\/]/).pop() : '—'}</span>} />

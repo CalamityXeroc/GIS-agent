@@ -29,6 +29,7 @@ from typing import Any, Iterable
 
 from fastapi import APIRouter, Query, Request
 
+from ..trace import analytics
 from .trace_api import TRACE_DIR, read_trace_file, summarize
 
 #: 一次最多看多少天：再多也不会有分辨率的柱子，只会更慢。
@@ -371,6 +372,78 @@ def summary(
     }
 
 
+def diagnostics(
+    workspace: str | Path,
+    days: int = 7,
+    *,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """失败与成本诊断聚合（复用 ``trace/analytics.py``，纯只读、坏行不 500）。"""
+    days = max(1, min(int(days), MAX_DAYS))
+    end_date = today or date.today()
+    since_date = end_date - timedelta(days=days - 1)
+    since_dt = datetime.combine(since_date, datetime.min.time()).astimezone()
+    runs = analytics.load_runs(Path(workspace) / TRACE_DIR, since=since_dt)
+
+    breakdown = analytics.error_breakdown(runs)
+    top_errors = [
+        {
+            "type": row["type"],
+            "label": row["title"],
+            "count": row["count"],
+            "covered_count": row["covered_count"],
+            "coverage_ratio": round(row["covered_count"] / row["count"], 4) if row["count"] else 0.0,
+            "covered": row["covered"],
+            "tools": row["tools"],
+            "sample_tasks": row["tasks"],
+            "memory_keys": row["memory_keys"],
+        }
+        for row in breakdown
+    ]
+
+    model_records: list[dict[str, Any]] = []
+    for run in runs:
+        models: dict[str, int] = {}
+        model_calls: dict[str, int] = {}
+        model_cached: dict[str, int] = {}
+        model_prompt: dict[str, int] = {}
+        for event in run.get("events") or []:
+            if event.get("event") != "llm_result":
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            usage = payload.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            model = str(payload.get("model") or "unknown")
+            prompt = int(usage.get("prompt_tokens") or 0)
+            completion = int(usage.get("completion_tokens") or 0)
+            used = int(usage.get("total_tokens") or (prompt + completion) or 0)
+            hit = int(usage.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+            models[model] = models.get(model, 0) + used
+            model_calls[model] = model_calls.get(model, 0) + 1
+            model_cached[model] = model_cached.get(model, 0) + hit
+            model_prompt[model] = model_prompt.get(model, 0) + prompt
+        model_records.append(
+            {
+                "models": models,
+                "model_calls": model_calls,
+                "model_cached": model_cached,
+                "model_prompt": model_prompt,
+            }
+        )
+
+    return {
+        "window_days": days,
+        "run_count": len(runs),
+        "bad_lines": analytics.bad_line_count(runs),
+        "total_failures": sum(row["count"] for row in breakdown),
+        "top_errors": top_errors,
+        "model_cost_breakdown": _models(model_records),
+    }
+
+
 def build_router(workspace: str | Path, config_path: str | Path | None = None) -> APIRouter:
     ws = Path(workspace)
     router = APIRouter()
@@ -386,5 +459,9 @@ def build_router(workspace: str | Path, config_path: str | Path | None = None) -
     def get_health(request: Request) -> dict[str, Any]:
         manager = getattr(request.app.state, "jobs", None)
         return health(ws, config_path, manager)
+
+    @router.get("/api/metrics/diagnostics")
+    def get_diagnostics(days: int = Query(7, ge=1, le=MAX_DAYS)) -> dict[str, Any]:
+        return diagnostics(ws, days)
 
     return router

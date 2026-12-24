@@ -367,7 +367,7 @@ def describe_gpkg(path: str | Path) -> list[dict[str, Any]]:
 
 
 def describe_vector(path: str | Path) -> dict[str, Any] | list[dict[str, Any]]:
-    """按后缀分派：``.kml`` / ``.gpkg`` / ``.geojson``。"""
+    """按后缀分派：``.kml`` / ``.gpkg`` / ``.geojson`` / ``.parquet`` / ``.geoparquet``。"""
     suffix = Path(path).suffix.lower()
     if suffix == ".kml":
         return describe_kml(path)
@@ -375,4 +375,10 @@ def describe_vector(path: str | Path) -> dict[str, Any] | list[dict[str, Any]]:
         return describe_gpkg(path)
     if suffix in {".geojson", ".json"}:
         return describe_geojson(path)
-    raise IngestError(f"不支持直读的矢量格式：{suffix or '(无后缀)'}（只认 .kml / .gpkg / .geojson）")
+    if suffix in {".parquet", ".geoparquet"}:
+        from .cloud_native import describe_geoparquet
+
+        return describe_geoparquet(path)
+    raise IngestError(
+        f"不支持直读的矢量格式：{suffix or '(无后缀)'}（只认 .kml / .gpkg / .geojson / .parquet / .geoparquet）"
+    )

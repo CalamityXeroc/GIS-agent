@@ -7,12 +7,18 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .llm_client import EngineLLMClient, EngineLLMConfig, default_config_path
 from .ttc_config import apply_profile, resolve_profile
 from .loop import AgentLoop, LoopConfig
-from .tools import REVIEW_TOOL_NAMES, EngineContext, build_default_registry
+from .tools import (
+    ADVANCED_MAP_TOOL_NAMES,
+    REVIEW_TOOL_NAMES,
+    TEMPLATE_TOOL_NAMES,
+    EngineContext,
+    build_default_registry,
+)
 from .verifier import Verifier
 
 logger = logging.getLogger(__name__)
@@ -34,8 +40,15 @@ class EngineBundle:
     templates: Any = None
     #: 数据目录后台预热器（``None`` = 启动时已同步扫完）
     prewarmer: Any = None
+    #: 外部 MCP Client 管理器（默认 ``None`` = 未配置任何外部 MCP server，零开销）
+    mcp_manager: Any = None
 
     def close(self) -> None:
+        try:
+            if self.mcp_manager is not None:
+                self.mcp_manager.close()
+        except Exception:
+            pass
         try:
             if self.code_runner is not None:
                 self.code_runner.shutdown()
@@ -250,9 +263,68 @@ def _resolve_run_deadline(
     return 7200.0
 
 
+def _resolve_tool_surface(
+    engine_cfg: dict[str, Any], engine_overrides: dict[str, Any] | None
+) -> str:
+    """解析运行时工具面口径：overrides > 环境变量 GIS_AGENT_TOOL_SURFACE > engine_cfg > 'slim'。"""
+    overrides = engine_overrides or {}
+    candidates = (
+        overrides.get("tool_surface"),
+        os.environ.get("GIS_AGENT_TOOL_SURFACE"),
+        engine_cfg.get("tool_surface"),
+    )
+    for raw in candidates:
+        if raw is None:
+            continue
+        text = str(raw).strip().lower()
+        if text in ("slim", "full"):
+            return text
+    return "slim"
+
+
+def _workspace_has_aprx(ws: Path) -> bool:
+    """有限深度（≤2 层，仅 ws / ws/input / ws/output）检测工作区是否已有 .aprx 工程文件。"""
+    roots = (ws, ws / "input", ws / "output")
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for entry in root.iterdir():
+                name = entry.name
+                if entry.is_file() and name.lower().endswith(".aprx"):
+                    return True
+                # 仅在 input/ 与 output/ 下再看 1 层子目录（相对 ws 深度 ≤2），跳过 .gis_agent / .gdb
+                if root != ws and entry.is_dir() and not name.startswith(".") and not name.lower().endswith(".gdb"):
+                    try:
+                        for sub in entry.iterdir():
+                            if sub.is_file() and sub.name.lower().endswith(".aprx"):
+                                return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
+def _resolve_auto_extract_mode(engine_cfg: dict[str, Any], *, is_full: bool) -> bool | str:
+    raw = engine_cfg.get("auto_extract_requirements")
+    if raw is None:
+        return True if is_full else "auto"
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text == "auto":
+        return "auto"
+    if text in ("false", "0", "no", "off"):
+        return False
+    if text in ("true", "1", "yes", "on"):
+        return True
+    return bool(raw)
+
+
 def build_engine(
-    *,
     workspace: str | Path,
+    *,
     config_path: str | Path | None = None,
     python_executable: str | None = None,
     refresh_catalog: bool = True,
@@ -287,7 +359,19 @@ def build_engine(
     # DAIR-565 §1.1：先解析三车道档位，再套任务级覆写。A 道（standard）锁
     # best_of_n=1 / effort=low，C 道（high_assurance）锁 effort=max；口径混用
     # 会让「领先 50%+」的基准数字作废，所以这一步必须早于 loop/LLM 构造。
-    profile = resolve_profile(engine_cfg)
+    profile_cfg = engine_cfg
+    override_profiles = (
+        engine_overrides.get("profiles")
+        if engine_overrides and isinstance(engine_overrides.get("profiles"), Mapping)
+        else None
+    )
+    if override_profiles:
+        base_profiles = engine_cfg.get("profiles") if isinstance(engine_cfg.get("profiles"), Mapping) else {}
+        profile_cfg = {**engine_cfg, "profiles": {**base_profiles, **override_profiles}}
+    profile = resolve_profile(
+        profile_cfg,
+        override_profile=(engine_overrides.get("profile") if engine_overrides else None),
+    )
     engine_cfg = {
         **engine_cfg,
         **{k: v for k, v in profile.engine_overrides().items() if v is not None},
@@ -304,6 +388,19 @@ def build_engine(
     exec_timeout = min(raw_exec_timeout, max_exec_timeout) if max_exec_timeout > 0 else raw_exec_timeout
     # 双引擎（DAIR-567 5a）：默认 FastGeoRunner 主通道 + ArcPy 按需懒启动。
     # ``dual_engine=False`` 完全退回旧的单 ArcPy 内核行为。
+    from .hooks import HookRegistry
+    from .security import PermissionGate, resolve_permission_mode
+
+    permission_mode = resolve_permission_mode(engine_cfg, engine_overrides)
+    workspace_jail = bool(engine_cfg.get("workspace_jail", True))
+    permission_gate = PermissionGate(
+        mode=permission_mode,
+        workspace=ws,
+        workspace_jail=workspace_jail,
+        approval_callback=engine_cfg.get("approval_callback"),
+    )
+    hooks = HookRegistry.load_workspace_hooks(ws, extra_specs=engine_cfg.get("hooks"))
+
     if bool(engine_cfg.get("dual_engine", True)):
         code_runner = DualEngineRunner(
             workspace=ws,
@@ -313,6 +410,7 @@ def build_engine(
             allow_subprocess_fallback=bool(engine_cfg.get("allow_subprocess_fallback", True)),
             prefer_fast_geo=bool(engine_cfg.get("fast_geo_first", True)),
             fast_python_executable=str(engine_cfg.get("fast_geo_python") or "") or None,
+            workspace_jail=workspace_jail,
         )
     else:
         code_runner = CodeRunner(
@@ -364,9 +462,48 @@ def build_engine(
         carto_critic_enabled=bool(engine_cfg.get("carto_critic_enabled", False)),
     )
     registry = build_default_registry()
+    tool_surface = _resolve_tool_surface(engine_cfg, engine_overrides)
+    is_full = tool_surface == "full"
+
+    def _cfg_or(key: str, default: Any) -> Any:
+        val = engine_cfg.get(key)
+        return default if val is None else val
+
+    skills_include_global = bool(_cfg_or("skills_include_global", is_full))
+    skills_max = int(_cfg_or("skills_max", 40 if is_full else 8))
+    prompt_include_recipe_catalog = bool(_cfg_or("prompt_include_recipe_catalog", is_full))
+    prompt_include_recipe_plan = bool(_cfg_or("prompt_include_recipe_plan", is_full))
+    recipe_miss_hint = bool(_cfg_or("recipe_miss_hint", is_full))
+    recipe_soft_hint_enabled = bool(_cfg_or("recipe_soft_hint_enabled", is_full))
+    auto_extract_min_goal_chars = int(_cfg_or("auto_extract_min_goal_chars", 1200))
+    auto_extract_requirements = _resolve_auto_extract_mode(engine_cfg, is_full=is_full)
+    if is_full:
+        max_repairs = int(_cfg_or("max_repairs", 4))
+    else:
+        ov_repairs = (engine_overrides or {}).get("max_repairs")
+        if ov_repairs is not None:
+            max_repairs = int(ov_repairs)
+        elif engine_cfg.get("slim_max_repairs") is not None:
+            max_repairs = int(engine_cfg["slim_max_repairs"])
+        else:
+            raw_repairs = engine_cfg.get("max_repairs")
+            # 旧本地 config/llm_config.json 默认写 max_repairs=4；slim 模式下默认封顶为 1
+            # （0 仍尊重为 0），如需放大可通过 engine_overrides 或 slim_max_repairs 显式开启。
+            max_repairs = min(int(raw_repairs), 1) if raw_repairs is not None else 1
+
     # 子代理默认关：它是真金白银的 token，不该偷偷开。关掉时把工具从表里
     # **剔除**而不是留着报错——留着模型会白花一轮去调一个不可用的工具。
-    subagent_enabled = bool(engine_cfg.get("subagent_enabled", False))
+    # slim 面下除非显式通过 engine_overrides / subagent_in_slim / high_assurance 开启，
+    # 否则不自动塞入 delegate，避免旧本地配置中的 subagent_enabled 撑破瘦身工具面。
+    raw_subagent_enabled = bool(engine_cfg.get("subagent_enabled", False))
+    if is_full:
+        subagent_enabled = raw_subagent_enabled
+    else:
+        subagent_enabled = raw_subagent_enabled and (
+            bool((engine_overrides or {}).get("subagent_enabled"))
+            or bool(engine_cfg.get("subagent_in_slim", False))
+            or profile.name == "high_assurance"
+        )
     if not subagent_enabled:
         registry = registry.subset([name for name in registry.names() if name != "delegate"])
     # 双复核同理：默认关。关掉时 assertion_check / review_result 都不进工具表，
@@ -378,6 +515,45 @@ def build_engine(
     primitives_enabled = bool(engine_cfg.get("primitives_enabled", True))
     if not primitives_enabled:
         registry = registry.subset([name for name in registry.names() if name != "run_primitive"])
+
+    if not is_full:
+        hidden_tools: set[str] = set()
+        if not bool(engine_cfg.get("templates_in_agent_tools", False)):
+            hidden_tools |= set(TEMPLATE_TOOL_NAMES)
+        if not bool(engine_cfg.get("skills_tool_always", False)):
+            from ..skills.catalog import discover_skills
+
+            if not discover_skills(ws, include_global=skills_include_global):
+                hidden_tools.add("run_skill")
+        if not bool(engine_cfg.get("advanced_map_tools", False)) and not _workspace_has_aprx(ws):
+            hidden_tools |= set(ADVANCED_MAP_TOOL_NAMES)
+        raw_ask_user = engine_cfg.get("ask_user_enabled")
+        ask_user_enabled = (plan_gate is not None) if raw_ask_user is None else bool(raw_ask_user)
+        if not ask_user_enabled:
+            hidden_tools.add("ask_user")
+        if not bool(engine_cfg.get("web_search_enabled", False)):
+            hidden_tools.add("web_search")
+        if hidden_tools:
+            registry = registry.subset([name for name in registry.names() if name not in hidden_tools])
+    else:
+        if engine_cfg.get("ask_user_enabled") is False:
+            registry = registry.subset([name for name in registry.names() if name != "ask_user"])
+
+    # 外部 MCP Client（P3-2）：默认零开销——没有 mcp_servers.json 时不 import、
+    # 不起子进程、不向 registry 增加任何工具；有配置时逐 server 隔离发现并挂入。
+    mcp_manager: Any = None
+    if bool(engine_cfg.get("mcp_client_enabled", True)):
+        from ..mcp.client import MCPClientManager, load_mcp_server_configs
+
+        mcp_configs = load_mcp_server_configs(ws, config_path=engine_cfg.get("mcp_config_path"))
+        if mcp_configs:
+            mcp_manager = MCPClientManager(mcp_configs)
+            try:
+                mcp_manager.discover_tools()
+                for mcp_tool in mcp_manager.build_engine_tools():
+                    registry.register(mcp_tool)
+            except Exception as exc:
+                logger.warning("MCP client 工具发现失败（已隔离，不阻断引擎）: %s", exc)
 
     context = EngineContext(
         workspace=ws,
@@ -393,13 +569,21 @@ def build_engine(
         max_exec_timeout=max_exec_timeout,
         # S5-B：run_recipe 缺的必填参数按契约自动绑定（唯一定位才填）。
         recipe_autobind=bool(engine_cfg.get("recipe_autobind", True)),
+        recipe_soft_hint_enabled=recipe_soft_hint_enabled,
+        skills_include_global=skills_include_global,
         provenance=provenance_tracker,
         provenance_autofill_missing=provenance_autofill_missing,
+        permission_mode=permission_mode,
+        workspace_jail=workspace_jail,
+        permission_gate=permission_gate,
+        hooks=hooks,
     )
+    if mcp_manager is not None:
+        context.extra["mcp_manager"] = mcp_manager
 
     loop_config = LoopConfig(
         max_turns=int(engine_cfg.get("max_turns", 60)),
-        max_repairs=int(engine_cfg.get("max_repairs", 4)),
+        max_repairs=max_repairs,
         max_repair_seconds=min(
             float(engine_cfg.get("max_repair_seconds", 120.0) or 120.0),
             exec_timeout,
@@ -411,6 +595,13 @@ def build_engine(
         stall_novel_exec_grace=int(
             8 if engine_cfg.get("stall_novel_exec_grace") is None else engine_cfg.get("stall_novel_exec_grace")
         ),
+        skills_max=max(1, skills_max),
+        skills_include_global=skills_include_global,
+        prompt_include_recipe_catalog=prompt_include_recipe_catalog,
+        prompt_include_recipe_plan=prompt_include_recipe_plan,
+        recipe_miss_hint=recipe_miss_hint,
+        auto_extract_min_goal_chars=auto_extract_min_goal_chars,
+        tool_surface=tool_surface,
         tool_protocol=str(engine_cfg.get("tool_protocol", "auto")),
         context_soft_limit_tokens=int(engine_cfg.get("context_soft_limit_tokens", 120_000)),
         image_token_cost=int(engine_cfg.get("image_token_cost", 1_500)),
@@ -435,6 +626,8 @@ def build_engine(
         progress_ignore_defaults=bool(engine_cfg.get("progress_ignore_defaults", True)),
         # DAIR-565 §1.5：model_proof 随 run 落盘（profile/lane/best_of_n/effort）。
         model_proof=profile.model_proof(),
+        permission_mode=permission_mode,
+        workspace_jail=workspace_jail,
         verbose=verbose,
     )
 
@@ -458,10 +651,12 @@ def build_engine(
         recipes=recipes,
         config=loop_config,
         on_event=on_event,
-        auto_extract_requirements=bool(engine_cfg.get("auto_extract_requirements", True)),
+        auto_extract_requirements=auto_extract_requirements,
         catalog_prewarmer=prewarmer,
         plan_gate=plan_gate,
         provenance_tracker=provenance_tracker,
+        permission_gate=permission_gate,
+        hooks=hooks,
     )
     context.state = loop.state  # updated per run in loop.run
 
@@ -509,6 +704,7 @@ def build_engine(
         context=context,
         workspace=ws,
         prewarmer=prewarmer,
+        mcp_manager=mcp_manager,
     )
 
     if refresh_catalog:

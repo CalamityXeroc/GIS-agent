@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 
-import type { DatasetItem } from '@/lib/api'
+import type { DatasetItem, ViewportContext } from '@/lib/api'
 
 import type { Bbox } from './viewport'
 
@@ -164,6 +164,7 @@ interface GisState {
   viewport: MapViewport
   command: MapCommand | null
   rightTab: RightTab
+  pendingViewportContext: ViewportContext | null
 
   addDataset: (item: DatasetItem) => void
   removeLayer: (uid: number) => void
@@ -193,6 +194,8 @@ interface GisState {
   setView: (patch: Partial<MapViewState>) => void
   setViewport: (viewport: MapViewport) => void
   sendCommand: (kind: MapCommandKind, uid?: number) => void
+  captureViewportContext: () => ViewportContext
+  clearPendingViewportContext: () => void
 }
 
 /** 可拖范围照 spec §2：左 200–430、右 248–430、属性表 110px–62% 视口。 */
@@ -285,6 +288,7 @@ export const useGisStore = create<GisState>((set, get) => {
     viewport: { bbox: null, zoom: 0 },
     command: null,
     rightTab: 'general',
+    pendingViewportContext: null,
 
     addDataset: (item) => {
       const existing = get().layers.find((layer) => layer.path === item.path)
@@ -535,5 +539,24 @@ export const useGisStore = create<GisState>((set, get) => {
       set({
         command: { seq: (get().command?.seq ?? 0) + 1, kind, uid },
       }),
+
+    captureViewportContext: () => {
+      const { viewport, view, layers, selection } = get()
+      const selected_features: Record<string, string[]> = {}
+      for (const [layerPath, ids] of Object.entries(selection)) {
+        const cleanIds = ids.filter((id) => String(id).trim().length > 0)
+        if (cleanIds.length > 0) selected_features[layerPath] = [...cleanIds]
+      }
+      const snapshot: ViewportContext = {
+        bbox: viewport.bbox ? [...viewport.bbox] : null,
+        zoom: view.ready ? Number(view.zoom.toFixed(2)) : viewport.bbox ? viewport.zoom : null,
+        visible_layers: layers.filter((layer) => layer.visible).map((layer) => layer.path),
+        selected_features,
+      }
+      set({ pendingViewportContext: snapshot })
+      return snapshot
+    },
+
+    clearPendingViewportContext: () => set({ pendingViewportContext: null }),
   }
 })

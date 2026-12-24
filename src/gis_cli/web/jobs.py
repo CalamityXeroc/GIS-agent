@@ -33,9 +33,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .event_bus import EventBus
 from .plan_gate import DEFAULT_TIMEOUT, ThreadingPlanGate
@@ -44,6 +44,93 @@ logger = logging.getLogger(__name__)
 
 #: 持久化文件（相对 workspace）。
 JOBS_FILE = Path(".gis_agent") / "jobs.json"
+
+#: 合法的三车道档位与权限模式（与 engine/ttc_config.py、engine/security.py 对齐）。
+VALID_PROFILES: tuple[str, ...] = ("standard", "verified_single", "high_assurance")
+VALID_PERMISSION_MODES: tuple[str, ...] = ("auto", "read-only", "ask")
+
+
+class ViewportContext(BaseModel):
+    """前端地图视口上下文（一键入题时前置注入给引擎，不污染列表标题）。"""
+
+    bbox: list[float] | None = None
+    zoom: float | None = None
+    visible_layers: list[str] = Field(default_factory=list)
+    selected_features: dict[str, list[str]] = Field(default_factory=dict)
+
+
+def _normalize_viewport_context(
+    ctx: ViewportContext | Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if ctx is None:
+        return None
+    raw = ctx.model_dump() if isinstance(ctx, ViewportContext) else dict(ctx)
+    bbox = raw.get("bbox")
+    norm_bbox: list[float] | None = None
+    if isinstance(bbox, (list, tuple)) and bbox:
+        norm_bbox = [float(v) for v in bbox]
+    zoom = raw.get("zoom")
+    norm_zoom: float | None = float(zoom) if zoom is not None else None
+    visible = [str(item) for item in (raw.get("visible_layers") or []) if str(item).strip()]
+    selected_raw = raw.get("selected_features")
+    selected: dict[str, list[str]] = {}
+    if isinstance(selected_raw, Mapping):
+        for layer, ids in selected_raw.items():
+            if not isinstance(ids, (list, tuple)):
+                continue
+            clean_ids = [str(item) for item in ids if str(item).strip()]
+            if clean_ids:
+                selected[str(layer)] = clean_ids
+    if norm_bbox is None and norm_zoom is None and not visible and not selected:
+        return None
+    return {
+        "bbox": norm_bbox,
+        "zoom": norm_zoom,
+        "visible_layers": visible,
+        "selected_features": selected,
+    }
+
+
+def format_viewport_context(ctx: Mapping[str, Any]) -> str:
+    """将视口上下文格式化为前置注入引擎的结构化文本段；为空时返回空串。"""
+    if not isinstance(ctx, Mapping):
+        return ""
+    lines: list[str] = []
+    bbox = ctx.get("bbox")
+    if isinstance(bbox, (list, tuple)) and bbox:
+        lines.append(f"- 视口范围 (bbox): [{', '.join(str(v) for v in bbox)}]")
+    zoom = ctx.get("zoom")
+    if zoom is not None:
+        lines.append(f"- 缩放层级 (zoom): {zoom}")
+    visible = [str(item) for item in (ctx.get("visible_layers") or []) if str(item).strip()]
+    if visible:
+        lines.append(f"- 可见图层: {', '.join(visible)}")
+    selected = ctx.get("selected_features")
+    if isinstance(selected, Mapping):
+        sel_lines: list[str] = []
+        for layer, ids in selected.items():
+            if not isinstance(ids, (list, tuple)):
+                continue
+            clean_ids = [str(item) for item in ids if str(item).strip()]
+            if clean_ids:
+                sel_lines.append(f"  - {layer}: {', '.join(clean_ids)}")
+        if sel_lines:
+            lines.append("- 选中要素:")
+            lines.extend(sel_lines)
+    if not lines:
+        return ""
+    return "\n".join(["【当前地图视口上下文】", *lines])
+
+
+def _validate_choice(value: str | None, valid: tuple[str, ...], field_name: str, default: str) -> str:
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    if text not in valid:
+        raise ValueError(f"非法 {field_name}: {value!r}（可选：{', '.join(valid)}）")
+    return text
 
 # ---------------------------------------------------------------- 状态机
 
@@ -143,6 +230,9 @@ class Job:
     resume_from: str | None = None
     engine_run_id: str | None = None
     trace_path: str | None = None
+    profile: str = "standard"
+    permission_mode: str = "auto"
+    viewport_context: dict[str, Any] | None = None
 
     # 提交时的一次性选项：max_turns 留空 = 用 engine.max_turns；plan_gate=False
     # = 照发计划卡但不等确认。只在本次进程内有效（重启后排队任务一律 interrupted）。
@@ -161,6 +251,14 @@ class Job:
     @property
     def terminal(self) -> bool:
         return self.status in TERMINAL
+
+    @property
+    def effective_goal(self) -> str:
+        """实际传给引擎的目标文本（视口上下文非空时前置拼接，不污染原始 goal）。"""
+        prefix = format_viewport_context(self.viewport_context) if self.viewport_context else ""
+        if not prefix:
+            return self.goal
+        return f"{prefix}\n\n{self.goal}"
 
     def transition(self, target: str) -> None:
         """状态迁移；非法迁移直接抛，不给"悄悄变成别的状态"留口子。"""
@@ -200,6 +298,9 @@ class Job:
             "resume_from": self.resume_from,
             "engine_run_id": self.engine_run_id,
             "trace_path": self.trace_path,
+            "profile": self.profile,
+            "permission_mode": self.permission_mode,
+            "viewport_context": self.viewport_context,
             "stop_requested": self.stop_requested,
             "plan": self.plan,
         }
@@ -222,6 +323,9 @@ class Job:
             "resume_from": self.resume_from,
             "engine_run_id": self.engine_run_id,
             "trace_path": self.trace_path,
+            "profile": self.profile,
+            "permission_mode": self.permission_mode,
+            "viewport_context": self.viewport_context,
         }
 
     @classmethod
@@ -231,6 +335,13 @@ class Job:
                 return int(raw.get(key) or 0)
             except (TypeError, ValueError):
                 return 0
+
+        raw_profile = str(raw.get("profile") or "").strip().lower()
+        profile = raw_profile if raw_profile in VALID_PROFILES else "standard"
+        raw_perm = str(raw.get("permission_mode") or "").strip().lower()
+        permission_mode = raw_perm if raw_perm in VALID_PERMISSION_MODES else "auto"
+        raw_vc = raw.get("viewport_context")
+        viewport_context = raw_vc if isinstance(raw_vc, dict) else None
 
         job = cls(
             id=str(raw.get("id") or ""),
@@ -248,6 +359,9 @@ class Job:
             resume_from=raw.get("resume_from") or None,
             engine_run_id=raw.get("engine_run_id") or None,
             trace_path=raw.get("trace_path") or None,
+            profile=profile,
+            permission_mode=permission_mode,
+            viewport_context=viewport_context,
         )
         return job
 
@@ -378,6 +492,9 @@ class JobManager:
         resume_from: str | None = None,
         max_turns: int | None = None,
         plan_gate: bool = True,
+        profile: str | None = None,
+        permission_mode: str | None = None,
+        viewport_context: ViewportContext | Mapping[str, Any] | None = None,
     ) -> Job:
         text = str(goal or "").strip()
         if not text:
@@ -389,6 +506,11 @@ class JobManager:
                 raise ValueError("max_turns 必须是整数") from None
             if max_turns < 1:
                 raise ValueError("max_turns 必须 ≥ 1（留空表示用配置默认）")
+        norm_profile = _validate_choice(profile, VALID_PROFILES, "profile", "standard")
+        norm_permission = _validate_choice(
+            permission_mode, VALID_PERMISSION_MODES, "permission_mode", "auto"
+        )
+        norm_viewport = _normalize_viewport_context(viewport_context)
         if resume_from:
             original = self.get(resume_from)
             if not original.terminal:
@@ -401,6 +523,9 @@ class JobManager:
             resume_from=resume_from,
             max_turns=max_turns,
             plan_gate=bool(plan_gate),
+            profile=norm_profile,
+            permission_mode=norm_permission,
+            viewport_context=norm_viewport,
         )
         with self._cond:
             if self._closed:
@@ -538,7 +663,13 @@ class JobManager:
             raise JobConflict("run 还没结束，不能续跑")
         if original.status == SUCCEEDED:
             raise JobConflict("run 已成功结束，无需续跑")
-        return self.submit(original.goal, resume_from=original.id)
+        return self.submit(
+            original.goal,
+            resume_from=original.id,
+            profile=original.profile,
+            permission_mode=original.permission_mode,
+            viewport_context=original.viewport_context,
+        )
 
     # ------------------------------------------------------------- 执行
     def _make_emitter(self, job: Job) -> Callable[[str, dict[str, Any]], None]:
@@ -851,10 +982,15 @@ class _EngineHandle:
 
 
 def engine_overrides_for(job: Job) -> dict[str, Any] | None:
-    """每-run 覆盖：只有页面显式填了 max_turns 才覆盖 ``engine.max_turns``。"""
-    if job.max_turns is None:
-        return None
-    return {"max_turns": int(job.max_turns)}
+    """每-run 覆盖：显式设置 max_turns 或非默认 profile / permission_mode 时透传给引擎。"""
+    overrides: dict[str, Any] = {}
+    if job.max_turns is not None:
+        overrides["max_turns"] = int(job.max_turns)
+    if job.profile and job.profile != "standard":
+        overrides["profile"] = job.profile
+    if job.permission_mode and job.permission_mode != "auto":
+        overrides["permission_mode"] = job.permission_mode
+    return overrides or None
 
 
 def make_engine_runner(workspace: str | Path, config_path: str | Path | None = None) -> RunnerFactory:
@@ -884,7 +1020,7 @@ def make_engine_runner(workspace: str | Path, config_path: str | Path | None = N
             engine_overrides=engine_overrides_for(job),
             plan_gate=gate,
         )
-        return _EngineHandle(bundle, goal=job.goal, resume=bool(job.resume_from))
+        return _EngineHandle(bundle, goal=job.effective_goal, resume=bool(job.resume_from))
 
     return _factory
 
@@ -900,6 +1036,12 @@ class CreateRun(BaseModel):
     max_turns: int | None = None
     #: False = 计划卡照发但不等确认，直接开始
     plan_gate: bool = True
+    #: 三车道档位：standard / verified_single / high_assurance
+    profile: str | None = None
+    #: 权限模式：auto / read-only / ask
+    permission_mode: str | None = None
+    #: 当前地图视口上下文（前置注入给引擎，不污染列表标题）
+    viewport_context: ViewportContext | None = None
 
 
 class InjectBody(BaseModel):
@@ -1003,6 +1145,9 @@ def build_router(manager: JobManager):
                 resume_from=body.resume_from,
                 max_turns=body.max_turns,
                 plan_gate=body.plan_gate,
+                profile=body.profile,
+                permission_mode=body.permission_mode,
+                viewport_context=body.viewport_context,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1090,6 +1235,11 @@ __all__ = [
     "STOPPED",
     "SUCCEEDED",
     "TERMINAL",
+    "VALID_PERMISSION_MODES",
+    "VALID_PROFILES",
+    "ViewportContext",
+    "engine_overrides_for",
+    "format_viewport_context",
     "make_engine_runner",
     "new_job_id",
 ]

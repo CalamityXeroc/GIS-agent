@@ -5,9 +5,8 @@ description: >-
   以及「缺口」标记（有人口但人均绿地低于 9 m²/人 的社区）。
   回答「哪些社区的绿地不够分」。不做绿地可达性/服务半径覆盖，也不给绿地分质量等级。
 version: "1.0"
-# 只声明 arcpy：第 5 步的表格版分区统计（zonal_statistics）两端输出格式不通用
-# —— arcpy 写 .dbf、GDAL 只写 .csv/.gpkg，同一条链没有两边都能用的表格式。
-backend: [arcpy]
+# 双后端：arcpy 端沿用 .shp/.dbf 产物；gdal 端通过 params_by_backend.gdal 统一输出 .gpkg。
+backend: [arcpy, gdal]
 
 data:
   communities:
@@ -50,12 +49,18 @@ pipeline:
       input_path: $data.communities
       output_path: $out/communities_proj.shp
       target_srid: $data.target_srid
+    params_by_backend:
+      gdal:
+        output_path: $out/communities_proj.gpkg
   - id: project_green
     recipe_id: project_to_crs
     params:
       input_path: $data.green_spaces
       output_path: $out/green_proj.shp
       target_srid: $data.target_srid
+    params_by_backend:
+      gdal:
+        output_path: $out/green_proj.gpkg
   - id: green_area
     recipe_id: field_calculate
     params:
@@ -74,6 +79,9 @@ pipeline:
       # 聚合字段名是 SUM_<stat_fields>，所以 stat_fields 必须 ≤6 字符（SUM_ 占 4 个）
       stat_fields: GRA
       stat_type: SUM
+    params_by_backend:
+      gdal:
+        output_path: $out/green_by_community.gpkg
   - id: population_by_community
     recipe_id: zonal_statistics
     params:
@@ -82,6 +90,9 @@ pipeline:
       output_table: $out/population_by_community.dbf
       zone_field: $data.community_id_field
       statistics: SUM
+    params_by_backend:
+      gdal:
+        output_table: $out/population_by_community.gpkg
   - id: green_equity
     recipe_id: attribute_join_table
     params:
@@ -91,6 +102,9 @@ pipeline:
       join_key: $data.community_id_field
       join_fields: SUM
       output_path: $out/green_equity.shp
+    params_by_backend:
+      gdal:
+        output_path: $out/green_equity.gpkg
   - id: green_per_capita
     recipe_id: field_calculate
     params:
@@ -100,6 +114,10 @@ pipeline:
       field_name: GPC
       expression: "!SUM_GRA! / !SUM! if !SUM! else 0"
       field_type: DOUBLE
+    params_by_backend:
+      gdal:
+        # GPKG 保留无绿地社区的 NULL SUM_GRA，显式归零以与 .shp/dBASE 口径一致
+        expression: "(!SUM_GRA! or 0.0) / !SUM! if !SUM! else 0"
   - id: green_gap
     recipe_id: field_calculate
     params:

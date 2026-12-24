@@ -596,16 +596,26 @@ def build_clean_road_network(
     )
 
     max_speed_kmh = 0.0
-    oneway_seg_records: list[tuple[str, tuple[int, int, int], tuple[int, int, int], str]] = []
+    oneway_seg_records: list[
+        tuple[str, str, tuple[int, int, int], tuple[int, int, int], str]
+    ] = []
     elevated_nodes: set[tuple[int, int, int]] = set()
     ground_nodes: set[tuple[int, int, int]] = set()
-
+    self_loop_segments_count = 0
+    seg_id_counts: dict[str, int] = {}
     for seg in final_segments:
+        sid_key = str(seg["seg_id"])
+        seg_id_counts[sid_key] = seg_id_counts.get(sid_key, 0) + 1
+    duplicate_seg_id_count = sum(1 for cnt in seg_id_counts.values() if cnt > 1)
+
+    for seg_idx, seg in enumerate(final_segments):
         coords = [(float(pt[0]), float(pt[1])) for pt in seg["geom"].coords]
         x0, y0 = coords[0]
         x1, y1 = coords[-1]
         u = _node_key(x0, y0, seg["fz"], endpoint_snap_m)
         v = _node_key(x1, y1, seg["tz"], endpoint_snap_m)
+        if u == v:
+            self_loop_segments_count += 1
         if u not in G:
             G.add_node(u, x=x0, y=y0, z=seg["fz"])
         if v not in G:
@@ -625,8 +635,10 @@ def build_clean_road_network(
         travel_min = length_m / (spd * 1000.0 / 60.0)
         cost = travel_min if cost_unit == "minutes" else length_m
         ow = seg["oneway"]
+        edge_uid = f"{seg['seg_id']}#r{seg_idx}"
         attrs_fwd = {
             "seg_id": seg["seg_id"],
+            "_edge_uid": edge_uid,
             "length_m": length_m,
             "travel_min": travel_min,
             "cost": cost,
@@ -644,10 +656,10 @@ def build_clean_road_network(
         }
         if ow == "FT":
             G.add_edge(u, v, **attrs_fwd)
-            oneway_seg_records.append((seg["seg_id"], u, v, "FT"))
+            oneway_seg_records.append((edge_uid, str(seg["seg_id"]), u, v, "FT"))
         elif ow == "TF":
             G.add_edge(v, u, **attrs_rev)
-            oneway_seg_records.append((seg["seg_id"], v, u, "TF"))
+            oneway_seg_records.append((edge_uid, str(seg["seg_id"]), v, u, "TF"))
         else:
             G.add_edge(u, v, **attrs_fwd)
             G.add_edge(v, u, **attrs_rev)
@@ -689,10 +701,18 @@ def build_clean_road_network(
     )
     z_sep_ok = len(elevated_nodes & ground_nodes) == 0
     oneway_ok = True
-    for sid, src_n, dst_n, _ow in oneway_seg_records:
-        # 校验该 seg_id 绝不存在反向边
+    for edge_uid, _sid, src_n, dst_n, _ow in oneway_seg_records:
+        # 确认该独立有向边 (_edge_uid) 正向边真实存在
+        fwd_edges = G.get_edge_data(src_n, dst_n) or {}
+        if not any(ed.get("_edge_uid") == edge_uid for ed in fwd_edges.values()):
+            oneway_ok = False
+            break
+        # 闭合环路/立交匝道/短环段吸附到同一 3D 节点（自环）时跳过反向边检查
+        if src_n == dst_n:
+            continue
+        # 校验该独立有向边 (_edge_uid) 绝不存在反向边
         rev_edges = G.get_edge_data(dst_n, src_n) or {}
-        if any(str(ed.get("seg_id")) == sid for ed in rev_edges.values()):
+        if any(ed.get("_edge_uid") == edge_uid for ed in rev_edges.values()):
             oneway_ok = False
             break
 
@@ -744,6 +764,8 @@ def build_clean_road_network(
         "overpass_crossings_respected": len(overpass_pairs),
         "same_z_crossings_detected": same_z_crossings,
         "oneway_segments_count": len(oneway_seg_records),
+        "self_loop_segments_count": self_loop_segments_count,
+        "duplicate_seg_id_count": duplicate_seg_id_count,
         "component_count": len(comps),
         "main_component_edge_ratio": round(main_ratio, 6),
         "island_segments_count": island_segments_count,

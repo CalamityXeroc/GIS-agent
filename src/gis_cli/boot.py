@@ -21,6 +21,7 @@ pip 本身也报 ``BuildDependencyInstallError``——所以「装进 Pro env」
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -76,6 +77,26 @@ def _same_interpreter(left: str, right: str) -> bool:
         return left == right
 
 
+def _has_typer() -> bool:
+    """当前解释器能否导入 CLI 入口依赖 ``typer``。"""
+    try:
+        return importlib.util.find_spec("typer") is not None
+    except Exception:
+        return False
+
+
+def _discover_geo_venv_python(repo: Path) -> str | None:
+    """查找仓库根下的独立零授权地理栈 ``<repo>/.venv-geo``（兼容 Windows 与 POSIX）。"""
+    venv_dir = repo / ".venv-geo"
+    for candidate in (
+        venv_dir / "Scripts" / "python.exe",
+        venv_dir / "bin" / "python",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def run_in_process(repo: Path, argv: list, reason: str = "") -> int:
     """在当前解释器里跑 CLI（没有 Pro、或已经跑在 Pro 里）。
 
@@ -93,7 +114,7 @@ def run_in_process(repo: Path, argv: list, reason: str = "") -> int:
             sys.stderr.write(f"         未找到 Pro：{reason}\n")
         sys.stderr.write(f"         当前解释器：{sys.executable}\n")
         sys.stderr.write(f"         缺的东西：{type(exc).__name__}: {exc}\n")
-        sys.stderr.write(f'         先装依赖：python "{repo / "install.py"}"\n')
+        sys.stderr.write(f'         先装依赖：python "{repo / "install.py"}" --geo\n')
         sys.stderr.write(
             "         或指定 Pro 解释器：set ARCGIS_PRO_PYTHON="
             "<ProDir>\\bin\\Python\\envs\\arcgispro-py3\\python.exe\n"
@@ -119,6 +140,16 @@ def main(argv: list | None = None) -> int:
 
     target, reason = discover()
     if target is None:
+        if not _has_typer():
+            geo_py = _discover_geo_venv_python(repo)
+            if geo_py is not None and not _same_interpreter(geo_py, sys.executable):
+                src = ensure_src_on_path(repo)
+                try:
+                    return subprocess.call(
+                        [geo_py, "-m", "gis_cli.agent.cli"] + args, env=runtime_env(src)
+                    )
+                except OSError as exc:
+                    sys.stderr.write(f"[giscli] 起不了 .venv-geo 的 python：{geo_py}（{exc}）\n")
         sys.stderr.write(f"[giscli] 未找到 ArcGIS Pro Python，用当前解释器运行：{reason}\n")
         return run_in_process(repo, args, reason)
 

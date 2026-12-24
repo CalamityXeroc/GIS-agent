@@ -7,6 +7,8 @@
 # ----------------------
 # API 配置文件（包含密钥）
 config/llm_config.json
+# 外部 MCP server 配置（可能含真实密钥/连接串，仅示例进库）
+config/mcp_servers.json
 # 同一份配置的本地备份/变体（同样含密钥，绝不能入库）
 config/llm_config.*.json
 # 配置页每次保存前的自动备份（S5）：文件里有真实 api_key，必须挡在版本库外
@@ -66,6 +68,8 @@ MANIFEST
 # 虚拟环境
 # ----------------------
 .venv/
+# 独立零授权 OpenGeo 地理栈（python install.py --geo 生成）
+.venv-geo/
 # GDAL 栈单独一个 venv（pandas/rasterio 装不进开发 venv，也不该装进去）
 .venv-gdal/
 # 本地跑 CI 自检用的干净 venv（scripts/ci_local.ps1）

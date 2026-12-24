@@ -22,10 +22,13 @@ from typing import Any, Callable
 
 import yaml  # type: ignore
 
-from ..recipes.backends import DEFAULT_BACKEND, normalize_backends
+from ..recipes.backends import BACKENDS, DEFAULT_BACKEND, normalize_backends
 
 #: 模板 id / 步骤 id / 输入名的合法形态：小写蛇形（``$steps.x.y`` 才拼得干净）。
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
+
+#: 步骤类型白名单：传统配方 / 模块 C 专家原语 / 模块 D 无头出图。
+STEP_KINDS = ("recipe", "primitive", "create_map")
 
 #: ``data`` 里声明的期望类型。只是给人/模型看的契约，执行时不做格式强校验
 #: （``.gdb/要素类`` 没有扩展名，按扩展名猜类型会误杀）。
@@ -166,14 +169,51 @@ class TemplateInput:
 
 @dataclass
 class TemplateStep:
-    """配方链的一步：跑哪个配方、参数怎么绑。"""
+    """配方链的一步：跑哪个配方/原语/出图、参数怎么绑、按后端如何覆盖。"""
 
     id: str
-    recipe_id: str
+    recipe_id: str = ""
     params: dict[str, Any] = field(default_factory=dict)
+    kind: str = "recipe"
+    primitive_id: str = ""
+    when_backend: list[str] | None = None
+    params_by_backend: dict[str, dict[str, Any]] = field(default_factory=dict)
+    optional: bool = False
+
+    def applies_to(self, backend: str | None) -> bool:
+        """当前步骤是否在选定后端下参与预检与执行。"""
+        if self.when_backend is None or not backend:
+            return True
+        return str(backend).strip().lower() in self.when_backend
+
+    def effective_params(self, backend: str | None = None) -> dict[str, Any]:
+        """按选定后端合并覆盖 params（返回新字典，不改原对象）。"""
+        merged = dict(self.params)
+        if backend:
+            override = self.params_by_backend.get(str(backend).strip().lower())
+            if override:
+                merged.update(override)
+        return merged
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "recipe_id": self.recipe_id, "params": dict(self.params)}
+        out: dict[str, Any] = {
+            "id": self.id,
+            "recipe_id": self.recipe_id,
+            "params": dict(self.params),
+        }
+        if self.kind != "recipe":
+            out["kind"] = self.kind
+        if self.primitive_id:
+            out["primitive_id"] = self.primitive_id
+        if self.when_backend is not None:
+            out["when_backend"] = list(self.when_backend)
+        if self.params_by_backend:
+            out["params_by_backend"] = {
+                key: dict(val) for key, val in self.params_by_backend.items()
+            }
+        if self.optional:
+            out["optional"] = True
+        return out
 
 
 @dataclass
@@ -234,19 +274,96 @@ class Template:
                 raise TemplateManifestError(f"pipeline 第 {index} 步必须是对象")
             step_id = str(raw.get("id", "") or "").strip()
             recipe_id = str(raw.get("recipe_id", "") or "").strip()
+            primitive_id = str(raw.get("primitive_id", "") or "").strip()
+            raw_kind = str(raw.get("kind", "") or "").strip().lower()
             if not _IDENT.match(step_id):
                 raise TemplateManifestError(
                     f"pipeline 第 {index} 步的 id {step_id!r} 不合法（小写蛇形，如 project）"
                 )
             if step_id in seen:
                 raise TemplateManifestError(f"pipeline 里步骤 id 重复: {step_id}")
-            if not recipe_id:
+
+            if not raw_kind:
+                kind = "primitive" if primitive_id else "recipe"
+            else:
+                kind = raw_kind
+            if kind not in STEP_KINDS:
+                raise TemplateManifestError(
+                    f"pipeline 步骤 {step_id} 的 kind {kind!r} 不合法（可用: {'、'.join(STEP_KINDS)}）"
+                )
+            if kind == "recipe" and not recipe_id:
                 raise TemplateManifestError(f"pipeline 步骤 {step_id} 缺少 recipe_id")
+            if kind == "primitive" and not primitive_id:
+                raise TemplateManifestError(f"pipeline 步骤 {step_id} 缺少 primitive_id")
+
             params = raw.get("params") or {}
             if not isinstance(params, dict):
                 raise TemplateManifestError(f"pipeline 步骤 {step_id} 的 params 必须是对象")
+
+            raw_when = raw.get("when_backend")
+            when_backend: list[str] | None = None
+            if raw_when is not None:
+                if isinstance(raw_when, str):
+                    raw_when_list = [raw_when]
+                elif isinstance(raw_when, (list, tuple)):
+                    raw_when_list = list(raw_when)
+                else:
+                    raise TemplateManifestError(
+                        f"pipeline 步骤 {step_id} 的 when_backend 必须是后端列表或字符串"
+                    )
+                parsed_when: list[str] = []
+                for item in raw_when_list:
+                    bname = str(item).strip().lower()
+                    if bname not in BACKENDS:
+                        raise TemplateManifestError(
+                            f"pipeline 步骤 {step_id} 的 when_backend 含不认识的后端 {item!r}"
+                            f"（可用: {'、'.join(BACKENDS)}）"
+                        )
+                    if bname not in parsed_when:
+                        parsed_when.append(bname)
+                if not parsed_when:
+                    raise TemplateManifestError(
+                        f"pipeline 步骤 {step_id} 的 when_backend 不能为空列表"
+                    )
+                when_backend = parsed_when
+
+            raw_pbb = raw.get("params_by_backend")
+            params_by_backend: dict[str, dict[str, Any]] = {}
+            if raw_pbb is not None:
+                if not isinstance(raw_pbb, dict):
+                    raise TemplateManifestError(
+                        f"pipeline 步骤 {step_id} 的 params_by_backend 必须是「后端名: 参数对象」映射"
+                    )
+                for bkey, bval in raw_pbb.items():
+                    bname = str(bkey).strip().lower()
+                    if bname not in BACKENDS:
+                        raise TemplateManifestError(
+                            f"pipeline 步骤 {step_id} 的 params_by_backend 含不认识的后端 {bkey!r}"
+                            f"（可用: {'、'.join(BACKENDS)}）"
+                        )
+                    if bval is None:
+                        params_by_backend[bname] = {}
+                    elif isinstance(bval, dict):
+                        params_by_backend[bname] = dict(bval)
+                    else:
+                        raise TemplateManifestError(
+                            f"pipeline 步骤 {step_id} 的 params_by_backend.{bname} 必须是对象"
+                        )
+
+            optional = bool(raw.get("optional", False))
             seen.add(step_id)
-            pipeline.append(TemplateStep(step_id, recipe_id, dict(params)))
+            pipeline.append(
+                TemplateStep(
+                    id=step_id,
+                    recipe_id=recipe_id,
+                    params=dict(params),
+                    kind=kind,
+                    primitive_id=primitive_id,
+                    when_backend=when_backend,
+                    params_by_backend=params_by_backend,
+                    optional=optional,
+                )
+            )
 
         raw_assertions = data.get("assertions") or []
         if not isinstance(raw_assertions, list):

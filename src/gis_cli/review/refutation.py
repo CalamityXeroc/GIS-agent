@@ -767,7 +767,11 @@ def _script_body(template: str, params: Mapping[str, Any]) -> str:
     if template == TEMPLATE_TOPOLOGY_OVERLAP_INFLATION:
         return (
             "import json\n"
-            "from gis_cli.review.refutation import refute_topology_overlap_inflation\n"
+            "from gis_cli.review.refutation import (\n"
+            "    RefutationTask,\n"
+            "    TEMPLATE_TOPOLOGY_OVERLAP_INFLATION,\n"
+            "    refute_topology_overlap_inflation,\n"
+            ")\n"
             f"P = json.loads({json.dumps(params_text)})\n"
             "if 'sum_area' in P and 'union_area' in P:\n"
             "    task = refute_topology_overlap_inflation(\n"
@@ -777,9 +781,27 @@ def _script_body(template: str, params: Mapping[str, Any]) -> str:
             "else:\n"
             "    import geopandas as gpd\n"
             "    gdf = gpd.read_file(P['path'])\n"
-            "    task = refute_topology_overlap_inflation(\n"
-            "        geoms=list(gdf.geometry), threshold=float(P.get('threshold', 1e-3)),\n"
-            "    )\n"
+            "    geoms = [g for g in gdf.geometry if g is not None and not getattr(g, 'is_empty', False)]\n"
+            "    poly_geoms = [g for g in geoms if getattr(g, 'geom_type', '') in ('Polygon', 'MultiPolygon')]\n"
+            "    thr = float(P.get('threshold', 1e-3))\n"
+            "    if P.get('skip_non_polygon') and geoms and not poly_geoms:\n"
+            "        task = RefutationTask(\n"
+            "            ref_id='R-TOPO-001',\n"
+            "            template=TEMPLATE_TOPOLOGY_OVERLAP_INFLATION,\n"
+            "            hypothesis='sum(feature.area) 就是图层净面积',\n"
+            "            counter_hypothesis='面要素之间存在重叠，求和面积被通胀',\n"
+            "            decision_rule=f'(sum_area - union_area) / sum_area > {thr} → 推翻',\n"
+            "            verdict=False,\n"
+            "            evidence={\n"
+            "                'reason': '输出图层非面要素，不适用面重叠通胀反证',\n"
+            "                'geom_types': sorted({str(getattr(g, 'geom_type', '')) for g in geoms}),\n"
+            "            },\n"
+            "        )\n"
+            "    else:\n"
+            "        task = refute_topology_overlap_inflation(\n"
+            "            geoms=poly_geoms if P.get('skip_non_polygon') else geoms,\n"
+            "            threshold=thr,\n"
+            "        )\n"
             "set_result(task.to_dict())\n"
         )
     if template == TEMPLATE_RASTER_UPSCALE_MEAN_VS_SUM:
@@ -936,6 +958,58 @@ def _find_region_column(csv_path: Path, area_truth: Mapping[str, Any]) -> str | 
     return best_col if best_hits > 0 else None
 
 
+#: 产出矢量面层扫描扩展名及允许合法重叠的专题文件名线索（不含 union，union 产出应无重叠）。
+_VECTOR_OUTPUT_EXTS: frozenset[str] = frozenset({".gpkg", ".shp", ".geojson", ".fgb"})
+_OVERLAP_SKIP_OUTPUT_HINTS: tuple[str, ...] = (
+    "buf", "buffer", "overlay", "intersect", "voronoi", "catchment", "service",
+)
+
+
+def _is_input_dataset_path(rel: str, ws: Path) -> bool:
+    """判断 forensics 数据集路径是否指向只读输入目录（``input/``）。"""
+    norm = str(rel or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    if norm.startswith("./"):
+        norm = norm[2:]
+    if norm.startswith("input/") or norm == "input":
+        return True
+    try:
+        p = Path(rel)
+        if not p.is_absolute():
+            p = ws / p
+        p.resolve().relative_to((ws / "input").resolve())
+        return True
+    except Exception:
+        return False
+
+
+def _iter_output_vector_files(ws: Path) -> list[Path]:
+    """扫描工作区 ``output/`` 下的矢量产出（跳过临时目录、.gdb 内部及父级 TTC ``path_*`` 目录）。"""
+    out_dir = ws / "output"
+    if not out_dir.is_dir():
+        return []
+    found: list[Path] = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        try:
+            rel = p.relative_to(out_dir)
+        except ValueError:
+            continue
+        parts = rel.parts
+        if any(part.startswith("_") or part.lower().endswith(".gdb") for part in parts):
+            continue
+        if len(parts) >= 2 and parts[0].startswith("path_"):
+            continue
+        if p.suffix.lower() not in _VECTOR_OUTPUT_EXTS:
+            continue
+        if any(tok in p.stem.lower() for tok in _OVERLAP_SKIP_OUTPUT_HINTS):
+            continue
+        found.append(p.resolve())
+    return found
+
+
 def collect_refutation_tasks(
     workspace: str | Path,
     *,
@@ -946,7 +1020,7 @@ def collect_refutation_tasks(
 
     只生成**证据充分**的任务：模板参数全部来自 forensics 报告 / provenance 血缘 /
     真实落盘文件；证据不足的模板不生成任务（不会被当成"已通过"写进结果）。
-    返回元素 ``{template, params, target, reason}``，可直接交给
+    返回元素 ``{template, params, target, reason[, advisory_only]}``，可直接交给
     ``FastGeoRunner.refute(template, params, timeout=60.0)``。
     """
     ws = Path(workspace)
@@ -955,7 +1029,14 @@ def collect_refutation_tasks(
     tasks: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
-    def _add(template: str, params: dict[str, Any], *, target: str, reason: str) -> None:
+    def _add(
+        template: str,
+        params: dict[str, Any],
+        *,
+        target: str,
+        reason: str,
+        advisory_only: bool = False,
+    ) -> None:
         try:
             key = (template, json.dumps(params, sort_keys=True, ensure_ascii=False, default=str))
         except Exception:
@@ -963,7 +1044,15 @@ def collect_refutation_tasks(
         if key in seen:
             return
         seen.add(key)
-        tasks.append({"template": template, "params": params, "target": target, "reason": reason})
+        entry: dict[str, Any] = {
+            "template": template,
+            "params": params,
+            "target": target,
+            "reason": reason,
+        }
+        if advisory_only:
+            entry["advisory_only"] = True
+        tasks.append(entry)
 
     def _resolve(raw: Any) -> Path | None:
         text = str(raw or "").strip()
@@ -1017,28 +1106,69 @@ def collect_refutation_tasks(
                             target=rel, reason=f"forensics crs_verdict={crs_verdict or 'UNKNOWN'}",
                         )
 
-        # 2) 重叠通胀：只取 forensics 实测到重叠的面层
+        # 2) 重叠通胀：输入面层只读且 T0_OVERLAP 本身要求对重叠输入做去重；
+        #    若 output/ 已存在矢量产出则改为核验产出面层是否已去重（blocking）；
+        #    若无矢量产出则仅对只读输入留证 advisory_only，避免永远 blocking 死锁。
         topo = _fact_get(ds, "topology")
         if topo is not None and not bool(_fact_get(topo, "truncated", False)):
             overlap_pairs = int(_fact_get(topo, "overlap_pair_count", 0) or 0)
             overlap_ratio = _num(_fact_get(topo, "overlap_ratio")) or 0.0
             if overlap_pairs > 0 or overlap_ratio >= 1e-3:
-                sum_a = _num(_fact_get(topo, "sum_feature_area_m2"))
-                net_a = _num(_fact_get(topo, "unioned_net_area_m2"))
-                params: dict[str, Any] = {"threshold": 1e-3}
-                if sum_a is not None and net_a is not None and sum_a > 0:
-                    params.update({"sum_area": sum_a, "union_area": net_a})
+                is_input = _is_input_dataset_path(rel, ws)
+                src_resolved = _resolve(rel)
+                out_vectors = (
+                    [
+                        p for p in _iter_output_vector_files(ws)
+                        if src_resolved is None or p != src_resolved
+                    ]
+                    if is_input
+                    else []
+                )
+                if is_input and out_vectors:
+                    for out_vec in out_vectors[:4]:
+                        try:
+                            out_rel = out_vec.relative_to(ws.resolve()).as_posix()
+                        except Exception:
+                            out_rel = out_vec.name
+                        _add(
+                            TEMPLATE_TOPOLOGY_OVERLAP_INFLATION,
+                            {
+                                "path": str(out_vec),
+                                "threshold": 1e-3,
+                                "skip_non_polygon": True,
+                            },
+                            target=out_rel,
+                            reason=(
+                                f"输入面层 {rel} 存在重叠"
+                                f"（overlap_pair_count={overlap_pairs} ratio={overlap_ratio}），"
+                                f"核验产出面层 {out_rel} 是否已去重"
+                            ),
+                            advisory_only=False,
+                        )
                 else:
-                    file_path = _resolve(rel)
-                    if file_path is None:
-                        params = {}
+                    sum_a = _num(_fact_get(topo, "sum_feature_area_m2"))
+                    net_a = _num(_fact_get(topo, "unioned_net_area_m2"))
+                    params: dict[str, Any] = {"threshold": 1e-3}
+                    if sum_a is not None and net_a is not None and sum_a > 0:
+                        params.update({"sum_area": sum_a, "union_area": net_a})
                     else:
-                        params["path"] = str(file_path)
-                if params:
-                    _add(
-                        TEMPLATE_TOPOLOGY_OVERLAP_INFLATION, params, target=rel,
-                        reason=f"topology overlap_pair_count={overlap_pairs} ratio={overlap_ratio}",
-                    )
+                        if src_resolved is None:
+                            params = {}
+                        else:
+                            params["path"] = str(src_resolved)
+                    if params:
+                        _add(
+                            TEMPLATE_TOPOLOGY_OVERLAP_INFLATION,
+                            params,
+                            target=rel,
+                            reason=(
+                                f"只读输入面层存在重叠（overlap_pair_count={overlap_pairs} ratio={overlap_ratio}），"
+                                "无矢量产出可核验，仅作 advisory 提醒核对净面积口径"
+                                if is_input
+                                else f"topology overlap_pair_count={overlap_pairs} ratio={overlap_ratio}"
+                            ),
+                            advisory_only=is_input,
+                        )
 
         # 3) 栅格升尺度：收集输入栅格及其实测语义
         raster = _fact_get(ds, "raster")

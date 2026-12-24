@@ -3,6 +3,7 @@ name: 属性筛选导出
 description: 按 SQL/属性条件筛选要素并导出为新图层（如"老年人口大于 300""某字段为空"），是各类阈值筛选与排名的落地手段。
 domain: analysis
 category: analysis
+backend: [arcpy, gdal]
 triggers: [筛选, 选择, 属性查询, where, 按条件导出, 阈值筛选, 为空]
 preconditions:
   - 字段名已在数据中确认（禁止猜测）
@@ -61,6 +62,130 @@ code_template: |
   if count == 0 and expect_min > 0:
       raise ValueError(f"筛选结果为空但期望至少 {expect_min} 条；条件: {where_clause}")
   set_result({"output": output_path, "feature_count": count, "input_count": in_count,
+              "where_clause": where_clause, "share": round(count / in_count, 4) if in_count else 0})
+  print(f"Select done: {count}/{in_count} features match [{where_clause}]")
+code_template_gdal: |
+  # GDAL 版：递归下降 SQL where_clause 解析器（零 eval，支持常见属性筛选子集）
+  import operator, os, re, geopandas as gpd, pandas as pd, pyogrio
+
+  input_path, output_path, where_clause, expect_min = {{input_path}}, {{output_path}}, {{where_clause}}, int({{expect_min}})
+  _LAYERED = re.compile(r"^(.*\.(?:gdb|gpkg|sqlite))[\\/](.+)$", re.IGNORECASE)
+  _GDB_OUT = re.compile(r"^.*\.gdb(?:[\\/].*)?$", re.IGNORECASE)
+  _GPKG_OUT = re.compile(r"^(.*\.gpkg)[\\/]([^\\/]+)$", re.IGNORECASE)
+  _DRV = {".gpkg": "GPKG", ".shp": "ESRI Shapefile"}
+  _TOK = re.compile(r"\s*(?:(?P<OP><>|!=|>=|<=|=|>|<)|(?P<LP>\()|(?P<RP>\))|(?P<CM>,)|(?P<SQ>'(?:''|[^'])*')|(?P<DQ>\"(?:\"\"|[^\"])*\")|(?P<NUM>-?\d+(?:\.\d+)?)|(?P<W>[^\W\d]\w*)|(?P<BAD>.))")
+  _KW = {"AND", "OR", "NOT", "IS", "NULL", "IN", "TRUE", "FALSE"}
+  _CMP = {"=": operator.eq, "!=": operator.ne, "<>": operator.ne, ">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le}
+
+  def _tokenize(sql):
+      out = []
+      for m in _TOK.finditer(sql):
+          k, t = m.lastgroup, m.group(m.lastgroup)
+          if k == "BAD": raise ValueError(f"无法识别字符: {t!r}")
+          if k == "W": out.append((t.upper(), t.upper()) if t.upper() in _KW else ("ID", t))
+          elif k == "SQ": out.append(("STR", t[1:-1].replace("''", "'")))
+          elif k == "DQ": out.append(("DQ", t[1:-1].replace('""', '"')))
+          elif k == "NUM": out.append(("NUM", float(t) if "." in t else int(t)))
+          else: out.append((k, t))
+      return out
+
+  class _Parser:
+      def __init__(self, toks, df):
+          self.toks, self.pos, self.df, self.cols = toks, 0, df, [str(c) for c in df.columns if c != "geometry"]
+      def _peek(self): return self.toks[self.pos] if self.pos < len(self.toks) else ("EOF", None)
+      def _eat(self, exp=None):
+          tok = self._peek()
+          if exp is not None and tok[0] != exp: raise ValueError(f"期望 {exp}，收到 {tok[1]!r}")
+          self.pos += 1; return tok
+      def parse(self):
+          res = self._or()
+          if self._peek()[0] != "EOF": raise ValueError(f"多余内容: {self._peek()[1]!r}")
+          return res
+      def _or(self):
+          m = self._and()
+          while self._peek()[0] == "OR": self._eat("OR"); m = m | self._and()
+          return m
+      def _and(self):
+          m = self._not()
+          while self._peek()[0] == "AND": self._eat("AND"); m = m & self._not()
+          return m
+      def _not(self):
+          if self._peek()[0] == "NOT": self._eat("NOT"); return ~self._not()
+          if self._peek()[0] == "LP": self._eat("LP"); m = self._or(); self._eat("RP"); return m
+          return self._pred()
+      def _lit(self):
+          k, v = self._eat()
+          if k in ("STR", "DQ", "NUM"): return v
+          if k in ("TRUE", "FALSE"): return k == "TRUE"
+          raise ValueError(f"期望字面量，收到 {v!r}")
+      def _pred(self):
+          k, name = self._eat()
+          if k not in ("ID", "DQ"): raise ValueError(f"期望字段名，收到 {name!r}")
+          col = name if name in self.cols else next((c for c in self.cols if c.lower() == name.lower()), None)
+          if col is None: raise ValueError(f"字段不存在: {name}；可用字段: {self.cols}")
+          ser, nxt = self.df[col], self._peek()[0]
+          if nxt == "IS":
+              self._eat("IS")
+              if self._peek()[0] == "NOT": self._eat("NOT"); self._eat("NULL"); return ser.notna()
+              self._eat("NULL"); return ser.isna()
+          neg = False
+          if nxt == "NOT": self._eat("NOT"); neg = True; nxt = self._peek()[0]
+          if nxt == "IN":
+              self._eat("IN"); self._eat("LP"); vals = [self._lit()]
+              while self._peek()[0] == "CM": self._eat("CM"); vals.append(self._lit())
+              self._eat("RP")
+              if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+                  ns = pd.to_numeric(ser, errors="coerce"); hit = ns.isin(vals) & ns.notna()
+                  return (~hit & ns.notna()) if neg else hit
+              hit = ser.astype("string").isin([str(v) for v in vals]) & ser.notna()
+              return (~hit & ser.notna()) if neg else hit
+          if neg: raise ValueError("NOT 后缺少 IN")
+          op, rhs = self._eat("OP")[1], self._lit()
+          if isinstance(rhs, (int, float)) and not isinstance(rhs, bool): s, valid = pd.to_numeric(ser, errors="coerce"), None
+          else: s, valid, rhs = ser.astype("string"), ser.notna(), str(rhs)
+          valid = s.notna() if valid is None else valid
+          return (_CMP[op](s, rhs) & valid).fillna(False)
+
+  p = str(output_path)
+  if _GDB_OUT.match(p): raise ValueError(f"GDAL 版输出不支持 .gdb（收到 {p!r}）：请用 arcpy 后端")
+  mg = _GPKG_OUT.match(p)
+  if mg: out_ds, out_ext, out_lyr, is_sub = mg.group(1), ".gpkg", mg.group(2), True
+  else:
+      out_ds, out_ext, is_sub = p, os.path.splitext(p)[1].lower(), False
+      if out_ext not in _DRV: raise ValueError(f"GDAL 版输出只支持 .gpkg / .shp（收到 {p!r}）")
+      bn = os.path.splitext(os.path.basename(p))[0]
+      out_lyr = ("lyr_" + bn) if (out_ext == ".gpkg" and bn.lower().startswith("gpkg")) else bn
+  if not str(where_clause).strip(): raise ValueError("where_clause 不能为空")
+
+  ip = str(input_path); mi = _LAYERED.match(ip)
+  if mi and os.path.exists(mi.group(1)):
+      ds, lyr = mi.group(1), mi.group(2); gdf = None
+      for name in dict.fromkeys([lyr] + ([re.split(r"[\\/]", lyr)[-1]] if ds.lower().endswith(".gdb") else [])):
+          try: gdf = gpd.read_file(ds, layer=name, engine="pyogrio"); break
+          except pyogrio.errors.DataLayerError: continue
+      if gdf is None: raise ValueError(f"输入 {ds} 无图层 {lyr!r}")
+  else:
+      if not os.path.exists(ip): raise ValueError(f"输入不存在: {ip}")
+      if os.path.isdir(ip) or ip.lower().endswith((".gpkg", ".gdb")):
+          ls = pyogrio.list_layers(ip)
+          if len(ls) != 1: raise ValueError(f"输入 {ip} 含 {len(ls)} 个图层，请指明图层")
+          gdf = gpd.read_file(ip, layer=str(ls[0][0]), engine="pyogrio")
+      else: gdf = gpd.read_file(ip, engine="pyogrio")
+
+  in_count = int(len(gdf))
+  try: mask = _Parser(_tokenize(str(where_clause)), gdf).parse()
+  except Exception as exc:
+      raise ValueError(f"筛选条件执行失败（{exc}）；可用字段: {[str(c) for c in gdf.columns if c != 'geometry']}")
+  selected = gdf.loc[mask].reset_index(drop=True); count = int(len(selected))
+  if expect_min > 0 and count < expect_min:
+      raise ValueError(f"筛选结果仅 {count} 条，少于期望至少 {expect_min} 条；条件: {where_clause}")
+
+  os.makedirs(os.path.dirname(os.path.abspath(out_ds)), exist_ok=True)
+  if os.path.exists(out_ds) and not is_sub:
+      for f in ([os.path.splitext(out_ds)[0] + e for e in (".shp",".shx",".dbf",".prj",".cpg",".qix")] if out_ext == ".shp" else [out_ds]):
+          if os.path.exists(f): os.remove(f)
+  selected.to_file(out_ds, driver=_DRV[out_ext], engine="pyogrio", **({"layer": out_lyr} if out_ext == ".gpkg" else {}))
+  set_result({"output": str(output_path), "feature_count": count, "input_count": in_count,
               "where_clause": where_clause, "share": round(count / in_count, 4) if in_count else 0})
   print(f"Select done: {count}/{in_count} features match [{where_clause}]")
 validation:

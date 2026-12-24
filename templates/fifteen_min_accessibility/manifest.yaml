@@ -1,0 +1,117 @@
+id: fifteen_min_accessibility
+name: 公共设施 15 分钟真实路网可达性（3D 立交路网 + 等时圈 + E2SFCA）
+description: >-
+  口径：道路线矢量 + 设施供给点 + 需求点 → 构建严格 3D 立交分层（f_zlev/t_zlev/z_level/bridge/tunnel 不误打断）
+  与单行方向（oneway）约束的清洁有向路网 → 多源 Dijkstra 5/10/15 分钟真实路网等时圈与覆盖率统计
+  → E2SFCA 增强两步移动搜索法可达性（内置供需加权恒等守恒 sum(P_j * A_j) == sum(S_k) 硬检验与盲区识别）
+  → 模块 D 无头出版级可达性专题图（含 .spec.json 与合规边车）。
+  全程零 ArcGIS Pro / Network Analyst 许可依赖。不做实时交通拥堵与公共交通换乘时刻表仿真。
+version: "1.0"
+backend: [gdal]
+
+data:
+  roads:
+    type: vector
+    required: true
+    purpose: >-
+      道路中心线矢量（.gpkg/.shp/.geojson）。支持 f_zlev/t_zlev/z_level/bridge/tunnel 3D 立交分层、
+      oneway 单行方向与 speed_kmh 限速字段；地理坐标自动投影至米制 UTM
+  facilities:
+    type: vector
+    required: true
+    purpose: 公共设施 / 应急站点矢量点（需含供给容量字段 supply_capacity_field，如床位数/服务能力）
+  demands:
+    type: vector
+    required: true
+    purpose: 需求点 / 社区质心矢量点（需含需求权重字段 demand_weight_field，如常住/老年人口）
+  supply_capacity_field:
+    type: string
+    required: false
+    default: capacity
+    purpose: 设施供给容量字段名（默认 capacity）
+  demand_weight_field:
+    type: string
+    required: false
+    default: pop
+    purpose: 需求权重 / 人口字段名（默认 pop）
+  threshold_min:
+    type: number
+    required: false
+    default: 15.0
+    purpose: E2SFCA 路网阻抗阈值（分钟，默认 15.0）
+  default_speed_kmh:
+    type: number
+    required: false
+    default: 40.0
+    purpose: 道路缺少限速字段时的默认通行速度（km/h，默认 40.0）
+  map_title:
+    type: string
+    required: false
+    default: 公共设施 15 分钟真实路网可达性图
+    purpose: 无头出版级专题图主标题
+
+pipeline:
+  - id: road_net
+    kind: primitive
+    primitive_id: build_clean_road_network
+    params:
+      roads_path: $data.roads
+      default_speed_kmh: $data.default_speed_kmh
+      cost_unit: minutes
+      out_graph_path: $out/road_network.json
+      out_diag_json: $out/road_diag.json
+  - id: isochrones
+    kind: primitive
+    primitive_id: isochrone_service_area
+    params:
+      network_or_roads: $steps.road_net.graph
+      facilities_path: $data.facilities
+      cutoffs: [5.0, 10.0, 15.0]
+      cost_unit: minutes
+      demands_path: $data.demands
+      demand_weight_field: $data.demand_weight_field
+      out_demands_vector: $out/demands_service.gpkg
+      out_isochrone_vector: $out/isochrones.gpkg
+      out_diag_json: $out/iso_diag.json
+  - id: e2sfca
+    kind: primitive
+    primitive_id: e2sfca_accessibility
+    params:
+      supply_path: $data.facilities
+      demand_path: $data.demands
+      supply_capacity_field: $data.supply_capacity_field
+      demand_weight_field: $data.demand_weight_field
+      network_or_roads: $steps.road_net.graph
+      threshold: $data.threshold_min
+      out_demand_vector: $out/e2sfca_demand.gpkg
+      out_diag_json: $out/e2sfca_diag.json
+  - id: access_map
+    kind: create_map
+    params:
+      layers: [$steps.isochrones.output, $steps.e2sfca.output]
+      output_path: $out/accessibility_map.png
+      title: $data.map_title
+      field: cutoff
+      mode: unique
+      backend: python
+      audience: internal
+      watermark: 内部评估·未送审
+
+assertions:
+  - type: file_exists
+    path: $out/road_diag.json
+  - type: file_exists
+    path: $out/isochrones.gpkg
+  - type: file_exists
+    path: $out/e2sfca_demand.gpkg
+  - type: file_exists
+    path: $out/e2sfca_diag.json
+  - type: file_exists
+    path: $out/accessibility_map.png
+  - type: file_exists
+    path: $out/accessibility_map.spec.json
+  - type: file_exists
+    path: $out/accessibility_map.compliance.json
+  - type: feature_count_gt
+    path: $out/e2sfca_demand.gpkg
+    value: 0

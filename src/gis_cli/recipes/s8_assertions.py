@@ -1451,7 +1451,15 @@ def _pending(kind: str, target: str) -> Any:
 def _find_blind_entry(data: Any, target: str, raw: Mapping[str, Any]) -> Mapping[str, Any] | None:
     if isinstance(data, Mapping) and isinstance(data.get("scores"), Mapping):
         return data
-    keys = [str(target or ""), Path(str(target or "")).name, str(raw.get("image") or ""), str(raw.get("task") or "")]
+    target_str = str(target or "")
+    run_key = str(raw.get("run_key") or "")
+    keys = [
+        run_key,
+        target_str,
+        Path(target_str).name if target_str else "",
+        str(raw.get("image") or ""),
+        str(raw.get("task") or ""),
+    ]
     keys = [k for k in keys if k]
     if isinstance(data, Mapping):
         for key in keys:
@@ -1464,12 +1472,17 @@ def _find_blind_entry(data: Any, target: str, raw: Mapping[str, Any]) -> Mapping
                 return only
         return None
     if isinstance(data, list):
-        for item in data:
-            if not isinstance(item, Mapping):
-                continue
-            for key in ("image", "path", "file", "task", "id", "key"):
-                if str(item.get(key) or "") in keys:
-                    return item
+        for key in keys:
+            for item in data:
+                if not isinstance(item, Mapping):
+                    continue
+                item_run_key = str(item.get("run_key") or "")
+                # 带 run_key 的条目绝不经由 task 等低精度键串用到其他 run。
+                if run_key and item_run_key and item_run_key != run_key:
+                    continue
+                for field in ("run_key", "key", "id", "image", "path", "file", "task"):
+                    if str(item.get(field) or "") == key:
+                        return item
         if not keys and len(data) == 1 and isinstance(data[0], Mapping):
             return data[0]
     return None

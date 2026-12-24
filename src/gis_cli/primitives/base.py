@@ -191,7 +191,7 @@ def missing_dependency_result(
     pkgs = [str(p) for p in missing_pkgs if p]
     default_hint = (
         f"当前解释器缺少可选地理包：{', '.join(pkgs)}。"
-        "请使用 FastGeo 地理栈环境（如 E:/BST_lab/_s8_geo_venv）或安装 gis-task-cli[primitives]。"
+        '请运行 `python install.py --geo` 建置独立地理栈，或执行 `pip install -e ".[primitives]"`。'
     )
     return PrimitiveResult(
         ok=False,

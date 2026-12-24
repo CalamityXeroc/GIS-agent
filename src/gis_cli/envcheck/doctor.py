@@ -1,29 +1,28 @@
 # -*- coding: utf-8 -*-
-"""环境自检（doctor）：环境不对时，用一句人话 + 一条可执行命令说清缺什么。
+"""环境自检（doctor）：OpenGeo 零授权栈 + 可选 ArcGIS Pro 栈双轨自检。
 
-**唯一判据**：arcpy 能不能 import、能不能真跑一行代码。找到 Pro 但环境坏了，
-和没装 Pro，对用户来说都是"跑不了"，只是修复动作不同。
+**双轨判据**：
+- **轨道 A（已安装 ArcGIS Pro）**：验证 Pro Python、``import arcpy``、版本与 Pro 环境
+  核心依赖；同时探测可选 OpenGeo 地理栈（未装仅为 ``warn``，绝不把健康 Pro 机器判红）。
+- **轨道 B（未安装 ArcGIS Pro，但 OpenGeo 零授权地理栈可用）**：``pro_installed``
+  降级为 ``warn``，``arcpy_importable`` / ``pro_version`` 为 ``skip``，``deps`` 校验
+  当前解释器的 9 个核心依赖；全过时退出码为 ``0``，可零授权运行 FastGeo / GDAL /
+  模块 C 原语 / 无头制图（仅 ``.aprx`` 与 ArcPy 专属配方需要 Pro）。
+- **轨道 C（既无 ArcGIS Pro 又无可用 OpenGeo）**：``pro_installed`` 保持 ``fail``，
+  同时给出 ``ARCGIS_PRO_PYTHON`` 与零授权方案 ``python install.py --geo``。
 
 明确不做（写在这里是为了挡住后续"顺手加一下"）：
 - 不检测 ArcGIS Pro 许可证（用户可能用非正版，检测既无用又冒犯）；
 - 不引导下载、不教安装、不给购买链接；
-- 不自动修改用户环境（只给命令；动手要用户显式 ``--fix-install``）。
+- 不自动修改用户环境（只给命令；动手要用户显式 ``--fix-install`` 或 ``install.py --geo``）。
 
 两条设计约束（都踩过坑）：
 
-1. **Pro 环境那几项（arcpy / 版本 / 核心依赖）统一走 ``discover_arcgis_pro_python()``
-   返回的解释器，绝不 fallback 到 ``sys.executable``**。用错解释器查依赖，结论会正好
-   相反：开发 venv 里 9 个包装齐了，ArcGIS Pro 环境里没装 —— 而用户真正要跑的是 Pro
-   那个。**这条约束只适用于 Pro 环境那几项**；``pyproj`` / web 依赖 / ``src`` 是不是在
-   ``sys.path`` 上这几项查的恰恰是**当前进程**——真正起 ``giscli web`` 的是它，不是
-   Pro 环境（两者是不同的问题，各自的 hint 里都写明了查的是谁）。
-2. **两个子进程探测（arcpy 导入 / 依赖导入）并行跑**。本机实测 ``import arcpy``
-   10.7s（冷启动 18.6s）、9 个包真实导入 2.3s；串起来 13s，并行后只等最慢的那个。
-
-**耗时**（实测，本机 ArcGIS Pro 3.6）：暖机约 11~15s、冷启约 17~19s。构成：
-``import arcpy`` 10.7s（冷启 18.6s）+ 9 个包真实导入 2.3s（已与前者并行）+ 其余检查
-< 0.5s。规格 §1.6 写的"体检 ≤10 秒"在不放弃真实导入的前提下做不到，而真实导入正是
-本命令的唯一判据，所以这里按实测值给预期，不承诺 10s。
+1. **有 Pro 时，Pro 环境那几项（arcpy / 版本 / 核心依赖）统一走 ``discover_arcgis_pro_python()``
+   返回的解释器，绝不 fallback 到 ``sys.executable``**；无 Pro 且启用零授权 OpenGeo
+   后端时，``deps`` 才校验当前解释器（真正运行 CLI 与引擎的解释器）。``pyproj`` / web 依赖 /
+   ``src`` 是不是在 ``sys.path`` 上这几项始终查**当前进程**。
+2. **Pro 侧两个子进程探测（arcpy 导入 / 依赖导入）与 OpenGeo 探测并行跑**，减少等待时间。
 
 路径检查里，Pro 安装目录含空格**只写进 detail、不报警**：默认安装位置就是
 ``C:\\Program Files\\ArcGIS\\Pro``，报警等于对所有人报警。工作目录含空格才 warn
@@ -32,9 +31,11 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -83,6 +84,45 @@ WEB_DEPENDENCIES: tuple[tuple[str, str], ...] = (
     ("uvicorn", "uvicorn"),
     ("starlette", "starlette"),
 )
+
+#: OpenGeo 零授权地理栈核心包（只在子进程探测，不在本模块顶层导入）。
+OPENGEO_CORE_MODULES: tuple[str, ...] = (
+    "geopandas",
+    "shapely",
+    "pyproj",
+    "pyogrio",
+    "rasterio",
+    "matplotlib",
+)
+#: 判定 OpenGeo 地理栈可用的最低空间核心包集合（避免仅装 [web] 含 pyproj 被误判通过）。
+OPENGEO_REQUIRED_MODULES: tuple[str, ...] = (
+    "geopandas",
+    "shapely",
+    "pyproj",
+    "pyogrio",
+    "rasterio",
+)
+#: 模块 C 原语可选包（用于能力标注）。
+OPENGEO_PRIMITIVES_MODULES: tuple[str, ...] = (
+    "scipy",
+    "networkx",
+    "libpysal",
+    "esda",
+    "xarray",
+    "duckdb",
+    "ezdxf",
+    "whitebox",
+)
+#: 模块 D 无头制图可选包（用于能力标注）。
+OPENGEO_CARTOGRAPHY_MODULES: tuple[str, ...] = (
+    "matplotlib",
+    "pyproj",
+    "cartopy",
+    "adjustText",
+)
+
+#: OpenGeo 子进程探测超时。
+OPENGEO_PROBE_TIMEOUT = 30
 
 #: arcpy 导入探测的超时。冷启动实测 18.6s，给足余量；这里不是性能指标。
 ARCPY_PROBE_TIMEOUT = 120
@@ -273,6 +313,193 @@ def _probe_specs(info: ArcGISPythonInfo) -> _Probe:
     )
 
 
+def _opengeo_probe_code() -> str:
+    core_mods = json.dumps(list(OPENGEO_CORE_MODULES))
+    req_mods = json.dumps(list(OPENGEO_REQUIRED_MODULES))
+    prim_mods = json.dumps(list(OPENGEO_PRIMITIVES_MODULES))
+    carto_mods = json.dumps(list(OPENGEO_CARTOGRAPHY_MODULES))
+    return dedent(
+        f'''
+        import importlib, importlib.util, json, os, tempfile
+
+        core_mods = {core_mods}
+        req_mods = set({req_mods})
+        prim_mods = {prim_mods}
+        carto_mods = {carto_mods}
+
+        available = []
+        missing = []
+        for name in core_mods:
+            try:
+                importlib.import_module(name)
+                available.append(name)
+            except Exception:
+                missing.append(name)
+
+        io_ok = False
+        io_engine = None
+        if "geopandas" in available and "shapely" in available:
+            import geopandas as gpd
+            feature = {{
+                "type": "FeatureCollection",
+                "features": [
+                    {{
+                        "type": "Feature",
+                        "properties": {{"id": 1}},
+                        "geometry": {{"type": "Point", "coordinates": [0.0, 0.0]}},
+                    }}
+                ],
+            }}
+            handle, path = tempfile.mkstemp(suffix=".geojson")
+            os.close(handle)
+            try:
+                with open(path, "w", encoding="utf-8") as stream:
+                    json.dump(feature, stream)
+                try:
+                    gpd.read_file(path)
+                    io_ok = True
+                    io_engine = None
+                except Exception:
+                    try:
+                        gpd.read_file(path, engine="pyogrio")
+                        io_ok = True
+                        io_engine = "pyogrio"
+                    except Exception:
+                        io_ok = False
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+        primitives_modules = []
+        for name in prim_mods:
+            try:
+                if importlib.util.find_spec(name) is not None:
+                    primitives_modules.append(name)
+            except Exception:
+                pass
+
+        cartography_modules = []
+        for name in carto_mods:
+            try:
+                if importlib.util.find_spec(name) is not None:
+                    cartography_modules.append(name)
+            except Exception:
+                pass
+
+        primitives_ready = all(
+            m in primitives_modules for m in ("scipy", "networkx", "libpysal", "xarray")
+        )
+        cartography_ready = ("matplotlib" in available) and ("pyproj" in available)
+        ok = bool(io_ok and req_mods.issubset(available))
+        print(json.dumps({{
+            "ok": ok,
+            "io_ok": io_ok,
+            "io_engine": io_engine,
+            "available": available,
+            "missing": missing,
+            "primitives_ready": primitives_ready,
+            "primitives_modules": primitives_modules,
+            "cartography_ready": cartography_ready,
+            "cartography_modules": cartography_modules,
+        }}))
+        '''
+    )
+
+
+def _probe_opengeo() -> dict[str, Any]:
+    """探测零授权 OpenGeo 地理栈解释器与核心/扩展模块可用性。
+
+    复用 ``fast_geo_runner.resolve_fast_python()`` 定位候选解释器，再通过单次子进程
+    检测 ``geopandas`` / ``shapely`` / ``pyproj`` / ``pyogrio`` / ``rasterio`` /
+    ``matplotlib`` 真实可导入性与 GeoJSON 读盘，以及可选 ``primitives`` / ``cartography``
+    可用情况。不在当前进程导入任何重型地理包，并保持函数独立以便单测 ``monkeypatch``。
+    """
+    fallback: dict[str, Any] = {
+        "ok": False,
+        "python": "",
+        "io_engine": None,
+        "available": [],
+        "missing": list(OPENGEO_CORE_MODULES),
+        "primitives_ready": False,
+        "primitives_modules": [],
+        "cartography_ready": False,
+        "cartography_modules": [],
+        "error": "",
+    }
+    try:
+        from ..runtime import fast_geo_runner as fg
+
+        chosen, _io_hint = fg.resolve_fast_python()
+    except Exception as exc:
+        fallback["error"] = f"解释器发现失败：{_short(exc)}"
+        return fallback
+
+    if not chosen or not Path(chosen).exists():
+        fallback["error"] = "未找到可用的地理栈 Python 解释器"
+        return fallback
+
+    probe_env = dict(os.environ)
+    py_prefix = os.path.normcase(str(Path(chosen).resolve().parent.parent))
+    for geo_env in ("PROJ_LIB", "PROJ_DATA", "GDAL_DATA"):
+        raw_val = probe_env.get(geo_env)
+        if raw_val and not os.path.normcase(os.path.abspath(raw_val)).startswith(py_prefix):
+            probe_env.pop(geo_env, None)
+
+    try:
+        proc = subprocess.run(
+            [chosen, "-c", _opengeo_probe_code()],
+            capture_output=True,
+            timeout=OPENGEO_PROBE_TIMEOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=probe_env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except Exception as exc:
+        fallback["python"] = chosen
+        fallback["error"] = f"探测失败：{_short(exc)}"
+        return fallback
+
+    if proc.returncode != 0:
+        fallback["python"] = chosen
+        fallback["error"] = _short(proc.stderr or proc.stdout or f"rc={proc.returncode}")
+        return fallback
+
+    lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        fallback["python"] = chosen
+        fallback["error"] = "探测子进程无输出"
+        return fallback
+
+    try:
+        payload = json.loads(lines[-1])
+    except Exception as exc:
+        fallback["python"] = chosen
+        fallback["error"] = f"探测输出解析失败：{_short(exc)}"
+        return fallback
+
+    if not isinstance(payload, dict):
+        fallback["python"] = chosen
+        fallback["error"] = "探测输出格式异常"
+        return fallback
+
+    return {
+        "ok": bool(payload.get("ok")),
+        "python": chosen,
+        "io_engine": payload.get("io_engine"),
+        "available": list(payload.get("available") or []),
+        "missing": list(payload.get("missing") or []),
+        "primitives_ready": bool(payload.get("primitives_ready")),
+        "primitives_modules": list(payload.get("primitives_modules") or []),
+        "cartography_ready": bool(payload.get("cartography_ready")),
+        "cartography_modules": list(payload.get("cartography_modules") or []),
+        "error": "" if payload.get("ok") else str(payload.get("error") or ""),
+    }
+
+
 def _discover() -> tuple[ArcGISPythonInfo | None, str]:
     """找解释器。连注册表都读崩了也不能把 doctor 带崩 —— 那就是 exit 2 了。"""
     try:
@@ -317,9 +544,25 @@ def _existing_candidates() -> list[tuple[str, str]]:
 
 
 def _check_pro_installed(
-    info: ArcGISPythonInfo | None, discovery_error: str
+    info: ArcGISPythonInfo | None,
+    discovery_error: str,
+    *,
+    opengeo_ok: bool = False,
 ) -> CheckResult:
     if info is None:
+        if opengeo_ok:
+            return CheckResult(
+                "pro_installed",
+                WARN,
+                (
+                    "未安装 ArcGIS Pro，已启用零授权 OpenGeo 后端，可运行 FastGeo / GDAL / "
+                    "模块 C 原语 / 无头制图；仅 .aprx 与 ArcPy 专属配方需要 Pro"
+                ),
+                hint=(
+                    f"已试过：{_tried_routes()}。如需启用 ArcPy，可安装 ArcGIS Pro 或用环境变量指定："
+                    r'set ARCGIS_PRO_PYTHON=<安装目录>\bin\Python\envs\arcgispro-py3\python.exe'
+                ),
+            )
         return CheckResult(
             "pro_installed",
             FAIL,
@@ -327,6 +570,7 @@ def _check_pro_installed(
             hint=(
                 f"已试过：{_tried_routes()}。装在别处就用环境变量指定："
                 r'set ARCGIS_PRO_PYTHON=<安装目录>\bin\Python\envs\arcgispro-py3\python.exe'
+                "；无 ArcGIS Pro 授权可启用零授权地理栈：python install.py --geo"
             ),
         )
 
@@ -346,6 +590,87 @@ def _check_pro_installed(
             f"另发现 {len(others)} 个可用解释器：{listed}{more}。本次用的是上面那个；"
             f"要换用别的就设 ARCGIS_PRO_PYTHON={others[0]}"
         ),
+    )
+
+
+def _check_opengeo_stack(opengeo: dict[str, Any]) -> CheckResult:
+    """检查零授权 OpenGeo 地理栈可用性（可用 → PASS，不可用 → WARN）。"""
+    if opengeo.get("ok"):
+        python_path = str(opengeo.get("python") or "").strip() or sys.executable
+        available = [str(m) for m in (opengeo.get("available") or []) if m]
+        missing = [str(m) for m in (opengeo.get("missing") or []) if m]
+        extras_notes: list[str] = []
+        if opengeo.get("primitives_ready"):
+            extras_notes.append("primitives 可用")
+        elif opengeo.get("primitives_modules"):
+            extras_notes.append(f"primitives 部分可用({len(opengeo['primitives_modules'])})")
+        else:
+            extras_notes.append("primitives 未装")
+        if opengeo.get("cartography_ready"):
+            carto_mods = list(opengeo.get("cartography_modules") or [])
+            if "cartopy" in carto_mods:
+                extras_notes.append("cartography 可用(含 cartopy)")
+            else:
+                extras_notes.append("cartography 可用")
+        else:
+            extras_notes.append("cartography 未装")
+        io_note = f"，I/O={opengeo['io_engine']}" if opengeo.get("io_engine") else ""
+        mods_text = "/".join(available) if available else "geopandas/shapely/pyproj/pyogrio/rasterio"
+        detail = f"{python_path}（可用：{mods_text}{io_note}；{'，'.join(extras_notes)}）"
+        hint = (
+            f'缺少可选模块 {", ".join(missing)}，可执行：pip install -e ".[gdal,cartography]"'
+            if missing
+            else None
+        )
+        return CheckResult("opengeo_stack", PASS, detail, hint=hint)
+
+    missing = [str(m) for m in (opengeo.get("missing") or []) if m]
+    err = str(opengeo.get("error") or "").strip()
+    if missing:
+        detail = f"未检测到可用 OpenGeo 零授权地理栈（缺 {', '.join(missing)}）"
+    elif err:
+        detail = f"未检测到可用 OpenGeo 零授权地理栈（{err}）"
+    else:
+        detail = "未检测到可用 OpenGeo 零授权地理栈"
+    return CheckResult(
+        "opengeo_stack",
+        WARN,
+        detail,
+        hint='运行 python install.py --geo 建置独立 .venv-geo，或执行 pip install -e ".[gdal,cartography]"',
+    )
+
+
+def _check_current_core_deps(*, fast: bool = False) -> CheckResult:
+    """在当前解释器检查 9 个核心依赖（无 Pro 但 OpenGeo 可用时使用）。"""
+    missing: list[str] = []
+    for module, _dist in CORE_DEPENDENCIES:
+        try:
+            if fast:
+                ok = importlib.util.find_spec(module) is not None
+            else:
+                importlib.import_module(module)
+                ok = True
+        except Exception:
+            ok = False
+        if not ok:
+            missing.append(module)
+
+    prefix = _runtime_prefix()
+    if not missing:
+        verb = "都在" if fast else "均可导入"
+        return CheckResult(
+            "deps",
+            PASS,
+            f"{len(CORE_DEPENDENCIES)} 个核心包{verb}（{prefix}）" + ("，启动快检" if fast else ""),
+        )
+
+    dist_names = [_dist_name(module) for module in missing]
+    joined = "、".join(dist_names)
+    return CheckResult(
+        "deps",
+        FAIL,
+        f"缺依赖 {joined}（{prefix}）",
+        hint=f'"{sys.executable}" -m pip install {" ".join(dist_names)}',
     )
 
 
@@ -613,6 +938,8 @@ def _check_path_nonascii(workspace: Path, info: ArcGISPythonInfo | None) -> Chec
             "路径含非 ASCII 字符（中文等）：" + "；".join(offenders),
             hint="历史上能跑，只是偶发编码问题；换到纯英文路径（如 E:\\gis_work）最稳",
         )
+    if prefix is None:
+        return CheckResult("path_nonascii", PASS, "工作目录是纯 ASCII")
     return CheckResult("path_nonascii", PASS, "Pro 环境与工作目录都是纯 ASCII")
 
 
@@ -686,16 +1013,13 @@ def _short(value: Any, limit: int = 200) -> str:
 
 def _parallel_probes(
     info: ArcGISPythonInfo,
-) -> tuple[_Probe, _Probe]:
-    """arcpy 导入与依赖导入并行跑。
-
-    串行实测 10.7s + 2.3s = 13s；并行只等最慢的那个（约 11s），而"10 秒说清"
-    是这个命令存在的理由，能省 2s 就省。
-    """
-    with ThreadPoolExecutor(max_workers=2) as pool:
+) -> tuple[_Probe, _Probe, dict[str, Any]]:
+    """arcpy 导入、Pro 依赖导入与 OpenGeo 探测并行跑，避免叠加等待时间。"""
+    with ThreadPoolExecutor(max_workers=3) as pool:
         arcpy_future = pool.submit(_probe_arcpy, info)
         deps_future = pool.submit(_probe_deps, info)
-        return arcpy_future.result(), deps_future.result()
+        opengeo_future = pool.submit(_probe_opengeo)
+        return arcpy_future.result(), deps_future.result(), opengeo_future.result()
 
 
 def run_checks(
@@ -703,7 +1027,12 @@ def run_checks(
     deep: bool = False,
     workspace: str | Path | None = None,
 ) -> DoctorReport:
-    """跑完整体检（Pro 环境 4 项 + 当前进程 5 项 + 工作目录 3 项）。
+    """跑完整双轨体检（Pro / OpenGeo 栈 + 当前进程 5 项 + 工作目录 3 项）。
+
+    - 轨道 A（有 Pro）：保留既有 Pro 检查并追加 ``opengeo_stack``（未装仅 ``warn``）；
+    - 轨道 B（无 Pro、OpenGeo 可用）：``pro_installed`` 降为 ``warn``，``deps`` 检查当前
+      解释器 9 个核心依赖，全过时退出码为 0；
+    - 轨道 C（既无 Pro 又无 OpenGeo）：``pro_installed`` 为 ``fail``，退出码为 1。
 
     Args:
         deep: 额外跑持久内核启动（``--deep``），默认跳过。
@@ -716,13 +1045,26 @@ def run_checks(
     arcpy_probe: _Probe | None = None
     deps_probe: _Probe | None = None
     if info is not None:
-        arcpy_probe, deps_probe = _parallel_probes(info)
+        arcpy_probe, deps_probe, opengeo = _parallel_probes(info)
+    else:
+        opengeo = _probe_opengeo()
+
+    opengeo_check = _check_opengeo_stack(opengeo)
+    opengeo_ok = opengeo_check.status == PASS
+
+    if info is not None:
+        deps_check = _check_deps(info, deps_probe)
+    elif opengeo_ok:
+        deps_check = _check_current_core_deps(fast=False)
+    else:
+        deps_check = _check_deps(None, None)
 
     checks = [
-        _check_pro_installed(info, discovery_error),
+        _check_pro_installed(info, discovery_error, opengeo_ok=opengeo_ok),
+        opengeo_check,
         _check_arcpy_importable(info, arcpy_probe),
         _check_pro_version(arcpy_probe),
-        _check_deps(info, deps_probe),
+        deps_check,
         _check_pyproj(),
         _check_web_deps(),
         _check_src_on_path(),
@@ -738,24 +1080,35 @@ def run_checks(
 
 
 def run_startup_checks(*, workspace: str | Path | None = None) -> DoctorReport:
-    """启动时的轻量体检：只做 1/2/4 三项，且**不做真实导入**。
+    """启动时的轻量双轨体检（不做真实 ``import arcpy``）。
 
-    为什么不用完整版：本机实测 ``import arcpy`` 10.7s（冷启动 18.6s），
-    每次 ``chat`` / ``loop`` 启动都付这个代价不可接受；而启动时要知道的只是
-    "缺不缺东西"。真跑一行代码由 ``gis-agent doctor`` 负责。
-
-    一次子进程（约 0.6s）同时查 arcpy 模块在不在、9 个核心依赖缺哪个。
+    - 有 Pro 时：一次子进程（约 0.6s）查 arcpy 模块在位与 9 个核心依赖；
+    - 无 Pro 时：探测 OpenGeo 零授权地理栈，若可用且当前解释器 9 个核心依赖就绪，
+      返回 ``ok == True``，避免在无 Pro 机器启动 ``chat`` / ``loop`` 时误报阻断横幅。
     """
     started = time.monotonic()
     ws = Path(workspace) if workspace is not None else Path.cwd()
+    _ = ws
     info, discovery_error = _discover()
 
-    spec_probe: _Probe | None = _probe_specs(info) if info is not None else None
+    if info is None:
+        opengeo = _probe_opengeo()
+        opengeo_check = _check_opengeo_stack(opengeo)
+        opengeo_ok = opengeo_check.status == PASS
+        checks = [
+            _check_pro_installed(None, discovery_error, opengeo_ok=opengeo_ok),
+            opengeo_check,
+            CheckResult("arcpy_importable", SKIP, "未找到 ArcGIS Pro Python，无法检查"),
+            _check_current_core_deps(fast=True)
+            if opengeo_ok
+            else _check_deps(None, None, fast=True),
+        ]
+        return DoctorReport(checks=checks, elapsed_seconds=time.monotonic() - started)
+
+    spec_probe: _Probe | None = _probe_specs(info)
     spec_data = (spec_probe.data or {}) if spec_probe is not None and spec_probe.ok else {}
 
-    if info is None:
-        arcpy_check = CheckResult("arcpy_importable", SKIP, "未找到 ArcGIS Pro Python，无法检查")
-    elif spec_probe is None or not spec_probe.ok:
+    if spec_probe is None or not spec_probe.ok:
         # 快检**自己**没跑起来（超时 / 子进程没起来）：这不能说成"环境里没有 arcpy"，
         # 否则慢机器上用户会去重装 Pro，而再跑一次 doctor 又是全 pass。
         arcpy_check = CheckResult(

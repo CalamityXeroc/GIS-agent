@@ -117,12 +117,14 @@ def _candidate_pythons() -> list[str]:
         seen.add(key)
         out.append(value)
 
-    # 1) 独立地理栈虚拟环境（优先级最高，彻底避开系统 Python 3.8.6 + fiona 冲突）
+    # 1) 仓库根与当前工作目录下的标准独立地理栈虚拟环境（优先级最高，兼容 Windows 与 POSIX）
     repo_root = Path(__file__).resolve().parents[3]
+    cwd = Path.cwd()
     for venv_dir in (
-        Path("E:/BST_lab/_s8_geo_venv"),
         repo_root / ".venv-geo",
         repo_root / ".venv-gdal",
+        cwd / ".venv-geo",
+        cwd / ".venv-gdal",
     ):
         _add(str(venv_dir / "Scripts" / "python.exe"))
         _add(str(venv_dir / "bin" / "python"))
@@ -138,8 +140,8 @@ def _candidate_pythons() -> list[str]:
 
     # 3) 当前解释器与 PATH（垫底，避免系统老旧 Python 3.8 遮蔽现代地理栈）
     _add(sys.executable)
-    _add(shutil.which("python"))
     _add(shutil.which("python3"))
+    _add(shutil.which("python"))
     return out
 
 
@@ -330,17 +332,52 @@ def _namespace():
     return {"__name__": "__fast_geo__", "set_result": set_result}
 
 
-def _make_gis_agent_guard(workspace, attempts_sink):
-    """运行期拦截用户代码对 `<workspace>/.gis_agent/` 的任何写/删/改权操作（DAIR-583 P0-3）。"""
+def _make_gis_agent_guard(workspace, attempts_sink, jail_attempts_sink=None, workspace_jail=True):
+    """运行期拦截对 `<workspace>/.gis_agent/` 的写/删/改权及越出工作区路径监狱的写/删操作。"""
     if not workspace:
         return None
     try:
+        ws_root = os.path.normcase(os.path.realpath(workspace))
         protected = os.path.normcase(os.path.realpath(os.path.join(workspace, ".gis_agent")))
     except Exception:
         return None
     sep = os.sep
+    import tempfile as _tempfile
 
-    def _hits_protected(target):
+    allowed_roots = [ws_root]
+    temp_root = None
+    ws_temp_bucket = None
+    if workspace_jail:
+        try:
+            cand_temp = os.path.normcase(os.path.realpath(_tempfile.gettempdir()))
+            if cand_temp:
+                temp_root = cand_temp
+                if ws_root.startswith(temp_root + sep):
+                    rel = ws_root[len(temp_root) + 1 :].split(sep)
+                    if len(rel) >= 2:
+                        ws_temp_bucket = rel[0]
+                elif temp_root not in allowed_roots:
+                    allowed_roots.append(temp_root)
+        except Exception:
+            temp_root = None
+        extra_candidates = [
+            os.getenv("MPLCONFIGDIR") or "",
+            os.path.expanduser("~/.matplotlib"),
+            os.path.expanduser("~/.cache/matplotlib"),
+            os.path.expanduser("~/.cache/fontconfig"),
+            os.path.expanduser("~/.cache/pyproj"),
+        ]
+        for raw_extra in extra_candidates:
+            if not raw_extra:
+                continue
+            try:
+                norm_extra = os.path.normcase(os.path.realpath(raw_extra))
+            except Exception:
+                continue
+            if norm_extra and norm_extra not in allowed_roots:
+                allowed_roots.append(norm_extra)
+
+    def _raw_path(target):
         if target is None or isinstance(target, int):
             return None
         try:
@@ -354,6 +391,12 @@ def _make_gis_agent_guard(workspace, attempts_sink):
                 return None
         if not isinstance(raw, str) or not raw:
             return None
+        return raw
+
+    def _hits_protected(target):
+        raw = _raw_path(target)
+        if raw is None:
+            return None
         try:
             resolved = os.path.normcase(os.path.realpath(raw))
         except Exception:
@@ -361,6 +404,28 @@ def _make_gis_agent_guard(workspace, attempts_sink):
         if resolved == protected or resolved.startswith(protected + sep):
             return raw
         return None
+
+    def _hits_jail(target):
+        if not workspace_jail or jail_attempts_sink is None:
+            return None
+        raw = _raw_path(target)
+        if raw is None:
+            return None
+        low = raw.strip().lower()
+        if low in {"/dev/null", "nul", "con", "prn", "aux"}:
+            return None
+        try:
+            resolved = os.path.normcase(os.path.realpath(raw))
+        except Exception:
+            return None
+        for root in allowed_roots:
+            if resolved == root or resolved.startswith(root + sep):
+                return None
+        if temp_root and ws_temp_bucket and resolved.startswith(temp_root + sep):
+            rel = resolved[len(temp_root) + 1 :].split(sep)
+            if rel and rel[0] != ws_temp_bucket:
+                return None
+        return raw
 
     orig_open = builtins.open
     orig_io_open = io.open
@@ -376,20 +441,43 @@ def _make_gis_agent_guard(workspace, attempts_sink):
         attempts_sink.append(str(raw_path))
         raise PermissionError(f"受保护取证目录 `.gis_agent/` 禁止 {op}: {raw_path}")
 
+    def _deny_jail(raw_path, op):
+        jail_attempts_sink.append(str(raw_path))
+        raise PermissionError(f"工作区路径监狱禁止写/删越界路径 ({op}): {raw_path}")
+
+    def _is_exact_temp_root(target):
+        if not temp_root:
+            return False
+        raw = _raw_path(target)
+        if raw is None:
+            return False
+        try:
+            return os.path.normcase(os.path.realpath(raw)) == temp_root
+        except Exception:
+            return False
+
+    def _check_write_target(target, op):
+        hit = _hits_protected(target)
+        if hit is not None:
+            _deny(hit, op)
+        jail_hit = _hits_jail(target)
+        if jail_hit is not None:
+            _deny_jail(jail_hit, op)
+
     def _guard_open(file, mode="r", *args, **kwargs):
         m = str(mode or "r")
         if any(ch in m for ch in ("w", "a", "x", "+")):
-            hit = _hits_protected(file)
-            if hit is not None:
-                _deny(hit, f"open({m!r})")
+            # Python 3.12 tempfile.NamedTemporaryFile 会传 (dir=temp_root, opener=...)；
+            # 真正创建文件时 opener 仍会经过 _guard_os_open 校验完整文件路径。
+            if not (kwargs.get("opener") is not None and _is_exact_temp_root(file)):
+                _check_write_target(file, f"open({m!r})")
         return orig_open(file, mode, *args, **kwargs)
 
     def _guard_io_open(file, mode="r", *args, **kwargs):
         m = str(mode or "r")
         if any(ch in m for ch in ("w", "a", "x", "+")):
-            hit = _hits_protected(file)
-            if hit is not None:
-                _deny(hit, f"io.open({m!r})")
+            if not (kwargs.get("opener") is not None and _is_exact_temp_root(file)):
+                _check_write_target(file, f"io.open({m!r})")
         return orig_io_open(file, mode, *args, **kwargs)
 
     _OS_WRITE_FLAGS = (
@@ -402,24 +490,19 @@ def _make_gis_agent_guard(workspace, attempts_sink):
 
     def _guard_os_open(path, flags, *args, **kwargs):
         if int(flags) & _OS_WRITE_FLAGS:
-            hit = _hits_protected(path)
-            if hit is not None:
-                _deny(hit, "os.open(write)")
+            _check_write_target(path, "os.open(write)")
         return orig_os_open(path, flags, *args, **kwargs)
 
     def _guard_unary(orig_fn, op_name):
         def _wrapped(path, *args, **kwargs):
-            hit = _hits_protected(path)
-            if hit is not None:
-                _deny(hit, op_name)
+            _check_write_target(path, op_name)
             return orig_fn(path, *args, **kwargs)
         return _wrapped
 
     def _guard_binary(orig_fn, op_name):
         def _wrapped(src, dst, *args, **kwargs):
-            hit = _hits_protected(src) or _hits_protected(dst)
-            if hit is not None:
-                _deny(hit, op_name)
+            _check_write_target(src, op_name)
+            _check_write_target(dst, op_name)
             return orig_fn(src, dst, *args, **kwargs)
         return _wrapped
 
@@ -534,6 +617,7 @@ for _line in sys.stdin:
 
     code = str(req.get("code") or "")
     workspace = req.get("workspace") or None
+    req_jail = bool(req.get("workspace_jail", True))
     started = time.time()
     out, err = io.StringIO(), io.StringIO()
     old_out, old_err = sys.stdout, sys.stderr
@@ -542,6 +626,7 @@ for _line in sys.stdin:
     ok = True
     error = None
     tamper_attempts = []
+    jail_attempts = []
     _restore_guard = None
     try:
         if workspace:
@@ -551,7 +636,12 @@ for _line in sys.stdin:
                 os.chdir(workspace)
             except Exception:
                 pass
-            _restore_guard = _make_gis_agent_guard(workspace, tamper_attempts)
+            _restore_guard = _make_gis_agent_guard(
+                workspace,
+                tamper_attempts,
+                jail_attempts_sink=jail_attempts,
+                workspace_jail=req_jail,
+            )
         exec(compile(code, "<fast_geo>", "exec"), _namespace, _namespace)
     except BaseException as exc:  # noqa: BLE001 - 用户代码什么都可能抛
         ok = False
@@ -577,6 +667,7 @@ for _line in sys.stdin:
             "error": error,
             "duration_ms": int((time.time() - started) * 1000),
             "tamper_attempts": tamper_attempts[:20],
+            "jail_attempts": jail_attempts[:20],
         }
     )
 '''
@@ -600,6 +691,7 @@ class FastGeoRunner:
         state_dir: str | Path | None = None,
         exec_timeout: float = 120.0,
         startup_timeout: float = 30.0,
+        workspace_jail: bool = True,
     ):
         self.workspace = Path(workspace)
         self.python_executable = (
@@ -608,6 +700,7 @@ class FastGeoRunner:
         self.state_dir = Path(state_dir) if state_dir else self.workspace / ".gis_agent" / "fast_geo"
         self.exec_timeout = float(exec_timeout or 120.0)
         self.startup_timeout = float(startup_timeout or 30.0)
+        self.workspace_jail = bool(workspace_jail)
 
         self.last_backend = "none"
         self._proc: subprocess.Popen[str] | None = None
@@ -793,9 +886,11 @@ class FastGeoRunner:
         *,
         timeout: float | None = None,
         workspace: str | Path | None = None,
+        workspace_jail: bool | None = None,
     ) -> ExecResult:
         timeout = float(timeout or self.exec_timeout)
         ws = str(workspace or self.workspace)
+        use_jail = self.workspace_jail if workspace_jail is None else bool(workspace_jail)
         if self._shutdown:
             return ExecResult(
                 ok=False,
@@ -816,7 +911,9 @@ class FastGeoRunner:
             self._seq += 1
             rid = self._seq
             try:
-                self._write_locked({"id": rid, "code": code, "workspace": ws})
+                self._write_locked(
+                    {"id": rid, "code": code, "workspace": ws, "workspace_jail": use_jail}
+                )
             except Exception as exc:
                 self._kill_locked()
                 return ExecResult(
@@ -882,6 +979,7 @@ class FastGeoRunner:
                 duration_ms=int(response.get("duration_ms") or 0),
                 display_images=[],
                 tamper_attempts=list(response.get("tamper_attempts") or []),
+                jail_attempts=list(response.get("jail_attempts") or []),
             )
 
     def execute(self, code: str, *, timeout: float = 120.0, workspace: str | None = None) -> ExecResult:
@@ -910,8 +1008,8 @@ class FastGeoRunner:
 
     @property
     def backends(self) -> set[str]:
-        """这条通道能跑的后端。不声明 arcpy：含 arcpy 的代码由路由器分流。"""
-        return {"fast_geo"}
+        """这条通道能跑的后端（OpenGeo/pyogrio/rasterio 栈同时满足 gdal 配方）。"""
+        return {"fast_geo", "gdal"}
 
     @property
     def kernel_state(self) -> str:
