@@ -112,6 +112,17 @@ _GDAL_RESAMPLING_CODE_MAP: dict[int, str] = {
 }
 
 
+_MASS_CONSERVING_METHODS: frozenset[str] = frozenset(
+    {
+        "MASS_CONSERVING",
+        "DENSITY_REPROJECT_MULTIPLY",
+        "EXACT_SUBPIXEL_SUM",
+        "AREA_WEIGHTED_SUM",
+        "SUM",
+    }
+)
+
+
 def _norm_resampling(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return ""
@@ -1207,11 +1218,50 @@ def _derive_empirical_facts(
     elif source_epsg is not None:
         area_epsg = source_epsg
 
-    # 3) resampling_method & 领域原语事实
+    # 3) resampling_method & 领域原语事实（区分活跃交付/成功原语与纯探查试算）
     domain_facts = snapshot.merged_domain_facts()
-    resampling_method = _norm_resampling(resamp_ops[-1].get("method")) if resamp_ops else ""
-    if not resampling_method and domain_facts.get("resampling_method") is not None:
-        resampling_method = _norm_resampling(domain_facts.get("resampling_method"))
+    active_resampling_methods: list[str] = []
+    fallback_resampling_methods: list[str] = []
+
+    def _push_unique_method(bucket: list[str], method_norm: str) -> None:
+        if method_norm and method_norm not in bucket:
+            bucket.append(method_norm)
+
+    for ev in snapshot.events:
+        has_prim = bool(ev.primitive_ops)
+        has_ok_prim = any(bool(p.get("ok")) for p in ev.primitive_ops)
+        if has_prim and not has_ok_prim:
+            continue
+        active = _event_is_active(ev)
+        has_deliverable_out = any(not _is_temp_or_memory_path(k) for k in ev.outputs_written)
+        if has_ok_prim and active:
+            df_r = _norm_resampling((ev.domain_facts or {}).get("resampling_method"))
+            _push_unique_method(active_resampling_methods, df_r)
+        for rop in ev.resampling_ops:
+            m_norm = _norm_resampling(rop.get("method"))
+            if not m_norm:
+                continue
+            _push_unique_method(fallback_resampling_methods, m_norm)
+            if not active:
+                continue
+            rop_path = str(rop.get("path") or "").strip()
+            rop_out = str(rop.get("out_path") or "").strip()
+            is_exploratory_resamp = (
+                not has_ok_prim
+                and not has_deliverable_out
+                and not rop_path
+                and not rop_out
+            )
+            if not is_exploratory_resamp:
+                _push_unique_method(active_resampling_methods, m_norm)
+
+    if not active_resampling_methods:
+        df_top_r = _norm_resampling(domain_facts.get("resampling_method"))
+        _push_unique_method(active_resampling_methods, df_top_r)
+    if not active_resampling_methods:
+        active_resampling_methods = list(fallback_resampling_methods)
+
+    resampling_method = active_resampling_methods[-1] if active_resampling_methods else ""
 
     # 4) unit_factors
     unit_map: dict[str, float] = {}
@@ -1263,6 +1313,7 @@ def _derive_empirical_facts(
         "inferred_from_forensics": inferred_from_forensics,
         "area_epsg": area_epsg,
         "resampling_method": resampling_method,
+        "active_resampling_methods": active_resampling_methods,
         "unit_factors": unit_map,
         "domain_facts": domain_facts,
         "inferred_ops": inferred_ops,
@@ -1621,21 +1672,31 @@ def verify_and_bind_provenance(
                         )
                     )
 
-        # 5) 校验 resampling_method 与实算重采样方法是否冲突
+        # 5) 校验 resampling_method 与实算重采样方法是否冲突（含质量守恒等价族）
         decl_resamp = _norm_resampling(data.get("resampling_method"))
-        if decl_resamp and empirical["resampling_method"] and decl_resamp != empirical["resampling_method"]:
-            findings.append(
-                InvariantFinding(
-                    code="PROVENANCE_DECISION_CONFLICT",
-                    severity="blocking",
-                    dataset=rel,
-                    message=f"{rel} 声明 resampling_method={decl_resamp} 与实算 {empirical['resampling_method']} 冲突",
-                    detail=f"执行血缘记录的重采样算法为 {empirical['resampling_method']}，但自述为 {decl_resamp}。",
-                    claimed=decl_resamp,
-                    measured=empirical["resampling_method"],
-                    correction={"resampling_method": empirical["resampling_method"]},
-                )
+        active_resamps = list(empirical.get("active_resampling_methods") or [])
+        if not active_resamps and empirical.get("resampling_method"):
+            active_resamps = [empirical["resampling_method"]]
+        if decl_resamp and active_resamps:
+            exact_match = decl_resamp in active_resamps
+            conserving_match = (
+                decl_resamp in _MASS_CONSERVING_METHODS
+                and any(m in _MASS_CONSERVING_METHODS for m in active_resamps)
             )
+            if not (exact_match or conserving_match):
+                actual_r = empirical["resampling_method"] or active_resamps[-1]
+                findings.append(
+                    InvariantFinding(
+                        code="PROVENANCE_DECISION_CONFLICT",
+                        severity="blocking",
+                        dataset=rel,
+                        message=f"{rel} 声明 resampling_method={decl_resamp} 与实算 {actual_r} 冲突",
+                        detail=f"执行血缘记录的重采样算法为 {actual_r}，但自述为 {decl_resamp}。",
+                        claimed=decl_resamp,
+                        measured=actual_r,
+                        correction={"resampling_method": actual_r},
+                    )
+                )
 
         # 5b) 校验领域原语实算事实（datum_rectification / snap_grid_applied / hetero_fixes 等）与 decisions.json 是否冲突
         emp_df = empirical.get("domain_facts") or {}

@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import shutil
+import struct
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -36,6 +37,41 @@ from .tools import (
 
 logger = logging.getLogger(__name__)
 
+_ROAD_NETWORK_FIELD_MARKERS: frozenset[str] = frozenset(
+    {"oneway", "f_zlev", "t_zlev", "zlev", "z_level", "speed_kmh"}
+)
+
+
+def _read_dbf_field_names(dbf_path: Path) -> set[str]:
+    """轻量只读解析 Shapefile 同名 .dbf 文件头字段名（小写集合，单文件 <1ms，零外部依赖）。"""
+    names: set[str] = set()
+    try:
+        with dbf_path.open("rb") as fh:
+            hdr = fh.read(32)
+            if len(hdr) < 32:
+                return names
+            header_len = struct.unpack("<H", hdr[8:10])[0]
+            body_len = min(max(0, header_len - 32), 65536)
+            if body_len < 32:
+                return names
+            buf = fh.read(body_len)
+    except OSError:
+        return names
+    pos = 0
+    while pos + 32 <= len(buf):
+        if buf[pos] == 0x0D:
+            break
+        raw_name = buf[pos : pos + 11].split(b"\x00", 1)[0]
+        if raw_name:
+            try:
+                field_name = raw_name.decode("utf-8").strip().lower()
+            except UnicodeDecodeError:
+                field_name = raw_name.decode("gbk", errors="ignore").strip().lower()
+            if field_name:
+                names.add(field_name)
+        pos += 32
+    return names
+
 
 @dataclass
 class LoopConfig:
@@ -55,9 +91,9 @@ class LoopConfig:
     #: 连续无新证据达到该轮数即触发熔断终止（DAIR-562 F3：stalled_rounds >= 3）；<=0 表示关闭。
     stall_abort_rounds: int = 3
     #: 无 wedge 时，每个「有真实进展」的周期内最多把多少次「新代码/新只读探索 + 成功执行 + 无产物」
-    #: 的探索计为证据（W6-2：默认 20，预算耗尽后仍按连续 stalled_rounds 严格熔断）。
+    #: 的探索计为证据（W7-3：默认 35，预算耗尽后仍按连续 stalled_rounds 严格熔断）。
     #: 设为 0 表示只读侦查一律不算证据；任何新产物/覆写更新/断言检查/清单变化/finish 都会重置预算。
-    stall_novel_exec_grace: int = 20
+    stall_novel_exec_grace: int = 35
     #: system prompt 里最多列多少个技能（每个约 120 字符）。P1-0 默认 8，full 模式恢复 40。
     skills_max: int = 8
     #: 是否扫描宿主机全局技能目录（~/.agents/skills 等）；默认 False 避免无关技能噪音。
@@ -476,7 +512,7 @@ class AgentLoop:
             extra_ignore_patterns=self.config.progress_ignore_patterns,
             use_default_patterns=self.config.progress_ignore_defaults,
             exploration_budget=int(
-                20
+                35
                 if getattr(self.config, "stall_novel_exec_grace", None) is None
                 else self.config.stall_novel_exec_grace
             ),
@@ -555,7 +591,7 @@ class AgentLoop:
             extra_ignore_patterns=self.config.progress_ignore_patterns,
             use_default_patterns=self.config.progress_ignore_defaults,
             exploration_budget=int(
-                20
+                35
                 if getattr(self.config, "stall_novel_exec_grace", None) is None
                 else self.config.stall_novel_exec_grace
             ),
@@ -1798,6 +1834,8 @@ class AgentLoop:
         note = (
             "内核超时挂死（kernel_wedged=true）已中断并置当前步骤为 blocked；"
             "严禁重试同一代码/动作，请改用轻量方案或汇总现有产出调用 finish。"
+            "涉及大路网/水文/栅格重算切忌手写纯 Python O(N²) 循环，"
+            "优先改用 run_primitive（如 build_clean_road_network / isochrone_service_area / dem_hydro_preprocess）快速完成。"
         )
         if note not in (observation.hint or ""):
             observation.hint = (observation.hint + "\n" + note) if observation.hint else note
@@ -4836,6 +4874,7 @@ class AgentLoop:
         in_dir = self.workspace / "input"
         exts: set[str] = set()
         tif_names: list[str] = []
+        shp_paths: list[Path] = []
         if in_dir.is_dir():
             try:
                 for root_s, dirs, files in os.walk(in_dir):
@@ -4848,6 +4887,8 @@ class AgentLoop:
                         exts.add(suf)
                         if suf in {".tif", ".tiff"}:
                             tif_names.append(fn.lower())
+                        elif suf == ".shp" and len(shp_paths) < 32:
+                            shp_paths.append(Path(root_s) / fn)
                     if rel_depth >= 2:
                         dirs[:] = []
             except OSError:
@@ -4857,6 +4898,31 @@ class AgentLoop:
                 triggers.append(
                     f"检测到异构专业格式 {'/'.join(hetero_hits)}：优先用 C6（normalize_netcdf_cf / read_gdb_with_domains / ingest_cad_dxf）。"
                 )
+
+        # 数据驱动探测 3D/有向路网矢量（只读 .dbf 头部字段名或已就绪 catalog 非阻塞读取，零题名硬编码）
+        has_road_vector = False
+        for shp_p in shp_paths:
+            dbf_p = shp_p.with_suffix(".dbf")
+            if dbf_p.is_file() and len(_read_dbf_field_names(dbf_p) & _ROAD_NETWORK_FIELD_MARKERS) >= 2:
+                has_road_vector = True
+                break
+        if (
+            not has_road_vector
+            and bool(exts & {".shp", ".gpkg", ".geojson"})
+            and self.catalog is not None
+            and not bool(getattr(self.catalog_prewarmer, "busy", False))
+        ):
+            try:
+                for ds_rec in self.catalog.list_datasets(kind="vector", limit=64):
+                    fset = {
+                        str(getattr(f, "name", None) or (f.get("name") if isinstance(f, Mapping) else "")).strip().lower()
+                        for f in (getattr(ds_rec, "fields", None) or ())
+                    }
+                    if len(fset & _ROAD_NETWORK_FIELD_MARKERS) >= 2:
+                        has_road_vector = True
+                        break
+            except Exception:
+                pass
 
         report = self._get_forensics_report(run_if_missing=False)
         raster_natures: list[str] = []
@@ -4903,14 +4969,65 @@ class AgentLoop:
         )
         if has_tif and (has_dem_hint or not pure_categorical_rasters):
             triggers.append(
-                "C1核心签名：dem_hydro_preprocess(dem_path, out_dir, target_crs, target_resolution_m, depression_method='breach_fill')；"
-                "snap_pour_and_watershed(flow_dir_raster, flow_acc_raster, pour_points, out_watersheds, id_field, lon_col, lat_col, pour_points_crs, snap_dist_m)。"
+                "C1核心签名：dem_hydro_preprocess(dem_path, out_dir, target_crs, target_resolution_m, depression_method='breach_fill', compute_slope=True, engine='auto')；"
+                "snap_pour_and_watershed(flow_dir_raster, flow_acc_raster, pour_points, out_watersheds, id_field, lon_col, lat_col, pour_points_crs, snap_dist_m, watershed_mode='cumulative', dem_or_slope_raster, stream_threshold_km2, out_streams, engine='auto')；"
+                "stream_network_strahler(flow_dir_raster, flow_acc_raster, out_streams, threshold_km2, threshold_cells, out_order_raster)。"
             )
-        if exts & {".shp", ".gpkg", ".geojson"}:
+        if has_tif:
+            triggers.append(
+                "C4核心签名：align_and_resample_raster(src_raster, dst_raster, reference_raster, target_crs, target_resolution, resampling='auto', data_nature='auto')；"
+                "landuse_transition_matrix(pre_raster, post_raster, out_csv, auto_align=True, area_unit='km2', out_pivot_csv)；"
+                "conserved_count_upscale(src_raster, dst_raster, target_crs, target_resolution_m, method='density_reproject', zonal_polygons, zonal_id_field, out_zonal_vector, zonal_sum_field='count_sum', zonal_density_field='count_dens')。"
+            )
+        if has_road_vector:
+            triggers.append(
+                "检测到含方向/高程层级字段的路网矢量：3D 有向路网建图与等时圈服务区必须优先调用 "
+                'run_primitive("build_clean_road_network", ...) + run_primitive("isochrone_service_area", ...)，'
+                "禁止在 execute_code 手写 Dijkstra/邻接表；完整常用签名："
+                "build_clean_road_network(roads_path, id_field, f_zlev_field, t_zlev_field, oneway_field, speed_field, fclass_field, cost_unit='minutes', endpoint_snap_m=0.5, nodize_same_z=False, out_graph_path, out_diag_json)；"
+                "isochrone_service_area(network_or_roads, facilities_path, cutoffs, demands_path, demand_id_field, demand_weight_field, snap_max_m, demand_access_max_m, prefer_ground_z=True, cost_unit='minutes', direction='from_facility', out_demands_vector, out_isochrone_vector, out_diag_json)。"
+            )
+            triggers.append(
+                "C3核心签名：optimal_spatial_weights(vector_path, id_field, value_field, base_contiguity, island_policy, knn_k)；"
+                "moran_gi_fdr(vector_path, value_field, id_field, alpha, fdr_method, out_vector, out_diag_json)。"
+            )
+        elif exts & {".shp", ".gpkg", ".geojson"}:
             triggers.append(
                 "C2/C3核心签名：build_clean_road_network(roads_path, id_field, f_zlev_field, t_zlev_field, oneway_field, speed_field, out_graph_path)；"
                 "isochrone_service_area(network_or_roads, facilities_path, cutoffs, demands_path, demand_id_field, demand_weight_field, out_demands_vector)；"
+                "optimal_spatial_weights(vector_path, id_field, value_field, base_contiguity, island_policy, knn_k)；"
                 "moran_gi_fdr(vector_path, value_field, id_field, alpha, fdr_method, out_vector, out_diag_json)。"
+            )
+
+        # 多栅格 / 草稿图条件触发制图引导（空工作区增量=0 字符，严守 slim <= 6000 预算）
+        has_input_draft_img = bool(exts & {".png", ".jpg", ".jpeg"})
+        has_output_draft_img = False
+        if not has_input_draft_img:
+            out_dir = self.workspace / "output"
+            if out_dir.is_dir():
+                try:
+                    for p_img in out_dir.iterdir():
+                        if p_img.is_file() and p_img.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                            has_output_draft_img = True
+                            break
+                except OSError:
+                    pass
+        if len(tif_names) >= 2:
+            triggers.append(
+                '多期专题图优先 create_map(backend="python", layers=[], output_path="", '
+                'series=[{"layers":[...],"output_path":...,"title":...},...]) '
+                "一次完成统一共享分级、经纬网与 300 DPI 出版出图，勿手写 matplotlib。"
+            )
+        if has_input_draft_img:
+            triggers.append(
+                "检测到输入草稿图：先调 view_image 获取客观图面体检"
+                "（或 execute_code 调 from gis_cli.cartography import audit_map_defects），"
+                '定位全部缺陷后用 create_map(backend="python") 一次重绘出版级成图。'
+            )
+        elif not (len(tif_names) >= 2) and has_output_draft_img:
+            triggers.append(
+                '专题出图/草稿升级优先 create_map(backend="python", ...) '
+                "一次完成经纬网、色盲安全色带与 300 DPI 出版出图，勿手写 matplotlib。"
             )
 
         if triggers:

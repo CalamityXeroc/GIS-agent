@@ -658,12 +658,20 @@ def _check_h8_colorblind_delta_e(spec: Mapping[str, Any], image_path: str, spec_
 
 
 def _check_h9_ink_ratio(spec: Mapping[str, Any], image_path: str, spec_path: str) -> dict[str, Any]:
+    renderer = spec.get("renderer") if isinstance(spec.get("renderer"), Mapping) else {}
+    is_raster = (
+        str(renderer.get("mode") or "").strip().lower() in ("raster_stretch", "raster_unique")
+        or bool(spec.get("primary_is_raster"))
+    )
+    max_ink_ratio = 0.92 if is_raster else 0.60
+    max_pct_str = f"{int(round(max_ink_ratio * 100))}%"
+
     # 合规子项（DAIR-565 §3.7）：对外发布涉中国边界地图必须有审图号
     if spec.get("publication") and spec.get("involves_china_boundary") and not str(spec.get("approval_number") or "").strip():
         return _make_check(
             "H9", ok=False,
             measured={"publication": True, "involves_china_boundary": True, "approval_number": ""},
-            threshold={"ink_ratio_range": [0.01, 0.60], "approval_number_required": True},
+            threshold={"ink_ratio_range": [0.01, max_ink_ratio], "approval_number_required": True},
             where="approval_number",
             detail="对外发布涉中国边界地图缺失审图号（违反地图管理条例合规阻断）",
             image_path=image_path, spec_path=spec_path,
@@ -673,7 +681,7 @@ def _check_h9_ink_ratio(spec: Mapping[str, Any], image_path: str, spec_path: str
         return _make_check(
             "H9", ok=None,
             measured={"image_path": image_path},
-            threshold={"ink_ratio_range": [0.01, 0.60]},
+            threshold={"ink_ratio_range": [0.01, max_ink_ratio]},
             where="map_frame",
             detail="缺少可读取图片，无法量测非白像素墨迹比（unmeasured）",
             image_path=image_path, spec_path=spec_path,
@@ -687,22 +695,22 @@ def _check_h9_ink_ratio(spec: Mapping[str, Any], image_path: str, spec_path: str
         return _make_check(
             "H9", ok=None,
             measured={"ink_ratio": None},
-            threshold={"ink_ratio_range": [0.01, 0.60]},
+            threshold={"ink_ratio_range": [0.01, max_ink_ratio]},
             where="map_frame",
             detail="图片像素量测失败（unmeasured）",
             image_path=image_path, spec_path=spec_path,
         )
     ink_ratio, gray_std = stats
-    ok = (0.01 <= ink_ratio <= 0.60) and (gray_std >= 1.5)
+    ok = (0.01 <= ink_ratio <= max_ink_ratio) and (gray_std >= 1.5)
     return _make_check(
         "H9", ok=ok,
-        measured={"ink_ratio": round(ink_ratio, 4), "gray_std": round(gray_std, 2)},
-        threshold={"min_ink_ratio": 0.01, "max_ink_ratio": 0.60},
+        measured={"ink_ratio": round(ink_ratio, 4), "gray_std": round(gray_std, 2), "primary_is_raster": is_raster},
+        threshold={"min_ink_ratio": 0.01, "max_ink_ratio": max_ink_ratio},
         where="map_frame",
         detail=(
-            f"主图框非白像素占比 {ink_ratio:.2%}（灰度标准差 {gray_std:.1f}），落在 [1%, 60%] 合理区间"
+            f"主图框非白像素占比 {ink_ratio:.2%}（灰度标准差 {gray_std:.1f}），落在 [1%, {max_pct_str}] 合理区间"
             if ok
-            else f"主图框非白像素占比 {ink_ratio:.2%}（灰度标准差 {gray_std:.1f}），超出 [1%, 60%] 合理区间"
+            else f"主图框非白像素占比 {ink_ratio:.2%}（灰度标准差 {gray_std:.1f}），超出 [1%, {max_pct_str}] 合理区间"
         ),
         image_path=image_path, spec_path=spec_path,
     )

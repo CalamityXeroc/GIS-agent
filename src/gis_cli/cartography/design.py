@@ -193,14 +193,6 @@ def design_layout(
     legend = _plan_legend(facts, intent, profile, renderer, legend_needed, legend_reason, occupancy, hints, decisions)
 
     subtitle_text = str(hints.get("subtitle") or intent.get("subtitle") or "").strip()
-    geometry = _solve_geometry(page, profile, title_text, legend, occupancy, decisions, hints, subtitle_text=subtitle_text)
-    title_box = _plan_title(title_text, page, geometry, profile, decisions, hints)
-
-    scale_bar = _plan_scale_bar(geometry, extent, profile, intent, decisions, hints, facts)
-    if hints.get("scale_bar_element_width_mm"):
-        scale_bar["element_width_mm"] = float(hints["scale_bar_element_width_mm"])
-    north_arrow = _plan_north_arrow(geometry, facts, profile, intent, decisions, hints)
-    labels = _plan_labels(facts, profile, decisions, intent=intent, hints=hints)
     primary_crs = ((facts.get("primary") or {}).get("crs") or {})
     graticule_wanted = intent.get("graticule")
     if hints.get("graticule") is not None:
@@ -210,7 +202,30 @@ def design_layout(
             primary_crs
             and any(primary_crs.get(k) for k in ("wkid", "epsg", "proj4", "wkt", "name", "is_projected", "is_geographic"))
         )
-        graticule_wanted = has_crs or abs(float(north_arrow.get("convergence_deg") or 0.0)) > 1.5
+        graticule_wanted = has_crs
+    graticule_for_geom = (
+        _as_bool(overrides["graticule.enabled"]) if "graticule.enabled" in overrides else bool(graticule_wanted)
+    )
+    geometry = _solve_geometry(
+        page,
+        profile,
+        title_text,
+        legend,
+        occupancy,
+        decisions,
+        hints,
+        subtitle_text=subtitle_text,
+        graticule_enabled=graticule_for_geom,
+    )
+    title_box = _plan_title(title_text, page, geometry, profile, decisions, hints)
+
+    scale_bar = _plan_scale_bar(geometry, extent, profile, intent, decisions, hints, facts)
+    if hints.get("scale_bar_element_width_mm"):
+        scale_bar["element_width_mm"] = float(hints["scale_bar_element_width_mm"])
+    north_arrow = _plan_north_arrow(geometry, facts, profile, intent, decisions, hints)
+    labels = _plan_labels(facts, profile, decisions, intent=intent, hints=hints)
+    if not graticule_wanted and intent.get("graticule") is None and hints.get("graticule") is None:
+        graticule_wanted = abs(float(north_arrow.get("convergence_deg") or 0.0)) > 1.5
     inset_cfg = hints.get("inset") or intent.get("inset") or None
 
     spec: dict[str, Any] = {
@@ -376,7 +391,7 @@ def _title_band_height(title_text: str, page: dict[str, Any], profile: dict[str,
     pt = _title_font_pt(title_text, page, profile)
     lines = _title_lines(title_text, page, profile, pt)
     factor = float(cfg.get("two_line_factor", 1.25)) if lines > 1 else 1.0
-    sub_h = 5.5 if str(subtitle_text or "").strip() else 0.0
+    sub_h = 8.5 if str(subtitle_text or "").strip() else 0.0
     return pt * _MM_PER_PT * factor + float(cfg.get("band_gap_mm", 3.0)) * 2 + sub_h
 
 
@@ -497,7 +512,7 @@ def _plan_renderer(
                 break
 
     continuous = bool(profile_stats.get("max") is not None and not profile_stats.get("values_top"))
-    class_count = int(hints.get("class_count") or 5)
+    class_count = int(hints.get("class_count") or intent.get("class_count") or 5)
     method = "DefinedInterval"
     interval = None
     diverging_center = hints.get("diverging_center")
@@ -621,7 +636,7 @@ def _plan_renderer(
         "cmap_name": ramp,
         "cmap_type": (
             "qualitative" if data_nature == "CATEGORICAL"
-            else ("diverging" if data_nature == "DIVERGING" else "continuous")
+            else ("diverging" if data_nature == "DIVERGING" else "sequential")
         ),
         "category_colors": category_colors,
         "category_names": intent.get("category_names") or "",
@@ -669,8 +684,13 @@ def _pick_ramp(text: str, profile: dict[str, Any]) -> str:
     lowered = (text or "").lower()
     for keyword, ramp in keywords.items():
         if keyword.lower() in lowered:
+            if str(ramp).strip().lower() == "purples":
+                return "YlGnBu"
             return ramp
-    return colors.get("default_ramp", "YlOrRd")
+    default_ramp = str(colors.get("default_ramp") or "YlGnBu").strip()
+    if default_ramp.lower() == "purples":
+        return "YlGnBu"
+    return default_ramp or "YlGnBu"
 
 
 def _auto_category_colors(stats: dict[str, Any], palette: list[str]) -> str:
@@ -745,6 +765,20 @@ def _consume_legend_overrides(
     return False, "调用方用 overrides 强制关闭图例"
 
 
+def _format_est_bound(val: float) -> str:
+    if abs(val) < 1e-12:
+        return "0"
+    if abs(val - round(val)) <= 1e-6 and abs(val) >= 1.0:
+        return f"{int(round(val)):,}" if abs(val) >= 10000 else f"{int(round(val))}"
+    if 0.0 < abs(val) < 1.0:
+        text = f"{val:.2f}"
+        if float(text) == 0.0:
+            return f"{val:.1e}"
+        return text.rstrip("0").rstrip(".") or "0"
+    text = f"{val:.2f}"
+    return text.rstrip("0").rstrip(".") or "0"
+
+
 def _estimate_legend_size(
     renderer: dict[str, Any], profile: dict[str, Any], intent: dict[str, Any]
 ) -> tuple[float, float]:
@@ -754,10 +788,32 @@ def _estimate_legend_size(
     swatch_w, swatch_h = legend_cfg.get("swatch_mm", [7.0, 5.0])
     pad = float(legend_cfg.get("pad_mm", 2.5))
     rows = max(1, int(renderer.get("class_count") or 1))
-    labels = _estimate_labels(renderer, rows)
-    longest = max(len(text) for text in labels) if labels else 6
+    mode = str(renderer.get("mode") or "")
+    bounds = renderer.get("explicit_bounds") or renderer.get("applied_bounds") or []
+    has_numeric_ranges = (
+        mode in ("graduated", "raster_stretch")
+        or (isinstance(bounds, (list, tuple)) and len(bounds) >= 2)
+    )
+    if has_numeric_ranges:
+        if isinstance(bounds, (list, tuple)) and len(bounds) >= 2:
+            range_labels = [
+                f"{_format_est_bound(float(bounds[i]))} – {_format_est_bound(float(bounds[i + 1]))}"
+                for i in range(len(bounds) - 1)
+            ]
+            longest = float(max((len(t) for t in range_labels), default=14))
+        else:
+            longest = 14.0
+    else:
+        labels = _estimate_labels(renderer, rows)
+        longest = float(max((len(text) for text in labels), default=6))
+    title = str(intent.get("legend_title") or intent.get("theme") or renderer.get("field") or "")
+    if title:
+        title_chars = len(title) * 1.15
+        longest = max(longest, title_chars)
     width = pad * 2 + float(swatch_w) + 3.0 + longest * font_pt * _MM_PER_PT * 0.95
-    title = intent.get("legend_title") or intent.get("theme") or renderer.get("field") or ""
+    if has_numeric_ranges:
+        width = max(width, 36.0)
+    width = min(width, 80.0)
     height = pad * 2 + (title_pt * _MM_PER_PT * 1.7 if title else 0.0) + rows * max(
         float(swatch_h) + 1.2, font_pt * _MM_PER_PT * float(legend_cfg.get("row_factor", 1.5))
     )
@@ -871,8 +927,9 @@ def _plan_legend(
         "title": title,
         "font_pt": max(6.0, legend_font_pt),
         "title_pt": float(cfg.get("title_pt", 11.0)),
-        "border": bool(cfg.get("border", False)),
+        "border": bool(cfg.get("border", False)) or bool(outside and outside_side == "right"),
         "show_layer_name": bool(cfg.get("show_layer_name", False)),
+        "class_count": int(renderer.get("class_count") or 0),
         "width_mm": width,
         "height_mm": height,
         "corner": corner if not outside else f"outside_{outside_side}" if outside_side != "right" else "outside",
@@ -895,18 +952,21 @@ def _solve_geometry(
     hints: dict[str, Any],
     *,
     subtitle_text: str = "",
+    graticule_enabled: bool = True,
 ) -> dict[str, Any]:
     """先定标题带与图例占位，再给地图框取最大可用矩形，最后摆比例尺/指北针（不重叠）。"""
     neat = _neatline_box(page, profile)
-    inner = float(profile.get("inner_margin_mm", 6.0))
+    page_area = float(page["width_mm"]) * float(page["height_mm"])
     title_band = _title_band_height(title_text, page, profile, subtitle_text=subtitle_text)
-    # 地图框直接占满图廓（外层细框由地图框自带边框承担）：
-    # 这样"只有一层边框"，且边框同时存在于导出的 JPG 与 .aprx 里
+    # 底部预留独立底注带（8.0 mm），启用经纬网时再额外预留左侧 13.0mm 与底部 6.5mm 外标注安全白带
+    footer_band_mm = 8.0
+    grat_left_mm = 13.0 if graticule_enabled else 0.0
+    grat_bottom_mm = 6.5 if graticule_enabled else 0.0
     content = {
-        "x": neat["x"],
-        "y": neat["y"],
-        "w": neat["w"],
-        "h": neat["h"] - title_band,
+        "x": neat["x"] + grat_left_mm,
+        "y": neat["y"] + footer_band_mm + grat_bottom_mm,
+        "w": max(60.0, neat["w"] - grat_left_mm),
+        "h": max(40.0, neat["h"] - title_band - footer_band_mm - grat_bottom_mm),
     }
     name_cfg = profile.get("north_arrow", {})
     na_size = float(min(max(page["width_mm"] * float(name_cfg.get("size_frac", 0.055)),
@@ -920,8 +980,9 @@ def _solve_geometry(
         outside_side = str(legend.get("outside_side") or "right").lower()
         if outside_side == "bottom":
             band_h = min(max(18.0, float(legend["height_mm"]) * 0.55), content["h"] * 0.25)
-            map_box["y"] = content["y"] + band_h + 3.0
-            map_box["h"] = max(40.0, content["h"] - band_h - 3.0)
+            gap_b = 6.5 if graticule_enabled else 3.0
+            map_box["y"] = content["y"] + band_h + gap_b
+            map_box["h"] = max(40.0, content["h"] - band_h - gap_b)
             legend_box.update({
                 "x": content["x"] + 2.0,
                 "y": content["y"] + 1.0,
@@ -939,20 +1000,28 @@ def _solve_geometry(
                 "h": float(legend["height_mm"]),
             })
         else:
-            # 右侧外置信息栏：图例紧贴主图框右缘（间距 3.0 mm），指北针紧凑编排于图例正上方居中对齐
+            # 右侧外置信息栏：紧缩外留白（side_gap_mm=3.0），图例按条目数自然舒展并加细边框，
+            # 指北针与收敛角小注居中编排于图例正上方，消除孤立窄栏感且保持零重叠与框内约束。
             side_gap_mm = 3.0
-            na_gap_mm = 5.0
-            lg_w = float(legend["width_mm"])
+            na_gap_mm = 6.0
+            n_rows = max(1, int(legend.get("class_count") or 5))
+            natural_lg_h = max(float(legend["height_mm"]), min(content["h"] * 0.44, 16.0 + n_rows * 9.5))
+            lg_h = min(natural_lg_h, max(24.0, content["h"] - na_size - na_gap_mm - 6.0))
+            max_lg_w_area = (0.16 * page_area) / max(lg_h, 1.0)
+            lg_w = min(max(float(legend["width_mm"]), 36.0), max(36.0, content["w"] * 0.28), max_lg_w_area)
             side_w = max(lg_w, na_size)
             col_w = side_w + side_gap_mm
             map_box["w"] = max(40.0, content["w"] - col_w)
             col_x = map_box["x"] + map_box["w"] + side_gap_mm
             lg_x = col_x + max(0.0, (side_w - lg_w) / 2.0)
-            lg_h = min(float(legend["height_mm"]), max(24.0, content["h"] - na_size - na_gap_mm))
             stack_h = lg_h + na_gap_mm + na_size
-            lg_y = content["y"] + max(0.0, (content["h"] - stack_h) / 2.0)
-            na_y = lg_y + lg_h + na_gap_mm
+            top_pad = max(6.0, (content["h"] - stack_h) * 0.22)
+            na_y = content["y"] + content["h"] - top_pad - na_size
+            lg_y = na_y - na_gap_mm - lg_h
             max_top = content["y"] + content["h"]
+            if lg_y < content["y"]:
+                lg_y = content["y"]
+                na_y = min(max_top - na_size, lg_y + lg_h + na_gap_mm)
             if na_y + na_size > max_top:
                 na_y = max(content["y"] + lg_h + 4.0, max_top - na_size)
                 lg_y = max(content["y"], na_y - na_gap_mm - lg_h)
@@ -969,13 +1038,16 @@ def _solve_geometry(
         corner = str(legend.get("corner") or "bottom_right")
         # 图例必须完全落在图框**内部**，且与图框线留出安全边距（用户反馈：不能压图框）
         margin = float((profile.get("legend", {}) or {}).get("frame_margin_mm", 6.0))
+        lg_h = float(legend["height_mm"])
+        max_lg_w_area = (0.16 * page_area) / max(lg_h, 1.0)
+        lg_w = min(float(legend["width_mm"]), max(36.0, map_box["w"] - 2 * margin), max_lg_w_area)
         left = corner.endswith("left")
         top = corner.startswith("top")
         legend_box.update({
-            "x": map_box["x"] + (margin if left else map_box["w"] - float(legend["width_mm"]) - margin),
-            "y": map_box["y"] + (map_box["h"] - float(legend["height_mm"]) - margin if top else margin),
-            "w": float(legend["width_mm"]),
-            "h": float(legend["height_mm"]),
+            "x": map_box["x"] + (margin if left else map_box["w"] - lg_w - margin),
+            "y": map_box["y"] + (map_box["h"] - lg_h - margin if top else margin),
+            "w": lg_w,
+            "h": lg_h,
         })
         decisions.append({
             "key": "legend_size",
@@ -1423,6 +1495,182 @@ def _class_shares(arr: Any, bounds: Sequence[float]) -> list[float]:
     return [round(float(c) / total, 4) for c in counts]
 
 
+def _nice_round_break(val: float, vmax: float) -> float:
+    """自适应整洁取整：保持 2–3 位有效数字，当 vmax >= 0.1 时最多 2 位小数（防 H10 与 0.00 塌缩）。"""
+    if val <= 0.0:
+        return 0.0
+    if vmax >= 0.1 and val < 0.01:
+        return 0.01
+    mag = math.floor(math.log10(val))
+    if val >= 100.0:
+        step = 10.0 ** max(0, mag - 2)
+        return float(round(val / step) * step)
+    if val >= 10.0:
+        return float(round(val, 1))
+    if val >= 1.0:
+        return float(round(val, 1))
+    if val >= 0.01:
+        return float(round(val, 2))
+    digits = max(2, min(6, 1 - mag))
+    return float(round(val, digits))
+
+
+def _nice_ceil_top(vmax: float) -> float:
+    """末级上界整洁向上取整，保证 vmax <= top <= 1.02 * vmax。"""
+    if vmax <= 0.0:
+        return float(vmax)
+    cap = vmax * 1.02
+    mag = math.floor(math.log10(vmax))
+    cand_steps: list[float] = []
+    if vmax >= 100.0:
+        cand_steps = [10.0 ** max(0, mag - 1) * 0.5, 10.0 ** max(0, mag - 2), 1.0, 0.1, 0.01]
+    elif vmax >= 10.0:
+        cand_steps = [1.0, 0.5, 0.1, 0.01]
+    elif vmax >= 1.0:
+        cand_steps = [0.5, 0.1, 0.05, 0.01]
+    elif vmax >= 0.1:
+        cand_steps = [0.05, 0.01]
+    else:
+        step = 10.0 ** (mag - 1)
+        cand_steps = [step, step * 0.1]
+    for step in cand_steps:
+        if step <= 0.0:
+            continue
+        top = math.ceil(vmax / step - 1e-12) * step
+        decimals = max(0, -math.floor(math.log10(step))) if step < 1.0 else 0
+        top = round(top, min(decimals, 6))
+        if vmax - 1e-12 <= top <= cap + 1e-12:
+            return float(top)
+    return float(round(vmax, 2) if round(vmax, 2) >= vmax else vmax)
+
+
+def _fmt_bound_token(val: float) -> str:
+    if abs(val) < 1e-12:
+        return "0"
+    if abs(val - round(val)) <= 1e-6 and abs(val) >= 1.0:
+        return str(int(round(val)))
+    if 0.0 < abs(val) < 1.0:
+        text = f"{val:.2f}"
+        if float(text) == 0.0:
+            return f"{val:.1e}"
+        return text.rstrip("0").rstrip(".") or "0"
+    text = f"{val:.2f}"
+    return text.rstrip("0").rstrip(".") or "0"
+
+
+def _finalize_strict_k_bounds(raw_edges: Sequence[float], vmax: float, k: int) -> list[float]:
+    """将 k+1 候选边界整洁取整并修复碰撞，确保严格递增、保留 k 级且相邻格式化标签互不重合。"""
+    import numpy as np
+
+    top = _nice_ceil_top(vmax)
+    min_step = 0.01 if vmax >= 0.1 else max(vmax * 1e-4, 1e-6)
+    cleaned: list[float] = [0.0]
+    for raw in raw_edges[1:-1]:
+        cleaned.append(_nice_round_break(float(raw), vmax))
+    cleaned.append(top)
+
+    def _is_valid(bnds: list[float]) -> bool:
+        if len(bnds) != k + 1:
+            return False
+        if not all(bnds[i] < bnds[i + 1] for i in range(k)):
+            return False
+        toks = [_fmt_bound_token(x) for x in bnds]
+        if any(toks[i] == toks[i + 1] for i in range(k)):
+            return False
+        labels = [f"{toks[i]} – {toks[i + 1]}" for i in range(k)]
+        return len(set(labels)) == k
+
+    if _is_valid(cleaned):
+        return cleaned
+
+    # 顺序修复：保证每步严格递增且格式化后与前值不同
+    repaired = [0.0]
+    for i in range(1, k):
+        prev = repaired[-1]
+        remaining = k - i
+        hi_limit = top - remaining * min_step
+        val = cleaned[i]
+        if val <= prev or _fmt_bound_token(val) == _fmt_bound_token(prev):
+            # 优先在 (prev, top) 之间按几何/线性插值取整洁值
+            if prev > 0.0 and top > prev:
+                step_val = prev * ((top / prev) ** (1.0 / (remaining + 1)))
+            else:
+                step_val = max(min_step, top / float(k * 20))
+            val = _nice_round_break(step_val, vmax)
+            if val <= prev or _fmt_bound_token(val) == _fmt_bound_token(prev):
+                val = round(prev + min_step, 6)
+        if val >= hi_limit and hi_limit > prev:
+            val = round(prev + (top - prev) / float(remaining + 1), 2 if vmax >= 0.1 else 6)
+            if val <= prev:
+                val = round(prev + min_step, 6)
+        repaired.append(float(val))
+    repaired.append(top)
+
+    if _is_valid(repaired):
+        return repaired
+
+    # 最终兜底：等比/线性均匀分配严格 k 级
+    lo_pos = max(min_step, min(top * 0.01, top / float(k + 1)))
+    if lo_pos < top:
+        geo = np.geomspace(lo_pos, top, k)
+        fb = [0.0] + [_nice_round_break(float(x), vmax) for x in geo[:-1]] + [top]
+        if _is_valid(fb):
+            return fb
+    lin = np.linspace(0.0, top, k + 1)
+    return [0.0] + [round(float(x), 2 if vmax >= 0.1 else 6) for x in lin[1:-1]] + [top]
+
+
+def _classify_near_zero_heavy_tail(arr: Any, k: int) -> tuple[str, list[float], list[float]]:
+    """近零堆积重尾非负分布专用分级：分离第 1 级低背景，正尾在等分位与对数几何断点间择优，严格保留 k 级。"""
+    import numpy as np
+
+    target_k = max(2, int(k))
+    vmax = float(np.max(arr))
+    eps_floor = max(vmax * 1e-4, 1e-6)
+    pos = arr[arr > eps_floor]
+    b1_floor = max(eps_floor, 0.01 if vmax >= 0.1 else eps_floor)
+
+    candidates: list[tuple[str, list[float]]] = []
+
+    if pos.size >= max(target_k, 2):
+        # 候选 1：低背景 [0, b1] + 正值尾部等分位切分剩余 k-1 级
+        b1_q = max(b1_floor, float(np.quantile(pos, 0.02)))
+        tail_qs = [float(np.quantile(pos, j / float(target_k - 1))) for j in range(1, target_k - 1)]
+        raw_q = [0.0, b1_q, *tail_qs, vmax]
+        candidates.append(("HeavyTailQuantile", _finalize_strict_k_bounds(raw_q, vmax, target_k)))
+
+        # 候选 2：低背景 [0, b1] + 正值尾部对数几何断点切分剩余 k-1 级
+        lo_geo = max(b1_floor, float(np.quantile(pos, 0.05)))
+        if lo_geo < vmax:
+            geo = np.geomspace(lo_geo, vmax, target_k)
+            raw_g = [0.0, *[float(x) for x in geo[:-1]], vmax]
+            candidates.append(("LogGeometricBreaks", _finalize_strict_k_bounds(raw_g, vmax, target_k)))
+    else:
+        lo_geo = max(b1_floor, vmax / float(target_k * 10))
+        if lo_geo < vmax:
+            geo = np.geomspace(lo_geo, vmax, target_k)
+            raw_g = [0.0, *[float(x) for x in geo[:-1]], vmax]
+            candidates.append(("LogGeometricBreaks", _finalize_strict_k_bounds(raw_g, vmax, target_k)))
+
+    if not candidates:
+        lin = np.linspace(0.0, _nice_ceil_top(vmax), target_k + 1)
+        bnds = [float(x) for x in lin]
+        return "HeavyTailBreaks", bnds, _class_shares(arr, bnds)
+
+    def _score(item: tuple[str, list[float]]) -> tuple[float, int, float]:
+        _name, bnds = item
+        sh = _class_shares(arr, bnds)
+        if not sh:
+            return (1.0, target_k, 1.0)
+        max_sh = max(sh)
+        tiny_cnt = sum(1 for s in sh if s < 0.005)
+        tail_std = float(np.std(sh[1:])) if len(sh) > 1 else 0.0
+        return (round(max_sh, 4), tiny_cnt, round(tail_std, 4))
+
+    best_name, best_bounds = min(candidates, key=_score)
+    return best_name, best_bounds, _class_shares(arr, best_bounds)
+
+
 def classify_values(
     values: Any,
     method: str = "auto",
@@ -1450,6 +1698,23 @@ def classify_values(
             "zero_centered": True,
             "norm_vcenter": 0.0,
         }
+
+    # 近零堆积重尾非负分布检测：避免 Quantile 塌缩到 0.0 导致丢级与 0.00 – 0.00 标签重合
+    if (
+        key in ("auto", "head_tail", "headtail", "head_tail_breaks", "quantile")
+        and vmin >= 0.0
+        and vmax > 0.0
+    ):
+        eps_floor = max(vmax * 1e-4, 1e-6)
+        if float(np.quantile(arr, 0.35)) <= eps_floor:
+            chosen, bounds, shares = _classify_near_zero_heavy_tail(arr, k=int(k))
+            return {
+                "method": chosen,
+                "bounds": [float(b) for b in bounds],
+                "class_shares": shares,
+                "zero_centered": False,
+                "norm_vcenter": None,
+            }
 
     if key == "auto":
         if vmin < 0.0 < vmax:

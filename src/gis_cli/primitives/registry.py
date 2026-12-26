@@ -242,7 +242,7 @@ def format_compact_cheatsheet() -> str:
     grouped: dict[str, list[str]] = {}
     for spec in PRIMITIVE_SPECS:
         grouped.setdefault(spec.family, []).append(spec.name)
-    lines = ["`from gis_cli.primitives import ...` 或 `run_primitive(name, params, cross_check)`（查签名 `help:<名>`）："]
+    lines = ["`run_primitive(name, params)`（直接传 params 调用，缺参报错自动返签名，无需先调 help:）："]
     for fam in sorted(grouped):
         lines.append(f"- {fam}: {', '.join(grouped[fam])}")
     return "\n".join(lines)

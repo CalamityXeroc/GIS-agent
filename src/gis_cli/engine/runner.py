@@ -594,7 +594,7 @@ def build_engine(
         max_exec_timeout=max_exec_timeout,
         stall_abort_rounds=int(engine_cfg.get("stall_abort_rounds", 3) or 3),
         stall_novel_exec_grace=int(
-            20 if engine_cfg.get("stall_novel_exec_grace") is None else engine_cfg.get("stall_novel_exec_grace")
+            35 if engine_cfg.get("stall_novel_exec_grace") is None else engine_cfg.get("stall_novel_exec_grace")
         ),
         skills_max=max(1, skills_max),
         skills_include_global=skills_include_global,

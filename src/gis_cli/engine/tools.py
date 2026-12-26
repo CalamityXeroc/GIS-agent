@@ -405,8 +405,95 @@ def _recipe_soft_hint(ctx: EngineContext, description: str, code: str) -> str:
     return ""
 
 
+#: 模块 C 专家原语专属领域词 → 优先推荐对应 run_primitive，避免报错时误推无关旧配方
+_PRIMITIVE_DOMAIN_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        (
+            "路网",
+            "立交",
+            "单行",
+            "等时圈",
+            "服务区",
+            "可达性",
+            "z_level",
+            "f_zlev",
+            "t_zlev",
+            "zlev",
+            "oneway",
+            "dijkstra",
+            "isochrone",
+            "road_network",
+            "e2sfca",
+        ),
+        "此操作属于 3D 路网/可达性分析，请优先调用 run_primitive(name='build_clean_road_network' / "
+        "'isochrone_service_area', params={...})，勿手写 Dijkstra 或改用无关旧配方。",
+    ),
+    (
+        (
+            "水文",
+            "破堤",
+            "填洼",
+            "汇流",
+            "出水口",
+            "分水岭",
+            "流域",
+            "河网",
+            "strahler",
+            "watershed",
+            "flow_acc",
+            "flow_dir",
+            "pour_point",
+            "breach_depressions",
+            "fill_depressions",
+        ),
+        "此操作属于 DEM 水文流域分析，请优先调用 run_primitive(name='dem_hydro_preprocess' / "
+        "'snap_pour_and_watershed' / 'stream_network_strahler', params={...})，勿改用无关旧配方。",
+    ),
+    (
+        (
+            "空间自相关",
+            "空间权重",
+            "热点分析",
+            "冷热点",
+            "moran",
+            "gi*",
+            "getis",
+            "lisa",
+            "fdr",
+            "kriging",
+            "克里金",
+        ),
+        "此操作属于空间统计/地统计分析，请优先调用 run_primitive(name='optimal_spatial_weights' / "
+        "'moran_gi_fdr' / 'kriging_with_diagnostics', params={...})，勿改用无关旧配方。",
+    ),
+    (
+        (
+            "人口守恒",
+            "守恒聚合",
+            "总量守恒",
+            "升尺度",
+            "重采样对齐",
+            "格网对齐",
+            "土地利用转移",
+            "转移矩阵",
+            "conserved_count",
+            "upscale",
+            "align_and_resample",
+            "transition_matrix",
+        ),
+        "此操作属于栅格守恒/对齐分析，请优先调用 run_primitive(name='conserved_count_upscale' / "
+        "'align_and_resample_raster' / 'landuse_transition_matrix', params={...})，勿改用无关旧配方。",
+    ),
+)
+
+
 def _recipe_hint(ctx: EngineContext, description: str, code: str) -> str:
-    """自写代码失败时提示可替代的已验证配方，避免无限修补自写代码。"""
+    """自写代码失败时提示可替代的专家原语或已验证配方，避免无限修补自写代码。"""
+    desc_low = (description or "").strip().lower()
+    if desc_low:
+        for keywords, prim_msg in _PRIMITIVE_DOMAIN_HINTS:
+            if any(kw in desc_low for kw in keywords):
+                return prim_msg
     if getattr(ctx, "recipes", None) is None:
         return ""
     norm = (code or "").lower().replace(" ", "")
@@ -1780,7 +1867,7 @@ def build_default_registry() -> EngineToolRegistry:
             "_fn = getattr(_mod, _p['func'])\n"
             "_sig = inspect.signature(_fn).parameters\n"
             "_kw = dict(_p['params'])\n"
-            "if 'workspace' in _sig and 'workspace' not in _kw:\n"
+            "if 'workspace' in _sig:\n"
             "    _kw['workspace'] = _p['workspace']\n"
             "if 'cross_check' in _sig and 'cross_check' not in _kw:\n"
             "    _kw['cross_check'] = bool(_p['cross_check'])\n"
@@ -2184,7 +2271,7 @@ def build_default_registry() -> EngineToolRegistry:
         而 `overlay` 本来就支持——只是没有工具面把它暴露出来。
         """
         raw_series = args.get("series")
-        is_series_mode = isinstance(raw_series, list) and len(raw_series) >= 2
+        is_series_mode = isinstance(raw_series, list) and len(raw_series) >= 1
         output_path = str(args.get("output_path", "") or "").strip()
         if not output_path and not is_series_mode:
             return Observation(ok=False, summary="缺少 output_path", error={"type": "BadArgs"})
@@ -2203,7 +2290,7 @@ def build_default_registry() -> EngineToolRegistry:
             "legend_labels", "style_profile", "field", "name",
             # 渲染与分级：以前这些只存在于“直接写代码”的路径里，调 create_map 的人
             # 只能去读 cartography 源码猜（实测 214 次读源码里最多的就是这几类）。
-            "mode", "explicit_bounds", "class_bounds", "classification", "color_ramp",
+            "mode", "explicit_bounds", "class_bounds", "class_count", "classification", "color_ramp",
             "category_names", "category_colors", "category_order", "legend_title",
             "map_kind", "note",
             # 合规闸门（P1-2）的三个声明：图面已标的审图号、未送审水印、对外/内部用途。
@@ -2212,6 +2299,19 @@ def build_default_registry() -> EngineToolRegistry:
         ):
             if args.get(key):
                 intent[key] = args[key]
+        # 允许假值（如 diverging_center=0.0、graticule=False、labels_repel=False）的制图控制项
+        for key in (
+            "dpi",
+            "data_nature",
+            "diverging_center",
+            "graticule",
+            "label_field",
+            "labels_top_k",
+            "labels_repel",
+        ):
+            val = args.get(key)
+            if val is not None and val != "":
+                intent[key] = val
         if isinstance(args.get("overlay"), dict):
             intent["overlay"] = args["overlay"]
         if isinstance(args.get("overrides"), dict):
@@ -2280,9 +2380,10 @@ def build_default_registry() -> EngineToolRegistry:
                     p_intent.update(raw_item["intent"])
                 for p_key in (
                     "title", "subtitle", "theme", "region", "scale", "field", "mode",
-                    "classification", "color_ramp", "category_names", "category_colors",
-                    "legend_title", "note", "data_nature", "dpi", "style_profile",
-                    "label_field", "approval_number", "watermark", "audience",
+                    "classification", "color_ramp", "explicit_bounds", "class_bounds", "class_count",
+                    "category_names", "category_colors", "legend_title", "note", "data_nature",
+                    "diverging_center", "graticule", "dpi", "style_profile", "label_field",
+                    "labels_top_k", "labels_repel", "approval_number", "watermark", "audience",
                 ):
                     if raw_item.get(p_key) is not None and raw_item.get(p_key) != "":
                         p_intent[p_key] = raw_item[p_key]
@@ -2301,15 +2402,32 @@ def build_default_registry() -> EngineToolRegistry:
                 str(intent.get("data_nature") or "").strip().upper() == "DIVERGING"
                 or intent.get("diverging_center") is not None
             )
-            try:
-                k_classes = int(args.get("class_count") or 5)
-            except (TypeError, ValueError):
-                k_classes = 5
+            raw_k = args.get("class_count")
+            if raw_k is None:
+                raw_k = intent.get("class_count")
+            k_classes: int | None = None
+            if raw_k is not None and str(raw_k).strip() != "":
+                try:
+                    k_classes = int(raw_k)
+                except (TypeError, ValueError):
+                    k_classes = 5
+            explicit_bounds_arg = (
+                args.get("explicit_bounds")
+                or args.get("class_bounds")
+                or intent.get("explicit_bounds")
+                or intent.get("class_bounds")
+                or None
+            )
+            color_ramp_arg = str(args.get("color_ramp") or intent.get("color_ramp") or "").strip()
+            note_arg = str(args.get("note") or intent.get("note") or "").strip()
+            legend_title_arg = str(args.get("legend_title") or intent.get("legend_title") or "").strip()
             py_series_code = (
                 "from gis_cli.cartography import render_series_py\n"
                 f"_r = render_series_py({periods_payload!r}, series_id={series_id!r}, "
                 f"field={field_name!r}, classification={classification!r}, "
-                f"k={k_classes!r}, zero_centered={zero_centered!r})\n"
+                f"k={k_classes!r}, zero_centered={zero_centered!r}, "
+                f"explicit_bounds={explicit_bounds_arg!r}, "
+                f"color_ramp={color_ramp_arg!r}, note={note_arg!r}, legend_title={legend_title_arg!r})\n"
                 "set_result(_r)\n"
             )
             timeout = float(args.get("timeout_seconds") or 900)
@@ -2578,19 +2696,25 @@ def build_default_registry() -> EngineToolRegistry:
             # 走到 finish，交付的 .aprx 就带着未取整的图例标签（DAIR-32 基准 4a 实测）。
             # 产物照常登记（已经落盘，丢掉反而会重复出图），但必须让模型看见失败并修掉。
             qc_detail = str(payload.get("qc_summary") or "")[:400]
+            qc_hint = (
+                f"版面无问题前不要交付。体检问题：{qc_detail}\n"
+                "按提示改参数重出：图例类名带原始浮点 → unique 模式改用 mode=graduated + "
+                "explicit_bounds 显式分级（或用 category_names 给可读类名）；分界值不整齐 → "
+                "explicit_bounds 传整齐的上界；元素越界/压盖/压数据 → 用 overrides 调位置或换 style_profile；"
+                "比例尺刻度不整齐 → 按体检给出的「每格值 + 段数 + 元素宽」改（条长=元素宽×比例尺分母÷1000）。"
+            )
+            if not use_python and not aprx_path:
+                qc_hint += (
+                    "\n若无需 .aprx，可直接传 backend=\"python\" 使用模块 D 无头出版制图"
+                    "（自带经纬网、色盲安全色带与 300 DPI，多期图可一次传 series=[...] 共享分级）。"
+                )
             return Observation(
                 ok=False,
                 summary=f"版面体检未通过：{output_path}",
                 data=payload,
                 artifacts=artifacts,
                 error={"type": "LayoutQCFailed", "message": qc_detail},
-                hint=(
-                    f"版面无问题前不要交付。体检问题：{qc_detail}\n"
-                    "按提示改参数重出：图例类名带原始浮点 → unique 模式改用 mode=graduated + "
-                    "explicit_bounds 显式分级（或用 category_names 给可读类名）；分界值不整齐 → "
-                    "explicit_bounds 传整齐的上界；元素越界/压盖/压数据 → 用 overrides 调位置或换 style_profile；"
-                    "比例尺刻度不整齐 → 按体检给出的「每格值 + 段数 + 元素宽」改（条长=元素宽×比例尺分母÷1000）。"
-                ),
+                hint=qc_hint,
             )
         if compliance.get("blocked"):
             # 阻断级不能放行：图已经出了（产物照常登记），但不能当作可对外交付的成果。
@@ -2819,34 +2943,38 @@ def build_default_registry() -> EngineToolRegistry:
         audit_data: dict[str, Any] | None = None
         audit_note = ""
         try:
-            from ..cartography.defect_audit import audit_map_defects
+            from ..cartography.defect_audit import audit_map_defects, format_defect_brief
 
             audit_data = audit_map_defects(path)
             dpi_val = audit_data.get("dpi")
             dpi_str = f"{dpi_val[0]:g}x{dpi_val[1]:g}" if dpi_val else "缺失"
             de_val = audit_data.get("palette_min_delta_e00")
             de_str = f"{de_val:.1f}" if de_val is not None else "N/A"
+            meta_src = str(audit_data.get("metadata_source") or "").strip()
+            meta_tag = f" | 元数据源={meta_src}" if meta_src else ""
             defects = audit_data.get("defects") or []
             blocking = [d for d in defects if d.get("severity") == "blocking"]
             if defects:
-                codes = ", ".join(
-                    f"{d['code']}({'阻断' if d.get('severity') == 'blocking' else '提示'})"
-                    for d in defects[:5]
+                ordered_defects = sorted(
+                    defects,
+                    key=lambda d: 0 if d.get("severity") == "blocking" else 1,
                 )
+                codes = ", ".join(format_defect_brief(d) for d in ordered_defects[:8])
                 audit_note = (
                     f"\n[客观图面体检] {audit_data['width_px']}×{audit_data['height_px']}px | DPI={dpi_str} | "
-                    f"墨量={audit_data['ink_ratio']:.1%} | CVD最小ΔE00={de_str} | "
+                    f"墨量={audit_data['ink_ratio']:.1%} | CVD最小ΔE00={de_str}{meta_tag} | "
                     f"缺陷 {len(defects)} 项（阻断 {len(blocking)}）：{codes}；"
                     "详查可调 from gis_cli.cartography import audit_map_defects。"
                 )
             else:
                 audit_note = (
                     f"\n[客观图面体检] {audit_data['width_px']}×{audit_data['height_px']}px | DPI={dpi_str} | "
-                    f"墨量={audit_data['ink_ratio']:.1%} | CVD最小ΔE00={de_str} | 0 项缺陷"
+                    f"墨量={audit_data['ink_ratio']:.1%} | CVD最小ΔE00={de_str}{meta_tag} | 0 项缺陷"
                     "（详查可调 from gis_cli.cartography import audit_map_defects）。"
                 )
         except Exception as exc:
-            logger.debug("view_image map audit skipped: %s", exc)
+            logger.warning("view_image map audit failed for %s: %s", path.name, exc)
+            audit_note += f"\n[客观图面体检异常已跳过: {type(exc).__name__}]"
         data_out: dict[str, Any] = {"path": str(path)}
         if audit_data is not None:
             data_out["map_audit"] = audit_data

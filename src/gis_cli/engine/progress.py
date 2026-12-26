@@ -112,7 +112,7 @@ class ProgressLedger:
         extra_ignore_patterns: Iterable[str] = (),
         *,
         use_default_patterns: bool = True,
-        exploration_budget: int = 20,
+        exploration_budget: int = 35,
     ) -> None:
         self.turn = 0
         self.stalled = False

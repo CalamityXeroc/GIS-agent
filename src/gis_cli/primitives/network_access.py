@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import pickle
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -280,6 +281,44 @@ def _looks_like_graph_json(path: Path) -> bool:
     return False
 
 
+def _serialize_graph_pickle(G: Any, out_path: Path) -> Path:
+    """将路网图序列化为标准二进制 pickle，供 pickle.load 与 _resolve_graph 双向互通。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as fh:
+        pickle.dump(G, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    return out_path
+
+
+def _deserialize_graph_file(path: Path) -> Any | None:
+    """双向读取序列化路网图：优先嗅探 JSON 图，其次兼容标准二进制 .pkl/.pickle。"""
+    import networkx as nx
+
+    if not path.is_file():
+        return None
+    if _looks_like_graph_json(path):
+        return _deserialize_graph_json(path)
+    suf = path.suffix.lower()
+    if suf in _COMMON_VECTOR_SUFFIXES:
+        return None
+    should_try_pickle = suf in {".pkl", ".pickle"}
+    if not should_try_pickle:
+        try:
+            with path.open("rb") as fh:
+                b0 = fh.read(1)
+            should_try_pickle = b0 == b"\x80"
+        except OSError:
+            should_try_pickle = False
+    if should_try_pickle:
+        try:
+            with path.open("rb") as fh:
+                obj = pickle.load(fh)
+            if isinstance(obj, nx.Graph):
+                return obj
+        except Exception:
+            return None
+    return None
+
+
 def _resolve_graph(
     network_or_roads: Any,
     *,
@@ -287,7 +326,7 @@ def _resolve_graph(
     network_kwargs: Mapping[str, Any] | None = None,
     workspace: Path | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """从 PrimitiveResult / NetworkX 图 / 序列化图文件(.json/.pkl/.graph 等) / 道路矢量路径统一解析路网图句柄。"""
+    """从 PrimitiveResult / NetworkX 图 / 序列化图文件(.json/.pkl/.pickle/.graph 等) / 道路矢量路径统一解析路网图句柄。"""
     import networkx as nx
 
     if isinstance(network_or_roads, nx.Graph):
@@ -299,14 +338,14 @@ def _resolve_graph(
         g_out = (network_or_roads.outputs or {}).get("graph")
         if g_out:
             gp = _resolve_input_path(g_out, workspace)
-            if gp.is_file():
-                G = _deserialize_graph_json(gp)
-                return G, dict(network_or_roads.diagnostics)
+            loaded = _deserialize_graph_file(gp)
+            if loaded is not None:
+                return loaded, dict(network_or_roads.diagnostics)
         raise ValueError("传入的 build_clean_road_network PrimitiveResult 不含内存图句柄或已落盘 graph 文件")
     p = _resolve_input_path(network_or_roads, workspace)
-    if _looks_like_graph_json(p):
-        G = _deserialize_graph_json(p)
-        return G, dict(G.graph)
+    loaded = _deserialize_graph_file(p)
+    if loaded is not None:
+        return loaded, dict(loaded.graph)
     kw = dict(network_kwargs or {})
     kw.pop("roads_path", None)
     kw.setdefault("cost_unit", cost_unit)
@@ -821,7 +860,10 @@ def build_clean_road_network(
     outputs: dict[str, str] = {}
     if out_graph_path is not None:
         gp = Path(out_graph_path)
-        _serialize_graph_json(G, gp)
+        if gp.suffix.lower() in {".pkl", ".pickle"}:
+            _serialize_graph_pickle(G, gp)
+        else:
+            _serialize_graph_json(G, gp)
         outputs["graph"] = normalize_output_path(gp, ws)
     if out_diag_json is not None:
         dp = Path(out_diag_json)
@@ -1090,7 +1132,7 @@ def isochrone_service_area(
 
         dem_out = dem_gdf.copy()
         travel_costs: list[float | None] = []
-        cov_cols: dict[str, list[bool]] = {f"covered_{c:g}": [] for c in sorted_cutoffs}
+        cov_cols: dict[str, list[int]] = {f"covered_{c:g}": [] for c in sorted_cutoffs}
 
         for idx_d, row in dem_out.iterrows():
             g = row.geometry
@@ -1114,11 +1156,11 @@ def isochrone_service_area(
                     lightcone_ok = False
                     max_lightcone_violation_m = max(max_lightcone_violation_m, float(euclid_d) - lightcone_bound_m)
             for c_val in sorted_cutoffs:
-                cov_cols[f"covered_{c_val:g}"].append(bool(best_t is not None and best_t <= c_val + 1e-9))
+                cov_cols[f"covered_{c_val:g}"].append(1 if (best_t is not None and best_t <= c_val + 1e-9) else 0)
 
         dem_out["travel_cost"] = travel_costs
         for cname, vals in cov_cols.items():
-            dem_out[cname] = vals
+            dem_out[cname] = np.asarray(vals, dtype=np.int32)
 
         weights_arr = (
             np.asarray(dem_out[w_col].fillna(0.0), dtype=np.float64)
@@ -1243,6 +1285,11 @@ def isochrone_service_area(
         "cutoffs_summary": cutoff_summary,
         "respect_z_level": bool(G.graph.get("respect_z_level", False)),
         "respect_oneway": bool(G.graph.get("respect_oneway", False)),
+        **(
+            {"demands_fields": ["travel_cost", *(f"covered_{c:g}" for c in sorted_cutoffs)]}
+            if demands_path is not None
+            else {}
+        ),
     }
     if out_diag_json is not None:
         dj = Path(out_diag_json)

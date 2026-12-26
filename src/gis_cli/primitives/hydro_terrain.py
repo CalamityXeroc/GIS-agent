@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import heapq
+import json
 import math
 import os
 import tempfile
@@ -62,13 +63,68 @@ _D8_INFLOW_SPECS: tuple[tuple[int, int, int], ...] = (
 # ===================================================================== 内部工具
 
 
-def _resolve_whitebox_exe() -> Path | None:
-    """只读探测本机已就绪的 whitebox_tools 可执行文件，绝不触发网络下载。"""
+_MINIMAL_WBT_SETTINGS: dict[str, Any] = {
+    "verbose_mode": False,
+    "working_directory": "",
+    "compress_rasters": False,
+    "max_procs": -1,
+}
+
+
+def _is_valid_wbt_settings(settings_path: Path) -> bool:
+    """校验 WhiteboxTools settings.json 是否为合法非空 JSON 对象（拦截全 \\x00 损坏文件）。"""
+    if not settings_path.is_file():
+        return False
+    try:
+        raw = settings_path.read_bytes()
+        if not raw or b"\x00" in raw:
+            return False
+        parsed = json.loads(raw.decode("utf-8"))
+        return isinstance(parsed, dict)
+    except Exception:
+        return False
+
+
+def _atomic_repair_wbt_settings(settings_path: Path) -> bool:
+    """将损坏或缺失的 WhiteboxTools settings.json 原子重写为最小合法 JSON。"""
+    try:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".wbt_settings_", suffix=".tmp", dir=str(settings_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(_MINIMAL_WBT_SETTINGS, fh, indent=2)
+                fh.write("\n")
+            os.replace(tmp_name, settings_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return True
+    except Exception:
+        return False
+
+
+def _iter_whitebox_exe_candidates() -> list[Path]:
+    """收集本机已就绪的 whitebox_tools 候选可执行文件（绝不触发网络下载）。"""
+    cands: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        if not p.is_file():
+            return
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            cands.append(p)
+
     env_exe = os.getenv("WHITEBOX_TOOLS_EXE", "").strip()
     if env_exe:
-        p = Path(env_exe)
-        if p.is_file():
-            return p
+        _add(Path(env_exe))
     try:
         import whitebox
 
@@ -79,24 +135,57 @@ def _resolve_whitebox_exe() -> Path | None:
             pkg_dir / "WBT" / "whitebox_tools",
             pkg_dir / "whitebox_tools",
         ):
-            if cand.is_file():
-                return cand
+            _add(cand)
     except Exception:
+        pass
+    return cands
+
+
+def _resolve_whitebox_exe() -> Path | None:
+    """只读探测本机已就绪的 whitebox_tools 可执行文件，优先返回 settings.json 合法的目录。"""
+    env_exe = os.getenv("WHITEBOX_TOOLS_EXE", "").strip()
+    if env_exe:
+        p = Path(env_exe)
+        if p.is_file():
+            return p
+    cands = _iter_whitebox_exe_candidates()
+    if not cands:
         return None
-    return None
+    for cand in cands:
+        if _is_valid_wbt_settings(cand.parent / "settings.json"):
+            return cand
+    return cands[0]
 
 
 def _make_whitebox_tools(work_dir: Path) -> Any | None:
-    """实例化隔离工作目录的 WhiteboxTools；若二进制缺失返回 None（走 scipy_pure 降级）。"""
+    """实例化隔离工作目录的 WhiteboxTools；自动绕过或原子修复损坏的 settings.json。"""
     exe = _resolve_whitebox_exe()
     if exe is None:
         return None
+    settings_p = exe.parent / "settings.json"
+    if not _is_valid_wbt_settings(settings_p):
+        # 优先回退到同包相邻目录下 settings.json 合法的另一可执行文件
+        siblings: list[Path] = []
+        if exe.parent.name.lower() == "wbt":
+            siblings.append(exe.parent.parent / exe.name)
+        else:
+            siblings.append(exe.parent / "WBT" / exe.name)
+        healthy_fallback: Path | None = None
+        for sib in siblings:
+            if sib.is_file() and _is_valid_wbt_settings(sib.parent / "settings.json"):
+                healthy_fallback = sib
+                break
+        if healthy_fallback is not None:
+            exe = healthy_fallback
+        else:
+            if not _atomic_repair_wbt_settings(settings_p) and settings_p.exists():
+                return None
     try:
         import whitebox
 
         wbt = whitebox.WhiteboxTools()
-        wbt.set_whitebox_dir(str(exe.parent))
-        wbt.set_working_dir(str(work_dir))
+        wbt.set_whitebox_dir(str(exe.parent.resolve()))
+        wbt.set_working_dir(str(Path(work_dir).resolve()))
         wbt.set_verbose_mode(False)
         wbt.set_compress_rasters(False)
         return wbt
@@ -352,8 +441,25 @@ def _scipy_priority_flood_condition(
                     heapq.heappush(heap, (float(work[r, c]), r, c))
         return heap, visited
 
-    # 1) 可选 Least-Cost Back-Link Breaching（破除窄谷/人工路堤伪坝）
+    # 1) 保守物理守恒 Back-Link Breaching（仅对真实封闭洼地短程破堤，严禁削穿分水岭脊线或下切破坏主槽）
     if method in ("breach_fill", "breach_only") and max_breach_cells >= 2:
+        eff_max_cells = min(int(max_breach_cells), 6) if method == "breach_fill" else min(int(max_breach_cells), 12)
+        # 按局部邻域高差估计合理微坝下切上限（范围 [6.0, 12.0] m），防削穿真实山脊分水岭
+        dy_v = np.abs(np.diff(work, axis=0))[valid[:-1, :] & valid[1:, :]] if h > 1 else np.empty(0, dtype=np.float64)
+        dx_v = np.abs(np.diff(work, axis=1))[valid[:, :-1] & valid[:, 1:]] if w > 1 else np.empty(0, dtype=np.float64)
+        steps_all = np.concatenate([dy_v, dx_v]) if (dy_v.size or dx_v.size) else np.empty(0, dtype=np.float64)
+        med_step = float(np.median(steps_all)) if steps_all.size > 0 else 2.0
+        max_barrier_h = min(12.0, max(6.0, 1.5 * med_step))
+
+        def _is_true_local_pit(rr: int, cc: int) -> bool:
+            z0 = float(work[rr, cc])
+            for dr_p, dc_p in nbrs:
+                nr_p, nc_p = rr + dr_p, cc + dc_p
+                if 0 <= nr_p < h and 0 <= nc_p < w and valid[nr_p, nc_p]:
+                    if float(work[nr_p, nc_p]) < z0 - float(eps):
+                        return False
+            return True
+
         heap, visited = _seed_boundary()
         parent_r = np.full((h, w), -1, dtype=np.int32)
         parent_c = np.full((h, w), -1, dtype=np.int32)
@@ -369,20 +475,23 @@ def _scipy_priority_flood_condition(
                     parent_c[nr, nc] = c
                     z_n = float(work[nr, nc])
                     if z_n < z_cur:
-                        pits.append((z_n, nr, nc))
+                        if _is_true_local_pit(nr, nc):
+                            pits.append((z_n, nr, nc))
                         heapq.heappush(heap, (z_cur, nr, nc))
                     else:
                         heapq.heappush(heap, (z_n, nr, nc))
 
-        # 按原始高程从低到高尝试沿回溯链破堤
+        # 仅对真实封闭洼地按低到高尝试短程微坝削顶，不破坏已有单调下坡主槽
         pits.sort(key=lambda item: item[0])
         for _z0, pr, pc in pits:
+            if not _is_true_local_pit(pr, pc):
+                continue
             z_pit = float(work[pr, pc])
             chain: list[tuple[int, int]] = [(pr, pc)]
             cr, cc = pr, pc
             found_lower = False
             max_along = z_pit
-            for _step in range(max_breach_cells):
+            for _step in range(eff_max_cells):
                 nr, nc = int(parent_r[cr, cc]), int(parent_c[cr, cc])
                 if nr < 0 or nc < 0:
                     break
@@ -390,16 +499,38 @@ def _scipy_priority_flood_condition(
                 z_step = float(work[nr, nc])
                 if z_step > max_along:
                     max_along = z_step
-                if z_step < z_pit:
+                if z_step < z_pit - float(eps):
                     found_lower = True
                     break
                 cr, cc = nr, nc
-            if found_lower and max_along > z_pit and len(chain) >= 3:
-                z_end = float(work[chain[-1][0], chain[-1][1]])
-                n_seg = len(chain) - 1
-                for idx in range(1, n_seg):
-                    rr_i, cc_i = chain[idx]
-                    target_z = z_pit + (z_end - z_pit) * (idx / n_seg)
+            if not (found_lower and max_along > z_pit and len(chain) >= 3):
+                continue
+            # 障碍物高度超物理上限则放弃破堤，留给后续 Priority-Flood 安全填洼
+            if (max_along - z_pit) > max_barrier_h:
+                continue
+            z_end = float(work[chain[-1][0], chain[-1][1]])
+            n_seg = len(chain) - 1
+            # 保守削顶：仅将坝顶平滑削至略低于 z_pit（不下切深沟、不袭夺邻近更低主槽）
+            drop_cap = min(0.5, max(float(eps) * float(n_seg) * 2.0, (z_pit - z_end) * 0.1))
+            z_end_eff = max(z_end, z_pit - drop_cap)
+            planned_cuts: list[tuple[int, int, float]] = []
+            total_cut = 0.0
+            feasible = True
+            for idx in range(1, n_seg):
+                rr_i, cc_i = chain[idx]
+                cur_z = float(work[rr_i, cc_i])
+                if cur_z < z_pit - float(eps):
+                    feasible = False
+                    break
+                target_z = z_pit + (z_end_eff - z_pit) * (idx / n_seg)
+                cut_i = max(0.0, cur_z - target_z)
+                if cut_i > max_barrier_h:
+                    feasible = False
+                    break
+                total_cut += cut_i
+                planned_cuts.append((rr_i, cc_i, target_z))
+            if feasible and total_cut <= max_barrier_h * 2.5:
+                for rr_i, cc_i, target_z in planned_cuts:
                     if work[rr_i, cc_i] > target_z:
                         work[rr_i, cc_i] = target_z
 
@@ -870,30 +1001,42 @@ def dem_hydro_preprocess(
 
     def _run_whitebox_pipeline(target_dir: Path) -> dict[str, Any] | None:
         with tempfile.TemporaryDirectory(prefix="wbt_hydro_") as tmp_s:
-            tmp_d = Path(tmp_s)
+            tmp_d = Path(tmp_s).resolve()
             wbt = _make_whitebox_tools(tmp_d)
             if wbt is None:
                 return None
-            c_out = target_dir / "dem_conditioned.tif"
-            fd_out = target_dir / "flow_dir_d8.tif"
-            fa_out = target_dir / "flow_acc_cells.tif"
-            sl_out = target_dir / "slope_deg.tif"
+            proj_abs = proj_dem_path.resolve()
+            c_out = (target_dir / "dem_conditioned.tif").resolve()
+            fd_out = (target_dir / "flow_dir_d8.tif").resolve()
+            fa_out = (target_dir / "flow_acc_cells.tif").resolve()
+            sl_out = (target_dir / "slope_deg.tif").resolve()
             try:
                 if depression_method == "fill_only":
-                    wbt.fill_depressions_wang_and_liu(str(proj_dem_path), str(c_out))
+                    wbt.fill_depressions_wang_and_liu(str(proj_abs), str(c_out))
                 elif depression_method == "breach_only":
                     wbt.breach_depressions_least_cost(
-                        str(proj_dem_path), str(c_out), dist=max_breach_cells, fill=False
+                        str(proj_abs), str(c_out), dist=max_breach_cells, fill=False
                     )
                 else:
-                    breached_tmp = tmp_d / "breached.tif"
-                    wbt.breach_depressions_least_cost(
-                        str(proj_dem_path), str(breached_tmp), dist=max_breach_cells, fill=True
+                    breached_tmp = (tmp_d / "breached.tif").resolve()
+                    breach_dist = (
+                        min(10, max_breach_cells)
+                        if max_breach_dist_m is None
+                        else max_breach_cells
                     )
-                    src_for_fill = breached_tmp if breached_tmp.is_file() else proj_dem_path
-                    wbt.fill_depressions_wang_and_liu(str(src_for_fill), str(c_out))
+                    wbt.breach_depressions_least_cost(
+                        str(proj_abs), str(breached_tmp), dist=breach_dist, fill=True
+                    )
+                    src_for_fill = breached_tmp if breached_tmp.is_file() else proj_abs
+                    wbt.fill_depressions_wang_and_liu(str(src_for_fill.resolve()), str(c_out))
                 if not c_out.is_file():
                     return None
+                # 填洼后用原始 valid 掩膜严格守护 NoData 边界不被污染，再供 D8 流向/汇流累积计算
+                with rasterio.open(c_out) as dsc:
+                    cond_raw = dsc.read(1).astype(np.float32)
+                    cond_v = valid & _valid_float_mask(cond_raw, dsc.nodata)
+                cond_a = np.where(valid, np.where(cond_v, cond_raw, dem_arr), nodata).astype(np.float32)
+                _write_geotiff(c_out, cond_a, crs=crs, transform=transform, nodata=nodata, dtype="float32")
                 wbt.d8_pointer(str(c_out), str(fd_out), esri_pntr=True)
                 if not fd_out.is_file():
                     return None
@@ -903,9 +1046,7 @@ def dem_hydro_preprocess(
                 if not fa_out.is_file():
                     return None
                 if compute_slope:
-                    wbt.slope(str(proj_dem_path), str(sl_out), units="degrees")
-                with rasterio.open(c_out) as dsc:
-                    cond_a = dsc.read(1).astype(np.float32)
+                    wbt.slope(str(proj_abs), str(sl_out), units="degrees")
                 with rasterio.open(fd_out) as dsd:
                     fdir_a = np.where(valid, dsd.read(1), 0).astype(np.uint8)
                 with rasterio.open(fa_out) as dsa:
@@ -1226,13 +1367,14 @@ def stream_network_strahler(
 
     def _run_whitebox_strahler() -> tuple[Any, Any] | None:
         with tempfile.TemporaryDirectory(prefix="wbt_stream_") as td_s:
-            td = Path(td_s)
+            td = Path(td_s).resolve()
             wbt = _make_whitebox_tools(td)
             if wbt is None:
                 return None
-            strm_tif = td / "streams_bin.tif"
-            ord_tif = td / "strahler.tif"
-            vec_shp = td / "streams.shp"
+            fd_abs = str(fd_p.resolve())
+            strm_tif = (td / "streams_bin.tif").resolve()
+            ord_tif = (td / "strahler.tif").resolve()
+            vec_shp = (td / "streams.shp").resolve()
             _write_geotiff(
                 strm_tif,
                 np.where(stream_mask, 1, 0).astype(np.int16),
@@ -1242,10 +1384,10 @@ def stream_network_strahler(
                 dtype="int16",
             )
             try:
-                wbt.strahler_stream_order(str(fd_p), str(strm_tif), str(ord_tif), esri_pntr=True, zero_background=True)
+                wbt.strahler_stream_order(fd_abs, str(strm_tif), str(ord_tif), esri_pntr=True, zero_background=True)
                 if not ord_tif.is_file():
                     return None
-                wbt.raster_streams_to_vector(str(ord_tif), str(fd_p), str(vec_shp), esri_pntr=True)
+                wbt.raster_streams_to_vector(str(ord_tif), fd_abs, str(vec_shp), esri_pntr=True)
                 if not vec_shp.is_file():
                     return None
                 with rasterio.open(ord_tif) as dso:
@@ -1634,20 +1776,21 @@ def snap_pour_and_watershed(
     # 2) 流域提取通道：whitebox vs scipy_pure
     def _extract_masks_whitebox() -> list[Any] | None:
         with tempfile.TemporaryDirectory(prefix="wbt_ws_") as td_s:
-            td = Path(td_s)
+            td = Path(td_s).resolve()
             wbt = _make_whitebox_tools(td)
             if wbt is None:
                 return None
+            fd_abs = str(fd_p.resolve())
             try:
                 if watershed_mode == "cumulative":
                     masks: list[Any] = []
                     for idx_s, rec in enumerate(snapped_records):
-                        pp_tif = td / f"pp_{idx_s}.tif"
-                        ws_tif = td / f"ws_{idx_s}.tif"
+                        pp_tif = (td / f"pp_{idx_s}.tif").resolve()
+                        ws_tif = (td / f"ws_{idx_s}.tif").resolve()
                         pp_arr = np.zeros((h, w), dtype=np.int16)
                         pp_arr[rec["snap_r"], rec["snap_c"]] = 1
                         _write_geotiff(pp_tif, pp_arr, crs=crs, transform=transform, nodata=0, dtype="int16")
-                        wbt.watershed(str(fd_p), str(pp_tif), str(ws_tif), esri_pntr=True)
+                        wbt.watershed(fd_abs, str(pp_tif), str(ws_tif), esri_pntr=True)
                         if not ws_tif.is_file():
                             return None
                         with rasterio.open(ws_tif) as dsw:
@@ -1655,13 +1798,13 @@ def snap_pour_and_watershed(
                             masks.append(w_arr == 1)
                     return masks
                 else:
-                    pp_tif = td / "pp_all.tif"
-                    ws_tif = td / "ws_all.tif"
+                    pp_tif = (td / "pp_all.tif").resolve()
+                    ws_tif = (td / "ws_all.tif").resolve()
                     pp_arr = np.zeros((h, w), dtype=np.int32)
                     for idx_s, rec in enumerate(snapped_records, start=1):
                         pp_arr[rec["snap_r"], rec["snap_c"]] = idx_s
                     _write_geotiff(pp_tif, pp_arr, crs=crs, transform=transform, nodata=0, dtype="int32")
-                    wbt.watershed(str(fd_p), str(pp_tif), str(ws_tif), esri_pntr=True)
+                    wbt.watershed(fd_abs, str(pp_tif), str(ws_tif), esri_pntr=True)
                     if not ws_tif.is_file():
                         return None
                     with rasterio.open(ws_tif) as dsw:
@@ -1989,14 +2132,15 @@ def terrain_metric(
 
     def _compute_whitebox() -> dict[str, Any] | None:
         with tempfile.TemporaryDirectory(prefix="wbt_terr_") as td_s:
-            td = Path(td_s)
+            td = Path(td_s).resolve()
             wbt = _make_whitebox_tools(td)
             if wbt is None:
                 return None
+            proj_abs = str(proj_dem_p.resolve())
             out: dict[str, Any] = {}
             try:
-                sl_deg_p = td / "sl_deg.tif"
-                wbt.slope(str(proj_dem_p), str(sl_deg_p), units="degrees")
+                sl_deg_p = (td / "sl_deg.tif").resolve()
+                wbt.slope(proj_abs, str(sl_deg_p), units="degrees")
                 if not sl_deg_p.is_file():
                     return None
                 with rasterio.open(sl_deg_p) as dss:
@@ -2011,32 +2155,32 @@ def terrain_metric(
                     else:
                         out["slope"] = np.where(sl_v, np.tan(np.radians(sl_deg)) * 100.0, -9999.0).astype(np.float32)
                 if "aspect" in req_metrics:
-                    asp_p = td / "aspect.tif"
-                    wbt.aspect(str(proj_dem_p), str(asp_p))
+                    asp_p = (td / "aspect.tif").resolve()
+                    wbt.aspect(proj_abs, str(asp_p))
                     if asp_p.is_file():
                         with rasterio.open(asp_p) as dsa:
                             asp_raw = dsa.read(1).astype(np.float32)
                             asp_v = valid & _valid_float_mask(asp_raw, dsa.nodata)
                             out["aspect"] = np.where(asp_v, asp_raw, -9999.0).astype(np.float32)
                 if need_sca:
-                    sca_p = td / "sca.tif"
+                    sca_p = (td / "sca.tif").resolve()
                     if ext_sca is not None:
                         _write_geotiff(sca_p, ext_sca.astype(np.float32), crs=crs, transform=transform, nodata=-9999.0, dtype="float32")
                     else:
-                        cond_p = td / "cond.tif"
-                        fdir_p = td / "fdir.tif"
-                        wbt.fill_depressions_wang_and_liu(str(proj_dem_p), str(cond_p))
+                        cond_p = (td / "cond.tif").resolve()
+                        fdir_p = (td / "fdir.tif").resolve()
+                        wbt.fill_depressions_wang_and_liu(proj_abs, str(cond_p))
                         wbt.d8_pointer(str(cond_p), str(fdir_p), esri_pntr=True)
                         wbt.d8_flow_accumulation(
                             str(fdir_p), str(sca_p), out_type="specific contributing area", pntr=True, esri_pntr=True
                         )
                     # 用安全下限坡度防止 0 坡度导致 Whitebox 输出 NoData
-                    sl_safe_p = td / "sl_safe.tif"
+                    sl_safe_p = (td / "sl_safe.tif").resolve()
                     min_deg = math.degrees(float(min_slope_rad))
                     sl_safe = np.where(sl_v, np.maximum(sl_deg, min_deg), -9999.0).astype(np.float32)
                     _write_geotiff(sl_safe_p, sl_safe, crs=crs, transform=transform, nodata=-9999.0, dtype="float32")
                     if "twi" in req_metrics:
-                        twi_p = td / "twi.tif"
+                        twi_p = (td / "twi.tif").resolve()
                         wbt.wetness_index(str(sca_p), str(sl_safe_p), str(twi_p))
                         if twi_p.is_file():
                             with rasterio.open(twi_p) as dst:
@@ -2044,7 +2188,7 @@ def terrain_metric(
                                 t_v = valid & _valid_float_mask(t_raw, dst.nodata)
                                 out["twi"] = np.where(t_v, t_raw, -9999.0).astype(np.float32)
                     if "spi" in req_metrics:
-                        spi_p = td / "spi.tif"
+                        spi_p = (td / "spi.tif").resolve()
                         wbt.stream_power_index(str(sca_p), str(sl_safe_p), str(spi_p), exponent=1.0)
                         if spi_p.is_file():
                             with rasterio.open(spi_p) as dspi:

@@ -255,7 +255,7 @@ COLORBREWER_QUALITATIVE: dict[str, tuple[str, ...]] = {
 
 #: 感知均匀且经 ΔE00 验证的顺序色带锚点（3–7 级可直接插值采样；无纯黑顶格）
 COLORBREWER_SEQUENTIAL: dict[str, tuple[str, ...]] = {
-    "YlGnBu": ("#FFFFD9", "#6BC2AD", "#3093BF", "#225EA8", "#081D58"),
+    "YlGnBu": ("#FFFFCC", "#71CAB1", "#4CAFBA", "#2784B6", "#1C4F9A", "#081D58"),
     "Cividis": ("#FFFDE6", "#F2D04B", "#8FA7BC", "#3B6EA5", "#103466"),
     "Purples": ("#FCFBFD", "#BCBDDC", "#807DBA", "#54278F", "#22004A"),
     "YlOrRd": ("#FFFFCC", "#FED976", "#FD8D3C", "#E31A1C", "#800026"),
