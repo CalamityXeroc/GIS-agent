@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,6 +41,28 @@ logger = logging.getLogger(__name__)
 #: 仓库根下的模板目录（``templates/<id>/manifest.yaml``）。
 #: store.py -> gis_cli/templates -> gis_cli -> src -> 仓库根。
 DEFAULT_TEMPLATES_DIR = Path(__file__).resolve().parents[3] / "templates"
+_BUILTIN_TEMPLATES_DIR = Path(__file__).resolve().parent / "builtin"
+
+
+def resolve_default_templates_dir() -> Path:
+    """按优先级探测内置模板目录（环境变量 → 源码仓库根 → 安装 share → 包内 builtin）。
+
+    均不存在时退回 ``DEFAULT_TEMPLATES_DIR``，不抛异常。
+    """
+    env_raw = os.environ.get("GIS_TEMPLATES_DIR", "").strip()
+    if env_raw:
+        env_path = Path(env_raw).expanduser()
+        if env_path.is_dir():
+            return env_path
+    candidates = (
+        DEFAULT_TEMPLATES_DIR,
+        Path(sys.prefix) / "share" / "gis-task-cli" / "templates",
+        _BUILTIN_TEMPLATES_DIR,
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return DEFAULT_TEMPLATES_DIR
 
 
 def _out_path_problem(path: str) -> str | None:
@@ -67,30 +91,54 @@ class TemplateLibrary:
         self,
         *,
         templates_dir: str | Path | None = None,
+        user_dir: str | Path | None = None,
         recipes: Any = None,
         code_runner: Any = None,
     ):
-        self.templates_dir = Path(templates_dir) if templates_dir else DEFAULT_TEMPLATES_DIR
+        self.templates_dir = (
+            Path(templates_dir) if templates_dir else resolve_default_templates_dir()
+        )
+        self.user_dir = Path(user_dir) if user_dir else None
         self.recipes = recipes
         self.code_runner = code_runner
         self._templates: dict[str, Template] = {}
+        self._sources: dict[str, str] = {}
         self._loaded = False
 
     # ------------------------------------------------------------------- load
     def load(self) -> int:
-        """（重新）加载 ``templates/*/manifest.yaml``；坏 manifest 只记日志，不拖垮整库。"""
+        """（重新）加载内置与用户目录中的 ``*/manifest.y*ml``；坏 manifest 只记日志，不拖垮整库。"""
         self._templates = {}
+        self._sources = {}
         self._loaded = True
-        if not self.templates_dir.exists():
-            return 0
-        for path in sorted(self.templates_dir.glob("*/manifest.y*ml")):
+
+        builtin_resolved: Path | None = None
+        if self.templates_dir.is_dir():
+            try:
+                builtin_resolved = self.templates_dir.resolve()
+            except OSError:
+                builtin_resolved = self.templates_dir
+            self._load_dir(self.templates_dir, source="builtin")
+
+        if self.user_dir is not None and self.user_dir.is_dir():
+            try:
+                user_resolved = self.user_dir.resolve()
+            except OSError:
+                user_resolved = self.user_dir
+            if builtin_resolved is None or user_resolved != builtin_resolved:
+                self._load_dir(self.user_dir, source="user")
+
+        return len(self._templates)
+
+    def _load_dir(self, directory: Path, *, source: str) -> None:
+        for path in sorted(directory.glob("*/manifest.y*ml")):
             try:
                 template = Template.from_yaml(path)
             except Exception as exc:
                 logger.warning("failed to load template %s: %s", path, exc)
                 continue
             self._templates[template.id] = template
-        return len(self._templates)
+            self._sources[template.id] = source
 
     def ensure_loaded(self) -> None:
         if not self._loaded:
@@ -100,6 +148,11 @@ class TemplateLibrary:
     def get(self, template_id: str) -> Template | None:
         self.ensure_loaded()
         return self._templates.get(template_id)
+
+    def source_of(self, template_id: str) -> str:
+        """返回模板来源：``'builtin'`` / ``'user'`` / ``''``（不存在）。"""
+        self.ensure_loaded()
+        return self._sources.get(template_id, "")
 
     def all(self) -> list[Template]:
         self.ensure_loaded()

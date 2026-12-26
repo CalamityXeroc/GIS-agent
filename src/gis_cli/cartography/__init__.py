@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import color_metrics
+from . import defect_audit as _defect_audit_mod
 from . import facts as _facts_mod
 from . import gate as _gate_mod
 from . import render_py as _render_py_mod
@@ -307,6 +308,7 @@ def describe_spec(spec: dict[str, Any]) -> str:
 
 
 ciede2000 = color_metrics.ciede2000
+audit_map_defects = _defect_audit_mod.audit_map_defects
 evaluate_hard_checks = _gate_mod.evaluate_hard_checks
 evaluate_gate = _gate_mod.evaluate_gate
 render_map_py = _render_py_mod.render_map
@@ -337,6 +339,7 @@ __all__ = [
     "DEFAULT_PROFILE_NAME",
     "color_metrics",
     "ciede2000",
+    "audit_map_defects",
     "evaluate_hard_checks",
     "evaluate_gate",
     "render_map_py",

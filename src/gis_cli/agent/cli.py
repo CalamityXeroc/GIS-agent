@@ -1039,6 +1039,164 @@ def mcp_ping_cmd(
     raise typer.Exit(code=0 if ok else 1)
 
 
+# === 统一扩展包管理（P5-2b：gispack） ===
+pack_app = typer.Typer(name="pack", help="GIS 配方/模板/技能扩展包管理")
+app.add_typer(pack_app, name="pack")
+
+
+def _pack_fail(prefix: str, exc: Exception, as_json: bool) -> None:
+    if as_json:
+        typer.echo(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True, indent=2))
+    else:
+        typer.echo(f"{prefix}：{exc}", err=True)
+    raise typer.Exit(code=1)
+
+
+@pack_app.command("init")
+def pack_init_cmd(
+    directory: Path = typer.Argument(..., help="扩展包目标目录"),
+    name: str = typer.Option(..., "--name", "-n", help="扩展包名称"),
+    description: str = typer.Option("", "--description", "-d", help="扩展包描述"),
+    author: str = typer.Option("", "--author", help="作者"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """生成最小合法 gispack.yaml 与示例配方/模板/SKILL.md 目录骨架。"""
+    from ..packs.manager import init_pack_scaffold
+    from ..packs.schema import PACK_MANIFEST_NAME, PackError
+
+    try:
+        pack_root = init_pack_scaffold(directory, name=name, description=description, author=author)
+    except PackError as exc:
+        _pack_fail("初始化扩展包失败", exc, as_json)
+    payload = {"ok": True, "name": name, "path": str(pack_root), "manifest": str(pack_root / PACK_MANIFEST_NAME)}
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=True, indent=2))
+    else:
+        console.print(Text(f"已创建扩展包骨架: {pack_root}", style="green"))
+    raise typer.Exit(code=0)
+
+
+@pack_app.command("validate")
+def pack_validate_cmd(
+    path: Path = typer.Argument(..., help="扩展包目录或 .gispack.zip 归档路径"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="可选工作空间目录"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """执行扩展包静态门禁校验（schema / sha256 / 密钥 / 配方 / 模板 / SKILL.md）。"""
+    from ..packs.manager import validate_pack
+
+    result = validate_pack(path, workspace=workspace)
+    if as_json:
+        typer.echo(json.dumps(result.to_dict(), ensure_ascii=True, indent=2))
+        raise typer.Exit(code=0 if result.ok else 1)
+    table = Table(title="扩展包校验结果", header_style="bold")
+    for col in ("检查项", "结果", "详情"):
+        table.add_column(col, no_wrap=(col != "详情"), overflow="fold")
+    for item in result.checks:
+        table.add_row(str(item["name"]), "[green]通过[/]" if item["ok"] else "[red]失败[/]", str(item["detail"]))
+    console.print(table)
+    for warn in result.warnings:
+        console.print(Text(f"警告: {warn}", style="yellow"))
+    console.print(Text("扩展包校验通过" if result.ok else f"校验未通过（{len(result.errors)} 项错误）", style="green" if result.ok else "red"))
+    raise typer.Exit(code=0 if result.ok else 1)
+
+
+@pack_app.command("build")
+def pack_build_cmd(
+    src_dir: Path = typer.Argument(..., help="扩展包源码目录"),
+    out: Path = typer.Option(..., "--out", "-o", help="输出 .gispack.zip 归档路径"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """校验源目录并构建带 sha256 的确定性 .gispack.zip 归档。"""
+    from ..packs.manager import build_pack_archive
+    from ..packs.schema import PackError
+
+    try:
+        result = build_pack_archive(src_dir, out)
+    except PackError as exc:
+        _pack_fail("打包失败", exc, as_json)
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+    else:
+        console.print(Text(f"已打包 {result['name']}@{result['version']} -> {result['archive']}（{result['file_count']} 个文件）", style="green"))
+    raise typer.Exit(code=0)
+
+
+@pack_app.command("install")
+def pack_install_cmd(
+    source: Path = typer.Argument(..., help="扩展包目录或 .gispack.zip 归档路径"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    force: bool = typer.Option(False, "--force", "-f", help="覆盖已安装的同名包或冲突文件"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """校验并将扩展包安装到工作区（配方 / 模板 / 技能安装即生效）。"""
+    from ..packs.manager import install_pack
+    from ..packs.schema import PackError
+
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    try:
+        result = install_pack(source, ws, force=force)
+    except PackError as exc:
+        _pack_fail("安装失败", exc, as_json)
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+    else:
+        console.print(Text(f"已安装 {result['name']}@{result['version']} 到 {result['workspace']}", style="green"))
+    raise typer.Exit(code=0)
+
+
+@pack_app.command("list")
+def pack_list_cmd(
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """列出工作区已安装的扩展包。"""
+    from ..packs.manager import list_installed_packs
+    from ..packs.schema import PackError
+
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    try:
+        packs = list_installed_packs(ws)
+    except PackError as exc:
+        _pack_fail("读取扩展包列表失败", exc, as_json)
+    if as_json:
+        typer.echo(json.dumps({"workspace": str(ws), "packs": packs}, ensure_ascii=True, indent=2))
+        raise typer.Exit(code=0)
+    if not packs:
+        typer.echo("工作区尚未安装任何扩展包")
+        raise typer.Exit(code=0)
+    table = Table(title="已安装扩展包", header_style="bold")
+    for col in ("名称", "版本", "构件", "说明"):
+        table.add_column(col, no_wrap=(col != "说明"), overflow="fold")
+    for item in packs:
+        cnt = f"配方 {len(item.get('recipes') or [])} / 模板 {len(item.get('templates') or [])} / 技能 {len(item.get('skills') or [])}"
+        table.add_row(str(item.get("name", "")), str(item.get("version", "")), cnt, str(item.get("description", "")))
+    console.print(table)
+    raise typer.Exit(code=0)
+
+
+@pack_app.command("remove")
+def pack_remove_cmd(
+    pack_name: str = typer.Argument(..., help="待卸载的扩展包名称"),
+    workspace: Optional[Path] = typer.Option(None, "--workspace", "-w", help="工作空间目录"),
+    as_json: bool = typer.Option(False, "--json", help="机器可读 JSON 输出"),
+):
+    """安全卸载工作区中指定的扩展包（不误删用户自有文件）。"""
+    from ..packs.manager import remove_pack
+    from ..packs.schema import PackError
+
+    ws = (workspace or Path.cwd()).expanduser().resolve()
+    try:
+        result = remove_pack(pack_name, ws)
+    except PackError as exc:
+        _pack_fail("卸载失败", exc, as_json)
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+    else:
+        console.print(Text(f"已卸载 {result['name']}（移除 {len(result['removed_files'])} 个文件）", style="green"))
+    raise typer.Exit(code=0)
+
+
 def main():
     """主入口。"""
     argv = sys.argv[1:]

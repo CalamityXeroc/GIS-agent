@@ -404,9 +404,9 @@ def _scipy_priority_flood_condition(
                         work[rr_i, cc_i] = target_z
 
     if method == "breach_only":
-        return work.astype(np.float32)
+        return work
 
-    # 2) Priority-Flood 填洼 + 微梯度平地解析（保证零残余洼地与平湖死区）
+    # 2) Priority-Flood 填洼 + 微梯度平地解析（保持 float64 返回，避免高海拔 DEM 转 float32 抹平微梯度）
     heap, visited = _seed_boundary()
     out = work.copy()
     while heap:
@@ -417,12 +417,15 @@ def _scipy_priority_flood_condition(
                 visited[nr, nc] = True
                 z_n = float(out[nr, nc])
                 if z_n <= z_cur:
-                    z_fill = z_cur + eps
+                    step = max(float(eps), abs(z_cur) * 1e-6)
+                    z_fill = z_cur + step
+                    if not (z_fill > z_cur):
+                        z_fill = math.nextafter(z_cur, math.inf)
                     out[nr, nc] = z_fill
                     heapq.heappush(heap, (z_fill, nr, nc))
                 else:
                     heapq.heappush(heap, (z_n, nr, nc))
-    return out.astype(np.float32)
+    return out
 
 
 def _scipy_d8_pointer(dem: Any, valid: Any, cell_x_m: float, cell_y_m: float) -> Any:

@@ -81,6 +81,7 @@ class TurnEvidence:
 
     turn: int
     new_artifacts: int = 0
+    updated_artifacts: int = 0
     ok_executions: int = 0
     checked_delta: int = 0
     tasklist_changes: int = 0
@@ -94,6 +95,7 @@ class TurnEvidence:
     def productive(self) -> bool:
         return bool(
             self.new_artifacts
+            or self.updated_artifacts
             or self.ok_executions
             or self.checked_delta
             or self.tasklist_changes
@@ -110,7 +112,7 @@ class ProgressLedger:
         extra_ignore_patterns: Iterable[str] = (),
         *,
         use_default_patterns: bool = True,
-        exploration_budget: int = 8,
+        exploration_budget: int = 20,
     ) -> None:
         self.turn = 0
         self.stalled = False
@@ -147,6 +149,7 @@ class ProgressLedger:
         *,
         finish_called: bool = False,
         novel_executions: int = 0,
+        updated_artifacts: int = 0,
     ) -> TurnEvidence:
         """记下第 ``turn`` 轮的新证据，返回这一轮的指纹。
 
@@ -155,6 +158,8 @@ class ProgressLedger:
         ``novel_executions`` 同样是调用方算的：本轮「首次出现的代码 + 执行成功」
         次数。只读侦查没有产物，光看 ``Observation`` 认不出来；预算内计为证据，
         预算耗尽后不再计（防「换个写法无限空转」）。
+        ``updated_artifacts`` 由调用方算：本轮被新代码真实覆写更新（大小或 mtime 变化）
+        的非噪音正式产物数量，视为真实进展并重置探索预算。
         """
         all_artifacts = _artifact_paths(state)
         ignored = {path for path in all_artifacts if is_noise_artifact(path, self._ignore)}
@@ -162,6 +167,7 @@ class ProgressLedger:
         tasklist = _tasklist_signature(state)
 
         new_artifacts = len(artifacts - self._artifacts)
+        updated_count = max(0, int(updated_artifacts or 0))
         ignored_artifacts = len(ignored - self._ignored)
         self._ignored = ignored
         tasklist_changes = sum(
@@ -173,9 +179,10 @@ class ProgressLedger:
         self._tasklist = tasklist
 
         ok_executions, checked_delta = _observation_evidence(observations, self._ignore)
-        # 真实进展（产物/检查/清单/finish）重置探索预算；否则预算内的新代码侦查计为证据。
+        # 真实进展（产物/覆写更新/检查/清单/finish）重置探索预算；否则预算内的新代码侦查计为证据。
         real_progress = bool(
             new_artifacts
+            or updated_count
             or ok_executions
             or checked_delta
             or tasklist_changes
@@ -190,6 +197,7 @@ class ProgressLedger:
         record = TurnEvidence(
             turn=int(turn),
             new_artifacts=new_artifacts,
+            updated_artifacts=updated_count,
             ok_executions=ok_executions,
             checked_delta=checked_delta,
             tasklist_changes=tasklist_changes,
@@ -231,6 +239,7 @@ class ProgressLedger:
             "stalled": bool(self.stalled),
             "stalled_rounds": int(self.stalled_rounds),
             "new_artifacts": int(last.new_artifacts) if last else 0,
+            "updated_artifacts": int(last.updated_artifacts) if last else 0,
             "ignored_artifacts": int(last.ignored_artifacts) if last else 0,
             "checked_delta": int(last.checked_delta) if last else 0,
             "ok_executions": int(last.ok_executions) if last else 0,

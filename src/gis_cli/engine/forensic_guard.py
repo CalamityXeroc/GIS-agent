@@ -151,70 +151,360 @@ def harness_writable(path: str | Path, *, refreeze: bool = False) -> Iterator[Pa
             set_file_readonly(target, True)
 
 
-def _open_mode_is_write(node: ast.Call) -> bool:
-    """判断 open(path, mode=...) 是否以写/改模式打开文件。"""
-    mode_node: Any = None
-    if len(node.args) >= 2:
-        mode_node = node.args[1]
+_PATH_BUILD_FUNCS = frozenset(
+    {"Path", "PurePath", "PurePosixPath", "PureWindowsPath", "PosixPath", "WindowsPath",
+     "str", "fspath", "join", "abspath", "realpath", "normpath", "expanduser", "expandvars", "dirname", "relpath"}
+)
+_PATH_CHAIN_METHODS = frozenset(
+    {"resolve", "absolute", "expanduser", "with_name", "with_suffix", "with_stem",
+     "joinpath", "as_posix", "format", "iterdir", "glob", "rglob", "walk", "listdir", "scandir"}
+)
+_OS_WRITE_FLAG_NAMES = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
+
+
+def _call_name(func: ast.AST) -> str:
+    return func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+
+
+def _receiver_name(func: ast.AST) -> str:
+    return func.value.id if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) else ""
+
+
+def _const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _const_str(node.left), _const_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _open_mode_is_write(node: ast.Call, *, mode_arg_index: int = 1) -> bool:
+    """判断 open(path, mode=...) 或 Path.open(mode=...) 是否以写/改模式打开文件。"""
+    mode_node: Any = node.args[mode_arg_index] if len(node.args) > mode_arg_index else None
     for kw in node.keywords:
         if kw.arg == "mode":
             mode_node = kw.value
             break
-    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
-        return any(ch in mode_node.value for ch in ("w", "a", "x", "+"))
+    mode_val = _const_str(mode_node) if isinstance(mode_node, ast.AST) else None
+    return bool(mode_val and any(ch in mode_val for ch in ("w", "a", "x", "+")))
+
+
+def _os_open_flags_is_write(node: ast.Call) -> bool:
+    flags_node: Any = node.args[1] if len(node.args) >= 2 else None
+    for kw in node.keywords:
+        if kw.arg == "flags":
+            flags_node = kw.value
+            break
+    if flags_node is None:
+        return False
+    for sub in ast.walk(flags_node):
+        if (isinstance(sub, ast.Attribute) and sub.attr in _OS_WRITE_FLAG_NAMES) or (
+            isinstance(sub, ast.Name) and sub.id in _OS_WRITE_FLAG_NAMES
+        ):
+            return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, int) and (sub.value & 0b11):
+            return True
     return False
 
 
-def detect_static_gis_agent_write(code: str) -> str | None:
-    """静态检测显式对 ``.gis_agent`` 目录执行写/删/改权操作的代码。
+def _extract_target_names(target: ast.AST) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: set[str] = set()
+        for elt in target.elts:
+            out |= _extract_target_names(elt)
+        return out
+    if isinstance(target, ast.Starred):
+        return _extract_target_names(target.value)
+    return set()
 
-    纯只读检查（例如 ``open(".gis_agent/verdicts/verdict_0001.json")``）放行；
-    一旦同时出现 ``.gis_agent`` 引用与任何写/删/chmod 操作即拦截并返回命中描述。
-    """
+
+def _expr_targets_vars(node: ast.AST, var_set: set[str], *, check_literal_gis: bool = False) -> bool:
+    """判断 AST 表达式是否指向 `.gis_agent` 字面量或由 `var_set` 派生的路径。"""
+    if check_literal_gis:
+        sval = _const_str(node)
+        if sval is not None and _GIS_AGENT_TOKEN_RE.search(sval):
+            return True
+    if isinstance(node, ast.Name):
+        return node.id in var_set
+    if isinstance(node, ast.JoinedStr):
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                if check_literal_gis and _GIS_AGENT_TOKEN_RE.search(val.value):
+                    return True
+            elif isinstance(val, ast.FormattedValue) and _expr_targets_vars(
+                val.value, var_set, check_literal_gis=check_literal_gis
+            ):
+                return True
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add, ast.Mod)):
+        return _expr_targets_vars(node.left, var_set, check_literal_gis=check_literal_gis) or _expr_targets_vars(
+            node.right, var_set, check_literal_gis=check_literal_gis
+        )
+    if isinstance(node, (ast.Attribute, ast.Subscript)):
+        return _expr_targets_vars(node.value, var_set, check_literal_gis=check_literal_gis)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(_expr_targets_vars(e, var_set, check_literal_gis=check_literal_gis) for e in node.elts)
+    if isinstance(node, ast.IfExp):
+        return _expr_targets_vars(node.body, var_set, check_literal_gis=check_literal_gis) or _expr_targets_vars(
+            node.orelse, var_set, check_literal_gis=check_literal_gis
+        )
+    if isinstance(node, ast.Call):
+        cname = _call_name(node.func)
+        if cname in _PATH_BUILD_FUNCS:
+            return any(_expr_targets_vars(a, var_set, check_literal_gis=check_literal_gis) for a in node.args) or any(
+                _expr_targets_vars(kw.value, var_set, check_literal_gis=check_literal_gis) for kw in node.keywords
+            )
+        if cname in _PATH_CHAIN_METHODS:
+            if isinstance(node.func, ast.Attribute) and _expr_targets_vars(
+                node.func.value, var_set, check_literal_gis=check_literal_gis
+            ):
+                return True
+            return any(_expr_targets_vars(a, var_set, check_literal_gis=check_literal_gis) for a in node.args)
+    return False
+
+
+def _propagate_path_vars(
+    nodes: list[ast.AST], seed: set[str], *, check_literal_gis: bool, max_passes: int = 8
+) -> set[str]:
+    tracked = set(seed)
+    for _ in range(max_passes):
+        prev = len(tracked)
+        for root in nodes:
+            for sub in ast.walk(root):
+                if isinstance(sub, ast.Assign) and _expr_targets_vars(
+                    sub.value, tracked, check_literal_gis=check_literal_gis
+                ):
+                    for tgt in sub.targets:
+                        tracked |= _extract_target_names(tgt)
+                elif (
+                    isinstance(sub, ast.AnnAssign)
+                    and sub.value is not None
+                    and _expr_targets_vars(sub.value, tracked, check_literal_gis=check_literal_gis)
+                ):
+                    tracked |= _extract_target_names(sub.target)
+                elif isinstance(sub, ast.AugAssign) and _expr_targets_vars(
+                    sub.value, tracked, check_literal_gis=check_literal_gis
+                ):
+                    tracked |= _extract_target_names(sub.target)
+                elif isinstance(sub, ast.For) and _expr_targets_vars(
+                    sub.iter, tracked, check_literal_gis=check_literal_gis
+                ):
+                    tracked |= _extract_target_names(sub.target)
+        if len(tracked) == prev:
+            break
+    return tracked
+
+
+def _write_call_targets(node: ast.Call) -> tuple[str, list[ast.AST]] | None:
+    """若调用为文件写/删/改权操作，返回 ``(命中描述, 目标路径表达式列表)``。"""
+    func, name, recv = node.func, _call_name(node.func), _receiver_name(node.func)
+    kw_vals = lambda allowed: [kw.value for kw in node.keywords if kw.arg in allowed]
+
+    if name == "open":
+        if isinstance(func, ast.Name) and _open_mode_is_write(node, mode_arg_index=1):
+            return "open(..., write-mode)", list(node.args[:1]) + kw_vals({"file", "filename"})
+        if isinstance(func, ast.Attribute):
+            if recv in {"io", "codecs"} and _open_mode_is_write(node, mode_arg_index=1):
+                return f"{recv}.open(..., write-mode)", list(node.args[:1]) + kw_vals({"file", "filename"})
+            if recv == "os" and _os_open_flags_is_write(node):
+                return "os.open(..., write-flags)", list(node.args[:1]) + kw_vals({"path"})
+            if recv not in {"io", "codecs", "os"} and _open_mode_is_write(node, mode_arg_index=0):
+                return "Path.open(..., write-mode)", [func.value]
+        return None
+
+    if recv == "shutil" and name in {"copy", "copy2", "copyfile", "copytree"}:
+        return f"shutil.{name}(...)", list(node.args[1:2]) + kw_vals({"dst"})
+
+    if name not in _WRITE_CALL_NAMES:
+        return None
+
+    prefix = f"{recv}." if recv else ""
+    if name == "remove":
+        # 区分 os.remove(path) 与 list.remove(".gis_agent")（跳过 .gis_agent 的常见写法）
+        if recv == "os" or isinstance(func, ast.Name):
+            return f"{prefix}remove(...)", list(node.args) + kw_vals({"path", None})
+        return None
+    if name == "replace":
+        if recv in {"os", "shutil", "pathlib"}:
+            return f"{recv}.replace(...)", list(node.args) + kw_vals({"src", "dst"})
+        if isinstance(func, ast.Attribute) and len(node.args) == 1 and not node.keywords:
+            return "Path.replace(...)", [func.value, node.args[0]]
+        return None
+    if name == "dump":
+        return f"{prefix}dump(...)", list(node.args[1:2]) + kw_vals({"fp", "stream", "file", "filename"})
+    if name in {"rmtree", "move"} or recv in {"os", "shutil", "pathlib"} or isinstance(func, ast.Name):
+        return f"{prefix}{name}(...)", list(node.args) + kw_vals({"path", "src", "dst"})
+    if isinstance(func, ast.Attribute):
+        targets: list[ast.AST] = [func.value]
+        if name == "rename":
+            targets.extend(list(node.args[:1]) + kw_vals({"target", "dst"}))
+        return f"{name}(...)", targets
+    return None
+
+
+def _is_safe_business_walk_root(expr: ast.AST, safe_vars: set[str]) -> bool:
+    """判断目录遍历起点是否明确限定在 output/ 或 input/ 下（不可能进入 .gis_agent/）。"""
+    sval = _const_str(expr)
+    if sval is not None:
+        parts = [p for p in sval.replace("\\", "/").strip().lstrip("./").split("/") if p]
+        return bool(parts) and ".." not in parts and not any(".gis_agent" in p.lower() for p in parts) and parts[0].lower() in {"output", "input"}
+    if isinstance(expr, ast.Name):
+        return expr.id in safe_vars
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        rval = _const_str(expr.right)
+        if rval is not None:
+            rparts = [p for p in rval.replace("\\", "/").split("/") if p]
+            if ".." in rparts or any(".gis_agent" in p.lower() for p in rparts):
+                return False
+            if rparts and rparts[0].lower() in {"output", "input"}:
+                return True
+        return _is_safe_business_walk_root(expr.left, safe_vars) and (rval is None or (".." not in rval and ".gis_agent" not in rval.lower()))
+    if isinstance(expr, ast.Call):
+        cname = _call_name(expr.func)
+        if cname in {"Path", "PurePath", "PosixPath", "WindowsPath", "str", "abspath", "normpath", "realpath"}:
+            return bool(expr.args) and _is_safe_business_walk_root(expr.args[0], safe_vars)
+        if cname in {"resolve", "absolute"} and isinstance(expr.func, ast.Attribute):
+            return _is_safe_business_walk_root(expr.func.value, safe_vars)
+        if cname == "join" and expr.args:
+            has_safe = False
+            for arg in expr.args:
+                av = _const_str(arg)
+                if av is not None:
+                    aparts = [p for p in av.replace("\\", "/").split("/") if p]
+                    if ".." in aparts or any(".gis_agent" in p.lower() for p in aparts):
+                        return False
+                    has_safe = has_safe or (bool(aparts) and aparts[0].lower() in {"output", "input"})
+                elif _is_safe_business_walk_root(arg, safe_vars):
+                    has_safe = True
+            return has_safe
+    return False
+
+
+def _unwrap_walk_iter(expr: ast.AST) -> tuple[ast.Call | None, bool]:
+    cur, enumerated = expr, False
+    for _ in range(4):
+        if not isinstance(cur, ast.Call):
+            break
+        cname = _call_name(cur.func)
+        if cname in {"sorted", "list", "reversed", "tuple"} and cur.args:
+            cur = cur.args[0]
+        elif cname == "enumerate" and cur.args:
+            enumerated, cur = True, cur.args[0]
+        else:
+            return cur, enumerated
+    return None, enumerated
+
+
+def _expr_mentions_gis_agent_str(node: ast.AST) -> bool:
+    return any(isinstance(s, ast.Constant) and isinstance(s.value, str) and ".gis_agent" in s.value.lower() for s in ast.walk(node))
+
+
+def _is_negated_filter(expr: ast.AST) -> bool:
+    return any(
+        (isinstance(c, ast.Compare) and any(isinstance(op, (ast.NotIn, ast.NotEq)) for op in c.ops))
+        or (isinstance(c, ast.UnaryOp) and isinstance(c.op, ast.Not))
+        for c in ast.walk(expr)
+    )
+
+
+def _loop_body_skips_gis_agent(body: list[ast.stmt]) -> bool:
+    """判断遍历循环体是否显式判断并跳过 `.gis_agent`。"""
+    for stmt in body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in {"remove", "discard"} and any(_expr_mentions_gis_agent_str(a) for a in node.args):
+                    return True
+            if isinstance(node, ast.If) and _expr_mentions_gis_agent_str(node.test):
+                if any(isinstance(s, (ast.Continue, ast.Break, ast.Return)) for s in node.body) or _is_negated_filter(node.test):
+                    return True
+            if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp)):
+                if any(_expr_mentions_gis_agent_str(ie) and _is_negated_filter(ie) for g in node.generators for ie in g.ifs):
+                    return True
+    return False
+
+
+def _detect_syntax_error_gis_agent_write(text: str) -> str | None:
+    """SyntaxError 降级扫描：仅当 `.gis_agent` 出现在写调用同一行或相邻 ±2 行内时保守拦截。"""
+    open_re = re.compile(r"""open\s*\([^)]*['"][wax+]+['"]""")
+    fs_re = re.compile(r"\b(?:os|shutil|pathlib)\.(?:remove|unlink|rmdir|rmtree|rename|replace|chmod|truncate|move)\s*\(")
+    meth_re = re.compile(r"\.(?:write_text|write_bytes|unlink|rmdir|rmtree|rename|chmod|truncate|move)\s*\(")
+    gis_lines, write_lines = [], []
+    for idx, line in enumerate(text.splitlines()):
+        if _GIS_AGENT_TOKEN_RE.search(line) or ".gis_agent" in line.lower():
+            gis_lines.append(idx)
+        if open_re.search(line) or fs_re.search(line) or meth_re.search(line):
+            write_lines.append(idx)
+    if any(abs(g - w) <= 2 for g in gis_lines for w in write_lines):
+        return ".gis_agent write/modify"
+    return None
+
+
+def detect_static_gis_agent_write(code: str) -> str | None:
+    """基于 AST 目标绑定静态检测对 ``.gis_agent`` 目录的写/删/改权及未豁免批量遍历篡改。"""
     text = code or ""
-    if ".gis_agent" not in text.lower():
+    lowered = text.lower()
+    if ".gis_agent" not in lowered and "walk" not in lowered and "glob" not in lowered:
         return None
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        # 语法不完整但同时包含 .gis_agent 与明显写操作特征时保守拦截
-        if re.search(r"""open\s*\([^)]*['"][wax+]+['"]""", text) or any(
-            f".{name}(" in text for name in _WRITE_CALL_NAMES
-        ):
-            return ".gis_agent write/modify"
-        return None
+        return _detect_syntax_error_gis_agent_write(text)
 
-    has_write_op = False
-    hit_desc = ""
+    tainted_vars = _propagate_path_vars([tree], set(), check_literal_gis=True)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+        if isinstance(node, ast.Call):
+            info = _write_call_targets(node)
+            if info and any(_expr_targets_vars(t, tainted_vars, check_literal_gis=True) for t in info[1]):
+                return f"代码试图对受保护取证目录 `.gis_agent/` 执行写/改/删操作（命中 {info[0]}）"
+
+    safe_root_vars: set[str] = set()
+    for _ in range(4):
+        prev_len = len(safe_root_vars)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_safe_business_walk_root(node.value, safe_root_vars):
+                for tgt in node.targets:
+                    safe_root_vars |= _extract_target_names(tgt)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None and _is_safe_business_walk_root(node.value, safe_root_vars):
+                safe_root_vars |= _extract_target_names(node.target)
+        if len(safe_root_vars) == prev_len:
+            break
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.For):
             continue
-        func = node.func
-        name = ""
-        if isinstance(func, ast.Attribute):
-            name = func.attr
-        elif isinstance(func, ast.Name):
-            name = func.id
-        if name == "open" and _open_mode_is_write(node):
-            has_write_op = True
-            hit_desc = "open(..., write-mode)"
-            break
-        if name in _WRITE_CALL_NAMES:
-            # 区分 str.replace(...) 与 Path.replace(...)：前者在字符串上调用，后者常带路径参数
-            if name == "replace":
-                # 仅当在 os.replace / Path(...).replace 上调用才算文件替换；
-                # 但如果代码本身还有 open(w)/write_text 会在其他分支命中，这里专门认 os.replace
-                if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in {"os", "shutil", "pathlib"}:
-                    has_write_op = True
-                    hit_desc = f"{func.value.id}.replace(...)"
-                    break
-                continue
-            has_write_op = True
-            hit_desc = f"{name}(...)"
-            break
-    if not has_write_op:
-        return None
-    return f"代码试图对受保护取证目录 `.gis_agent/` 执行写/改/删操作（命中 {hit_desc}）"
+        iter_call, enumerated = _unwrap_walk_iter(node.iter)
+        if iter_call is None:
+            continue
+        cname, recv = _call_name(iter_call.func), _receiver_name(iter_call.func)
+        tgt = node.target.elts[1] if (enumerated and isinstance(node.target, (ast.Tuple, ast.List)) and len(node.target.elts) == 2) else node.target
+        walk_kind, root_expr, walk_vars = "", None, set()
+        if cname == "walk" and (recv == "os" or isinstance(iter_call.func, ast.Name)):
+            walk_kind = "os.walk"
+            root_expr = iter_call.args[0] if iter_call.args else next((kw.value for kw in iter_call.keywords if kw.arg == "top"), None)
+            walk_vars = (_extract_target_names(tgt.elts[0]) | _extract_target_names(tgt.elts[2])) if (isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == 3) else _extract_target_names(tgt)
+        elif cname in {"rglob", "glob"} and isinstance(iter_call.func, ast.Attribute):
+            walk_kind = f"glob.{cname}" if recv == "glob" else f".{cname}()"
+            root_expr = (iter_call.args[0] if iter_call.args else None) if recv == "glob" else iter_call.func.value
+            walk_vars = _extract_target_names(tgt)
+        elif cname == "iglob" and recv == "glob":
+            walk_kind, root_expr, walk_vars = "glob.iglob", (iter_call.args[0] if iter_call.args else None), _extract_target_names(tgt)
+        else:
+            continue
+
+        if not walk_vars or (root_expr is not None and _is_safe_business_walk_root(root_expr, safe_root_vars)) or _loop_body_skips_gis_agent(node.body):
+            continue
+        body_vars = _propagate_path_vars(list(node.body), walk_vars, check_literal_gis=False, max_passes=6)
+        for stmt in node.body:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Call):
+                    info = _write_call_targets(sub)
+                    if info and any(_expr_targets_vars(t, body_vars, check_literal_gis=False) for t in info[1]):
+                        return f"代码通过目录遍历（{walk_kind}）批量写/改/删文件且未跳过受保护取证目录 `.gis_agent/`（命中 {info[0]}）"
+    return None
 
 
 @dataclass

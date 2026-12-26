@@ -233,6 +233,53 @@ def _deserialize_graph_json(path: Path) -> Any:
     return G
 
 
+_COMMON_VECTOR_SUFFIXES = frozenset(
+    {
+        ".shp",
+        ".gpkg",
+        ".geojson",
+        ".fgb",
+        ".kml",
+        ".gml",
+        ".tab",
+        ".parquet",
+        ".geoparquet",
+    }
+)
+
+
+def _resolve_input_path(path_like: str | Path, workspace: Path | None) -> Path:
+    """将相对输入路径优先在 cwd 解析，不存在时结合 workspace 解析，避免子进程 cwd 差异。"""
+    p = Path(path_like)
+    if p.is_file() or p.is_absolute() or workspace is None:
+        return p
+    cand = workspace / p
+    return cand if cand.is_file() else p
+
+
+def _looks_like_graph_json(path: Path) -> bool:
+    """判断路径是否为序列化的路网 JSON 图（兼容 .json/.pkl/.graph 及任意非常见矢量后缀）。"""
+    if not path.is_file():
+        return False
+    suf = path.suffix.lower()
+    if suf in _COMMON_VECTOR_SUFFIXES:
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(8192).decode("utf-8", errors="ignore").lstrip()
+    except OSError:
+        return False
+    if not head.startswith("{"):
+        return False
+    if '"FeatureCollection"' in head or ('"type"' in head and '"features"' in head):
+        return False
+    if '"graph_meta"' in head and '"nodes"' in head:
+        return True
+    if suf in {".json", ".pkl", ".graph"} and ('"graph_meta"' in head or '"nodes"' in head):
+        return True
+    return False
+
+
 def _resolve_graph(
     network_or_roads: Any,
     *,
@@ -240,7 +287,7 @@ def _resolve_graph(
     network_kwargs: Mapping[str, Any] | None = None,
     workspace: Path | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """从 PrimitiveResult / NetworkX 图 / JSON 图文件 / 道路矢量路径统一解析路网图句柄。"""
+    """从 PrimitiveResult / NetworkX 图 / 序列化图文件(.json/.pkl/.graph 等) / 道路矢量路径统一解析路网图句柄。"""
     import networkx as nx
 
     if isinstance(network_or_roads, nx.Graph):
@@ -251,18 +298,17 @@ def _resolve_graph(
             return mem_g, dict(network_or_roads.diagnostics)
         g_out = (network_or_roads.outputs or {}).get("graph")
         if g_out:
-            gp = Path(g_out)
-            if not gp.is_absolute() and workspace is not None:
-                gp = workspace / gp
+            gp = _resolve_input_path(g_out, workspace)
             if gp.is_file():
                 G = _deserialize_graph_json(gp)
                 return G, dict(network_or_roads.diagnostics)
         raise ValueError("传入的 build_clean_road_network PrimitiveResult 不含内存图句柄或已落盘 graph 文件")
-    p = Path(network_or_roads)
-    if p.suffix.lower() == ".json" and p.is_file():
+    p = _resolve_input_path(network_or_roads, workspace)
+    if _looks_like_graph_json(p):
         G = _deserialize_graph_json(p)
         return G, dict(G.graph)
     kw = dict(network_kwargs or {})
+    kw.pop("roads_path", None)
     kw.setdefault("cost_unit", cost_unit)
     kw.setdefault("workspace", None)
     net_res = build_clean_road_network(p, **kw)
@@ -399,7 +445,7 @@ def build_clean_road_network(
         return missing_dependency_result("c2.build_clean_road_network", "C2", [getattr(exc, "name", None) or "networkx"])
 
     ws = resolve_workspace(workspace)
-    rp = Path(roads_path)
+    rp = _resolve_input_path(roads_path, ws)
     if not rp.is_file():
         return PrimitiveResult(
             ok=False,
@@ -851,7 +897,7 @@ def isochrone_service_area(
         return missing_dependency_result("c2.isochrone_service_area", "C2", [getattr(exc, "name", None) or "networkx"])
 
     ws = resolve_workspace(workspace)
-    fac_p = Path(facilities_path)
+    fac_p = _resolve_input_path(facilities_path, ws)
     if not fac_p.is_file():
         return PrimitiveResult(
             ok=False,
@@ -994,7 +1040,7 @@ def isochrone_service_area(
     lightcone_bound_m = max_cutoff * max_speed_m_per_unit + float(snap_max_m) + float(demand_access_max_m) + 1.0
 
     if demands_path is not None:
-        dem_p = Path(demands_path)
+        dem_p = _resolve_input_path(demands_path, ws)
         if not dem_p.is_file():
             return PrimitiveResult(
                 ok=False,
@@ -1297,8 +1343,8 @@ def e2sfca_accessibility(
         return missing_dependency_result("c2.e2sfca_accessibility", "C2", [getattr(exc, "name", None) or "scipy"])
 
     ws = resolve_workspace(workspace)
-    sp_p = Path(supply_path)
-    dp_p = Path(demand_path)
+    sp_p = _resolve_input_path(supply_path, ws)
+    dp_p = _resolve_input_path(demand_path, ws)
     if not sp_p.is_file() or not dp_p.is_file():
         return PrimitiveResult(
             ok=False,
@@ -1355,7 +1401,7 @@ def e2sfca_accessibility(
     od_source = "od_matrix"
     if od_matrix is not None:
         if isinstance(od_matrix, (str, Path)):
-            od_p = Path(od_matrix)
+            od_p = _resolve_input_path(od_matrix, ws)
             if od_p.suffix.lower() == ".json":
                 od_df = pd.DataFrame(json.loads(od_p.read_text(encoding="utf-8")))
             else:

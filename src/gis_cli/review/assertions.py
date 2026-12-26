@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -1581,6 +1582,42 @@ def _declared_distinct_unit_families(
     return families
 
 
+def _declared_multi_unit_matches(
+    batches: Mapping[str, float],
+    batch_keys: list[str],
+    ref_area_m2: float,
+    output_total_m2: float,
+    declared_unit_factors: Mapping[str, Any] | None,
+    declared_families: set[str],
+    rel_tol: float,
+) -> tuple[bool, float | None]:
+    """核查 declared_unit_factors 是否覆盖全部批次、含 ≥2 类合法单位族且与产出守恒自洽。"""
+    if not isinstance(declared_unit_factors, Mapping) or len(declared_families) < 2:
+        return False, None
+    norm_declared: dict[str, Any] = {str(k).strip(): v for k, v in declared_unit_factors.items()}
+    if not all(b in norm_declared for b in batch_keys):
+        return False, None
+    declared_total_m2 = 0.0
+    for b in batch_keys:
+        try:
+            factor = float(norm_declared[b])
+        except (TypeError, ValueError):
+            return False, None
+        if not math.isfinite(factor) or factor <= 0:
+            return False, None
+        if not _declared_distinct_unit_families({b: factor}):
+            return False, None
+        batch_m2 = batches[b] * factor
+        ratio = batch_m2 / ref_area_m2
+        if not (0.0 < ratio <= 1.0 + rel_tol):
+            return False, None
+        declared_total_m2 += batch_m2
+    if declared_total_m2 > ref_area_m2 * (1.0 + rel_tol):
+        return False, None
+    ok_decl, _ = _closeness(output_total_m2, declared_total_m2, rel_tol)
+    return ok_decl, declared_total_m2
+
+
 def evaluate_unit_feasibility(
     batch_raw_sums: Mapping[str, float],
     ref_area_m2: float,
@@ -1735,6 +1772,26 @@ def evaluate_unit_feasibility(
         if output_total_m2 is not None and inferred_total_m2 is not None:
             ok_sum, rel = _closeness(output_total_m2, inferred_total_m2, rel_tol)
             if not ok_sum:
+                ok_decl, declared_total_m2 = _declared_multi_unit_matches(
+                    batches,
+                    batch_keys,
+                    ref_area_m2,
+                    output_total_m2,
+                    declared_unit_factors,
+                    declared_families,
+                    rel_tol,
+                )
+                if ok_decl and declared_total_m2 is not None:
+                    decl_km2 = declared_total_m2 / 1e6
+                    return {
+                        **result_base,
+                        "ok": True,
+                        "detail": (
+                            f"已按声明的多批次单位自洽换算（unit_factors 覆盖 {len(batch_keys)} 批次、"
+                            f"{len(declared_families)} 类单位族），产出 {out_km2:,.2f} km² "
+                            f"与声明合计 {decl_km2:,.2f} km² 一致（参照面积 {ref_km2:,.2f} km²）"
+                        ),
+                    }
                 return {
                     **result_base,
                     "ok": False,
@@ -1765,6 +1822,27 @@ def evaluate_unit_feasibility(
                     f"产出 {out_km2:,.2f} km² 与预期 {inf_km2:,.2f} km² 一致（参照面积 {ref_km2:,.2f} km²）"
                 ),
             }
+        if output_total_m2 is not None:
+            ok_decl, declared_total_m2 = _declared_multi_unit_matches(
+                batches,
+                batch_keys,
+                ref_area_m2,
+                output_total_m2,
+                declared_unit_factors,
+                declared_families,
+                rel_tol,
+            )
+            if ok_decl and declared_total_m2 is not None:
+                decl_km2 = declared_total_m2 / 1e6
+                return {
+                    **result_base,
+                    "ok": True,
+                    "detail": (
+                        f"已按声明的多批次单位自洽换算（unit_factors 覆盖 {len(batch_keys)} 批次、"
+                        f"{len(declared_families)} 类单位族），产出 {out_km2:,.2f} km² "
+                        f"与声明合计 {decl_km2:,.2f} km² 一致（参照面积 {ref_km2:,.2f} km²）"
+                    ),
+                }
         # 未提供 output_total_m2（纯台账预检）
         if len(distinct_inferred) >= 2 and len(declared_families & distinct_inferred) >= 2:
             return {

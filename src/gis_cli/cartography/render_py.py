@@ -796,7 +796,7 @@ def _draw_polygon_feature(ax: Any, geom_dict: dict[str, Any], *, facecolor: str,
             ax.add_patch(patch)
 
 
-def _draw_pyproj_graticule(ax: Any, crs_obj: Any, xlim: tuple[float, float], ylim: tuple[float, float], *, font_pt: float = 7.0) -> bool:
+def _draw_pyproj_graticule(ax: Any, crs_obj: Any, xlim: tuple[float, float], ylim: tuple[float, float], *, font_pt: float = 7.5) -> bool:
     """无 cartopy 时基于 ``pyproj.Transformer`` 精确绘制圆锥/等积投影弯曲经纬网与度标注。"""
     if crs_obj is None:
         return False
@@ -851,7 +851,7 @@ def _draw_pyproj_graticule(ax: Any, crs_obj: Any, xlim: tuple[float, float], yli
                     lx,
                     ylim[0] + (ylim[1] - ylim[0]) * 0.012,
                     f"{abs(lon):g}°{hemi}",
-                    fontsize=max(6.0, font_pt),
+                    fontsize=max(7.5, font_pt),
                     color="#555555",
                     ha="center",
                     va="bottom",
@@ -875,7 +875,7 @@ def _draw_pyproj_graticule(ax: Any, crs_obj: Any, xlim: tuple[float, float], yli
                     xlim[0] + (xlim[1] - xlim[0]) * 0.012,
                     ly,
                     f"{abs(lat):g}°{hemi}",
-                    fontsize=max(6.0, font_pt),
+                    fontsize=max(7.5, font_pt),
                     color="#555555",
                     ha="left",
                     va="center",
@@ -953,7 +953,7 @@ def _draw_scale_bar(
         label = f"{int(round(val))}" if abs(val - round(val)) < 1e-6 else f"{val:g}"
         if idx == divisions:
             label = f"{label} {unit_label}"
-        ax_sb.text(idx * seg_w, 0.58, label, ha="center", va="bottom", fontsize=max(6.5, font_pt), color="#1A1A1A", zorder=3)
+        ax_sb.text(idx * seg_w, 0.58, label, ha="center", va="bottom", fontsize=max(8.0, font_pt), color="#1A1A1A", zorder=3)
 
 
 def _draw_legend(
@@ -992,26 +992,26 @@ def _draw_legend(
     if horizontal:
         top_y = 0.72 if title else 0.62
         if title:
-            ax_lg.text(0.02, 0.92, title, ha="left", va="top", fontsize=max(7.0, title_pt), fontweight="bold", color="#111111", zorder=3)
+            ax_lg.text(0.02, 0.92, title, ha="left", va="top", fontsize=max(10.0, title_pt), fontweight="bold", color="#111111", zorder=3)
         col_w = 0.96 / max(n, 1)
         for idx, item in enumerate(entries):
             x0 = 0.02 + idx * col_w
             sw = min(0.045, col_w * 0.25)
             ax_lg.add_patch(Rectangle((x0, 0.22), sw, 0.36, facecolor=item["color"], edgecolor="#333333", linewidth=0.45, zorder=2))
-            ax_lg.text(x0 + sw + 0.012, 0.40, str(item["label"]), ha="left", va="center", fontsize=max(6.5, font_pt), color="#1A1A1A", zorder=3)
+            ax_lg.text(x0 + sw + 0.012, 0.40, str(item["label"]), ha="left", va="center", fontsize=max(8.5, font_pt), color="#1A1A1A", zorder=3)
     else:
         has_title = bool(title)
         rows = n + (1 if has_title else 0)
         row_h = 0.90 / max(rows, 1)
         cur_y = 0.95
         if has_title:
-            ax_lg.text(0.06, cur_y - row_h * 0.45, title, ha="left", va="center", fontsize=max(7.0, title_pt), fontweight="bold", color="#111111", zorder=3)
+            ax_lg.text(0.06, cur_y - row_h * 0.45, title, ha="left", va="center", fontsize=max(10.0, title_pt), fontweight="bold", color="#111111", zorder=3)
             cur_y -= row_h
         for item in entries:
             box_h = row_h * 0.58
             y0 = cur_y - row_h * 0.78
             ax_lg.add_patch(Rectangle((0.06, y0), 0.16, box_h, facecolor=item["color"], edgecolor="#333333", linewidth=0.45, zorder=2))
-            ax_lg.text(0.27, y0 + box_h * 0.5, str(item["label"]), ha="left", va="center", fontsize=max(6.5, font_pt), color="#1A1A1A", zorder=3)
+            ax_lg.text(0.27, y0 + box_h * 0.5, str(item["label"]), ha="left", va="center", fontsize=max(8.5, font_pt), color="#1A1A1A", zorder=3)
             cur_y -= row_h
 
 
@@ -1362,13 +1362,17 @@ def render_map(
             renderer_spec["cmap_name"] = "single"
             renderer_spec["cmap_type"] = "qualitative"
 
-    # 5) 经纬网（Graticule）
+    # 5) 经纬网（Graticule）：只要有 CRS 且未显式关闭，投影与地理坐标系一律默认绘制经纬网与度标注
     cx = (ext_all["xmin"] + ext_all["xmax"]) / 2.0
     cy = (ext_all["ymin"] + ext_all["ymax"]) / 2.0
     gamma = design_mod.compute_meridian_convergence(crs_obj, center_xy=(cx, cy)) if crs_obj is not None else 0.0
-    graticule_on = bool((spec_out.get("graticule") or {}).get("enabled", False))
-    if not graticule_on and (abs(gamma) > 1.5 or (crs_obj is not None and crs_obj.is_geographic)):
+    grat_cfg = spec_out.get("graticule") if isinstance(spec_out.get("graticule"), dict) else {}
+    if grat_cfg.get("enabled") is False:
+        graticule_on = False
+    elif crs_obj is not None:
         graticule_on = True
+    else:
+        graticule_on = bool(grat_cfg.get("enabled", False))
     graticule_drawn = False
     if graticule_on:
         if cartopy_used:
@@ -1376,13 +1380,13 @@ def render_map(
                 gl = ax.gridlines(draw_labels=True, linewidth=0.45, color="#888888", alpha=0.55, linestyle="--")
                 gl.top_labels = False
                 gl.right_labels = False
-                gl.xlabel_style = {"size": 7.0, "color": "#555555"}
-                gl.ylabel_style = {"size": 7.0, "color": "#555555"}
+                gl.xlabel_style = {"size": 7.5, "color": "#555555"}
+                gl.ylabel_style = {"size": 7.5, "color": "#555555"}
                 graticule_drawn = True
             except Exception:
-                graticule_drawn = _draw_pyproj_graticule(ax, crs_obj, xlim, ylim)
+                graticule_drawn = _draw_pyproj_graticule(ax, crs_obj, xlim, ylim, font_pt=7.5)
         else:
-            graticule_drawn = _draw_pyproj_graticule(ax, crs_obj, xlim, ylim)
+            graticule_drawn = _draw_pyproj_graticule(ax, crs_obj, xlim, ylim, font_pt=7.5)
     spec_out["graticule_present"] = bool(graticule_drawn)
     spec_out["graticule"] = {"enabled": bool(graticule_on), "drawn": bool(graticule_drawn)}
 
@@ -1448,21 +1452,44 @@ def render_map(
     labels_cfg["rendered_count"] = len(label_boxes)
     labels_cfg["adjust_text_used"] = adjust_text_used
 
-    # 7) 标题
-    title_cfg = spec_out.get("title") or {}
+    # 7) 标题与可选副标题
+    title_cfg = spec_out.setdefault("title", {})
     title_text = str(title_cfg.get("text") or "").strip()
+    subtitle_text = str(title_cfg.get("subtitle") or (spec_out.get("intent") or {}).get("subtitle") or "").strip()
+    if subtitle_text:
+        title_cfg["subtitle"] = subtitle_text
     if title_text:
         tbox = title_cfg.get("box") or {"x": 8.0, "y": page_h - 18.0, "w": page_w - 16.0, "h": 12.0}
         tx = (float(tbox["x"]) + float(tbox["w"]) / 2.0) / page_w
-        ty = (float(tbox["y"]) + float(tbox["h"]) / 2.0) / page_h
+        title_bottom_mm = float(tbox["y"])
+        title_h_mm = float(tbox["h"])
+        frame_top_mm = float(map_frame["y"]) + float(map_frame["h"])
+        ty_mm = title_bottom_mm + title_h_mm / 2.0
+        sub_y_mm: float | None = None
+        if subtitle_text:
+            gap_below_title = title_bottom_mm - frame_top_mm
+            if gap_below_title < 4.5:
+                shift = min(2.8, max(0.0, (page_h - (title_bottom_mm + title_h_mm)) * 0.55))
+                ty_mm += shift
+                sub_y_mm = max(frame_top_mm + 1.4, (title_bottom_mm + shift + frame_top_mm) / 2.0)
+            else:
+                sub_y_mm = (frame_top_mm + title_bottom_mm) / 2.0
         fig.text(
-            tx, ty, title_text,
+            tx, ty_mm / page_h, title_text,
             ha="center", va="center",
             fontsize=float(title_cfg.get("height_pt") or 16.0),
             fontweight="bold" if title_cfg.get("bold", True) else "normal",
             color="#111111",
             zorder=15,
         )
+        if subtitle_text and sub_y_mm is not None:
+            fig.text(
+                tx, sub_y_mm / page_h, subtitle_text,
+                ha="center", va="center",
+                fontsize=10.0,
+                color="#333333",
+                zorder=15,
+            )
 
     # 8) 指北针（按收敛角 γ 自动偏转）
     na_cfg = spec_out.setdefault("north_arrow", {"needed": True})
@@ -1555,12 +1582,50 @@ def render_map(
         ax_in.text(0.5, 0.5, str(inset_cfg.get("label") or inset_cfg.get("region") or "附图"),
                    ha="center", va="center", fontsize=7.0, color="#333333")
 
-    # 12) 可选审图号注记（对外发布中国地图）
+    # 12) 底部说明栏（来源/投影/比例尺/分级注记，左下）+ 可选审图号注记（右下，互不重叠）
+    footer_parts: list[str] = []
+    user_note = str(spec_out.get("note") or (spec_out.get("intent") or {}).get("note") or "").strip()
+    if user_note:
+        footer_parts.append(user_note)
+    if "crs:" not in user_note.lower():
+        crs_wkid = crs_meta.get("wkid") or crs_meta.get("epsg") or spec_out.get("crs_epsg")
+        if crs_wkid:
+            footer_parts.append(f"CRS: EPSG:{crs_wkid}")
+        elif crs_meta.get("name"):
+            footer_parts.append(f"CRS: {crs_meta['name']}")
+        elif crs_obj is not None:
+            footer_parts.append(f"CRS: {crs_obj.name}")
+    if sb_cfg.get("visible", False):
+        footer_parts.append("比例尺模式: 米制")
+    elif is_geo:
+        footer_parts.append("比例尺模式: 经纬网度标注")
+    cls_method_lbl = str(renderer_spec.get("classification_method") or "").strip()
+    if cls_method_lbl and data_nature != "CATEGORICAL":
+        if spec_out.get("series_id"):
+            footer_parts.append(f"分级: 共享分级({cls_method_lbl})")
+        else:
+            footer_parts.append(f"分级: {cls_method_lbl}")
+    footer_text = " | ".join(p for p in footer_parts if p)
     approval = str(spec_out.get("approval_number") or "").strip()
+    footer_y = max(0.005, (float(map_frame["y"]) - 3.2) / page_h)
+    if footer_text:
+        if approval and len(footer_text) > 72:
+            footer_text = footer_text[:69] + "..."
+        fig.text(
+            float(map_frame["x"]) / page_w,
+            footer_y,
+            footer_text,
+            ha="left",
+            va="bottom",
+            fontsize=7.5,
+            color="#444444",
+            zorder=15,
+        )
+        spec_out["footer_note"] = footer_text
     if approval:
         fig.text(
             (float(map_frame["x"]) + float(map_frame["w"]) - 2.0) / page_w,
-            max(0.008, (float(map_frame["y"]) - 3.5) / page_h),
+            footer_y,
             f"审图号：{approval}",
             ha="right",
             va="bottom",
@@ -1696,11 +1761,15 @@ def render_series_py(
 
     # 2) 用同一 shared_bounds 逐期设计并渲染
     results: list[dict[str, Any]] = []
-    for item in periods:
+    total_periods = len(periods)
+    cls_method_name = str(shared.get("method") or classification or "auto")
+    for idx, item in enumerate(periods, start=1):
         intent = copy.deepcopy(dict(item.get("intent") or {}))
         p_field = str(intent.get("field") or field or "")
         intent["series_id"] = series_id
         intent["class_bounds"] = list(shared_bounds)
+        if not str(intent.get("subtitle") or "").strip():
+            intent["subtitle"] = f"第 {idx}/{total_periods} 期 · 共享分级（{cls_method_name}）"
         if shared.get("zero_centered"):
             intent["diverging_center"] = 0.0
             intent.setdefault("data_nature", "DIVERGING")
@@ -1717,6 +1786,7 @@ def render_series_py(
             item["output_path"],
             use_cartopy=use_cartopy,
             use_adjust_text=use_adjust_text,
+            write_spec_sidecar=True,
         )
         results.append(res)
 

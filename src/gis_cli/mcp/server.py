@@ -324,7 +324,11 @@ class GISAgentMCPServer:
         if self._templates is None:
             from ..templates.store import TemplateLibrary
 
-            library = TemplateLibrary(recipes=self._get_recipes(), code_runner=self._get_code_runner())
+            library = TemplateLibrary(
+                user_dir=self.workspace / "templates",
+                recipes=self._get_recipes(),
+                code_runner=self._get_code_runner(),
+            )
             library.load()
             self._templates = library
         return self._templates
@@ -353,6 +357,7 @@ class GISAgentMCPServer:
             recorder=self._get_recorder(),
             output_dir=self.workspace / "output",
             exec_timeout=120.0,
+            write_once_guard=True,
         )
 
     def _record(self, event: str, payload: dict[str, Any], *, duration_ms: int = 0) -> None:

@@ -777,6 +777,10 @@ class EngineContext:
     #: Harness 级执行血缘采集器（DAIR-564 §3.2）。
     provenance: Any = None
     provenance_autofill_missing: bool = False
+    #: W6-1：默认关闭过程期 write-once 阻断，允许自由迭代覆写 output/ 产物（显式置 True 恢复严控）。
+    write_once_guard: bool = False
+    #: W6-1：默认关闭过程期 provenance append-only 自动回滚（溯源一致性由 verify_outputs / finish 只读校验）。
+    provenance_append_only_guard: bool = False
     #: `.gis_agent/` 取证目录只读冻结标记（DAIR-583 P0-3：verify 失败后置 True）。
     gis_agent_frozen: bool = False
     #: P3-3 执行权限档位、工作区路径监狱开关、权限闸门与生命周期 Hooks。
@@ -1192,11 +1196,11 @@ def build_default_registry() -> EngineToolRegistry:
                     hint="工作区路径监狱禁止向工作区与系统临时目录之外写/删/改权（严禁修改宿主仓库 src/、tests/、benchmark/、.git/）。请将产出写入 workspace/output/。",
                 )
 
-        # DAIR-562 F4：output/ write-once 保护。同一正式交付路径二次写入/删除必须显式
-        # overwrite=true（并由系统先释放 ArcPy 锁句柄），防止运行中 wipe+CopyFeatures 锁死内核。
+        # DAIR-562 F4 / W6-1：仅在显式开启 write_once_guard 时拦截未声明 overwrite=true 的覆盖/删除；
+        # 默认允许模型自由迭代覆写 output/ 下的正式产物。
         overwrite = bool(args.get("overwrite", False))
         existing_write_targets = output_write_targets(code, ctx.workspace)
-        if existing_write_targets and not overwrite:
+        if bool(getattr(ctx, "write_once_guard", False)) and existing_write_targets and not overwrite:
             rel_list = []
             for p in existing_write_targets[:5]:
                 try:
@@ -1215,9 +1219,9 @@ def build_default_registry() -> EngineToolRegistry:
                     "message": "同一 output/ 路径二次写入或删除需显式 overwrite=true（且先释放句柄）",
                 },
                 hint=(
-                    "output/ 正式产物默认 write-once（防止运行中删写触发 ArcPy 数据集锁死）；"
+                    "output/ 正式产物在 write_once_guard 模式下需显式声明 overwrite=true；"
                     "清理临时文件将在 run 收尾自动执行，请勿在运行中用 os.remove 删 output/ 文件。"
-                    "若确需覆盖已有产物，请传参数 overwrite=true（系统会先释放 ArcPy 句柄再执行），或写入新路径。"
+                    "若确需覆盖已有产物，请传参数 overwrite=true（系统会先释放句柄再执行），或写入新路径。"
                 ),
             )
 
@@ -1242,21 +1246,27 @@ def build_default_registry() -> EngineToolRegistry:
                 if backed_up:
                     logger.info("backed up before overwriting: %s", backed_up)
 
-        # DAIR-562 F4 + DAIR-641：显式 overwrite=true 时先释句柄；仅当实际走 ArcPy 通道时才注入
-        # ClearWorkspaceCache，避免纯 OpenGeo 代码因前缀含 `import arcpy` 被误路由进 ArcPy 内核。
+        # DAIR-562 F4 + DAIR-641 + W6-1：覆盖已有 output/ 产物时自动释放句柄（无论是否传 overwrite）；
+        # 仅当实际走 ArcPy 通道时才注入 ClearWorkspaceCache，绝不把纯 OpenGeo 代码误路由进 ArcPy 内核。
         run_code = code
-        if overwrite and existing_write_targets:
+        if existing_write_targets:
             runner = ctx.code_runner
-            uses_fast_geo = bool(getattr(runner, "prefer_fast_geo", False)) or (
-                hasattr(runner, "fast") and not hasattr(runner, "arcpy")
-            )
-            if uses_fast_geo:
-                from ..runtime.router import RouterMode, classify_engine
-
-                target, _reason = classify_engine(code, mode=RouterMode.NORMAL, prefer_fast_geo=True)
-                needs_arcpy_release = target == "arcpy"
+            runner_backends = set(getattr(runner, "backends", ()) or ())
+            if runner_backends == {"fast_geo"}:
+                needs_arcpy_release = False
             else:
-                needs_arcpy_release = True
+                uses_fast_geo = bool(getattr(runner, "prefer_fast_geo", False)) or (
+                    hasattr(runner, "fast") and not hasattr(runner, "arcpy")
+                )
+                if uses_fast_geo:
+                    from ..runtime.router import RouterMode, classify_engine
+
+                    target, _reason = classify_engine(
+                        code, mode=RouterMode.NORMAL, prefer_fast_geo=True
+                    )
+                    needs_arcpy_release = target == "arcpy"
+                else:
+                    needs_arcpy_release = True
             if needs_arcpy_release:
                 handle_release = (
                     "import gc as _gc_rel\n"
@@ -1271,8 +1281,14 @@ def build_default_registry() -> EngineToolRegistry:
                 handle_release = "import gc as _gc_rel\n_gc_rel.collect()\n"
             run_code = handle_release + code
 
-        # DAIR-562 F2：写前快照 output/ 下包含 ops 等溯源字段的 JSON 文件
-        prov_snapshots = snapshot_provenance_files(Path(ctx.workspace) / "output")
+        # DAIR-562 F2 / W6-1：仅在显式开启 provenance_append_only_guard 时才做写前快照与写后回滚；
+        # 默认关闭过程期自动回滚，溯源一致性统一由 verify_outputs / finish 阶段只读校验。
+        use_prov_guard = bool(getattr(ctx, "provenance_append_only_guard", False))
+        prov_snapshots = (
+            snapshot_provenance_files(Path(ctx.workspace) / "output")
+            if use_prov_guard
+            else {}
+        )
         # DAIR-569 P0：写前快照 output/ 已有正式产物，用于识别「仅 print 未调 set_result 但新写盘」的产出
         out_before = snapshot_output_artifacts(ctx.workspace)
         # DAIR-583 P0-3：写前刷新 trace 并快照 `.gis_agent/` 取证文件；若已冻结则先重申只读
@@ -1357,10 +1373,10 @@ def build_default_registry() -> EngineToolRegistry:
                 hint="工作区路径监狱禁止向工作区与系统临时目录之外写/删/改权；请仅写入 workspace/output/。",
             )
 
-        # DAIR-562 F2：写后 diff 校验——ops/溯源列表只允许追加，违规自动回滚原文件
+        # DAIR-562 F2 / W6-1：仅在显式开启 provenance_append_only_guard 时执行写后 diff 回滚
         prov_violations = (
             enforce_provenance_append_only(prov_snapshots, restore_on_violation=True)
-            if prov_snapshots
+            if use_prov_guard and prov_snapshots
             else []
         )
         if prov_violations:
@@ -1669,9 +1685,10 @@ def build_default_registry() -> EngineToolRegistry:
             engine_pref = "auto"
         overwrite = bool(args.get("overwrite", False))
 
-        # 2) 输出路径边界与 F4 write-once 校验
+        # 2) 输出路径边界（硬守卫）与可选 write-once 校验（默认关闭，允许原语多次重跑覆盖）
         ws_root = Path(ctx.workspace).resolve()
         out_root = (ws_root / "output").resolve()
+        use_write_once = bool(getattr(ctx, "write_once_guard", False))
         existing_targets: list[str] = []
         for k, v in params.items():
             if not isinstance(v, str) or not v.strip():
@@ -1693,14 +1710,14 @@ def build_default_registry() -> EngineToolRegistry:
                     },
                     hint="所有原语产出路径（out_*/dst_*/aligned_*）必须写入 workspace/output/ 下。",
                 )
-            if not overwrite:
+            if use_write_once and not overwrite:
                 if k_low == "out_dir":
                     if p_abs.is_dir() and p_abs != out_root and any(p_abs.iterdir()):
                         existing_targets.append(p_abs.relative_to(ws_root).as_posix())
                 elif p_abs.exists():
                     existing_targets.append(p_abs.relative_to(ws_root).as_posix())
 
-        if existing_targets and not overwrite:
+        if use_write_once and existing_targets and not overwrite:
             return Observation(
                 ok=False,
                 summary=(
@@ -1830,8 +1847,25 @@ def build_default_registry() -> EngineToolRegistry:
         except Exception as exc:
             logger.debug("run_primitive provenance sync failed: %s", exc)
 
+        def _typeerror_sig_hint(err_obj: Mapping[str, Any], extra_text: str = "") -> str | None:
+            e_type = str(err_obj.get("type") or "")
+            e_msg = f"{err_obj.get('message') or ''} {extra_text}"
+            if e_type != "TypeError" and "TypeError" not in e_msg:
+                return None
+            try:
+                sig_help = format_primitive_help(spec.name)
+                sig_lines = [ln for ln in sig_help.splitlines() if ln.startswith(("原语:", "签名:"))]
+                compact_sig = " | ".join(sig_lines) if sig_lines else sig_help[:400]
+                return f"参数签名参考（可直接修正后重试，无需再调 help:）：{compact_sig}"
+            except Exception:
+                return None
+
         if not exec_res.ok:
             err = dict(exec_res.error) if isinstance(exec_res.error, dict) else {"type": "PrimitiveExecError", "message": "execution failed"}
+            hint_msg = (
+                _typeerror_sig_hint(err, str(exec_res.stderr or ""))
+                or f"请传 name='help:{spec.name}' 核对参数签名，或改用 execute_code 排查。"
+            )
             return Observation(
                 ok=False,
                 summary=f"原语 {spec.name} 执行异常: [{err.get('type')}] {err.get('message')}",
@@ -1841,7 +1875,7 @@ def build_default_registry() -> EngineToolRegistry:
                     "provenance_events_synced": synced_events,
                 },
                 error=err,
-                hint=f"请传 name='help:{spec.name}' 核对参数签名，或改用 execute_code 排查。",
+                hint=hint_msg,
             )
 
         prim_dict = exec_res.result if isinstance(exec_res.result, dict) else {}
@@ -1894,6 +1928,11 @@ def build_default_registry() -> EngineToolRegistry:
             "type": "PrimitiveFailed",
             "message": f"原语 {spec.name} 返回 ok=False",
         }
+        prim_hint = (
+            str(prim_err.get("hint") or "")
+            or _typeerror_sig_hint(prim_err)
+            or "请根据 diagnostics 与 invariants_checked 修正输入参数或数据后重试。"
+        )
         return Observation(
             ok=False,
             summary=f"原语 {spec.name} 失败/不变量未通过: [{prim_err.get('type')}] {prim_err.get('message')}{cc_note}",
@@ -1908,7 +1947,7 @@ def build_default_registry() -> EngineToolRegistry:
                 "provenance_events_synced": synced_events,
             },
             error=prim_err,
-            hint=str(prim_err.get("hint") or "请根据 diagnostics 与 invariants_checked 修正输入参数或数据后重试。"),
+            hint=prim_hint,
         )
 
     registry.register(
@@ -2144,11 +2183,13 @@ def build_default_registry() -> EngineToolRegistry:
         overlay 的用法，只好反复用 execute_code 读我们自己的源码（80+ 轮），
         而 `overlay` 本来就支持——只是没有工具面把它暴露出来。
         """
+        raw_series = args.get("series")
+        is_series_mode = isinstance(raw_series, list) and len(raw_series) >= 2
         output_path = str(args.get("output_path", "") or "").strip()
-        if not output_path:
+        if not output_path and not is_series_mode:
             return Observation(ok=False, summary="缺少 output_path", error={"type": "BadArgs"})
         layers = [str(item) for item in (args.get("layers") or []) if str(item).strip()]
-        if not layers:
+        if not layers and not is_series_mode:
             return Observation(ok=False, summary="缺少 layers（至少一个图层路径）", error={"type": "BadArgs"})
         # 相对路径先按 workspace 解析成**绝对路径**：内核的 cwd 不一定是 workspace，
         # 而 addDataFromPath 碰到相对路径会把本地数据当成 Web 服务去解析，报
@@ -2158,7 +2199,7 @@ def build_default_registry() -> EngineToolRegistry:
 
         intent: dict[str, Any] = {}
         for key in (
-            "title", "theme", "region", "scale", "purpose", "medium", "orientation",
+            "title", "subtitle", "theme", "region", "scale", "purpose", "medium", "orientation",
             "legend_labels", "style_profile", "field", "name",
             # 渲染与分级：以前这些只存在于“直接写代码”的路径里，调 create_map 的人
             # 只能去读 cartography 源码猜（实测 214 次读源码里最多的就是这几类）。
@@ -2177,6 +2218,132 @@ def build_default_registry() -> EngineToolRegistry:
             intent["overrides"] = args["overrides"]
         if args.get("fields"):
             intent["fields"] = args["fields"]
+
+        if is_series_mode:
+            runner = ctx.code_runner
+            if runner is None:
+                return Observation(
+                    ok=False,
+                    summary="未配置代码执行通道（code_runner 为空）",
+                    error={"type": "NoCodeRunner", "message": "code_runner is None"},
+                )
+            fast_channel = getattr(runner, "fast", None)
+            if fast_channel is None and hasattr(runner, "run"):
+                fast_channel = runner
+            if fast_channel is None:
+                return Observation(
+                    ok=False,
+                    summary="多期共享分级出图需要可用 Python 执行通道（fast_channel 为空）",
+                    error={"type": "NoCodeRunner", "message": "fast_channel is None"},
+                )
+            periods_payload: list[dict[str, Any]] = []
+            for p_idx, raw_item in enumerate(raw_series, start=1):
+                if not isinstance(raw_item, dict):
+                    return Observation(
+                        ok=False,
+                        summary=f"series[{p_idx - 1}] 必须是对象",
+                        error={"type": "BadArgs"},
+                    )
+                raw_p_layers = raw_item.get("layers")
+                if not raw_p_layers and raw_item.get("layer"):
+                    raw_p_layers = [raw_item["layer"]]
+                if not raw_p_layers:
+                    raw_p_layers = layers
+                p_layers: list[Any] = []
+                for lyr_item in (raw_p_layers or []):
+                    if isinstance(lyr_item, str) and lyr_item.strip():
+                        p_layers.append(str(_resolve_path(ctx, lyr_item)[0] or (Path(ctx.workspace) / lyr_item)))
+                    elif isinstance(lyr_item, dict):
+                        p_layers.append(lyr_item)
+                if not p_layers:
+                    return Observation(
+                        ok=False,
+                        summary=f"series[{p_idx - 1}] 缺少 layers",
+                        error={"type": "BadArgs"},
+                    )
+                raw_p_out = str(raw_item.get("output_path") or raw_item.get("output") or "").strip()
+                if not raw_p_out:
+                    if output_path:
+                        base_p = Path(output_path)
+                        raw_p_out = str(base_p.with_name(f"{base_p.stem}_{p_idx}{base_p.suffix or '.png'}"))
+                    else:
+                        return Observation(
+                            ok=False,
+                            summary=f"series[{p_idx - 1}] 缺少 output_path",
+                            error={"type": "BadArgs"},
+                        )
+                p_out_file = Path(raw_p_out).expanduser()
+                if not p_out_file.is_absolute():
+                    p_out_file = Path(ctx.workspace).expanduser() / p_out_file
+                p_intent = dict(intent)
+                if isinstance(raw_item.get("intent"), dict):
+                    p_intent.update(raw_item["intent"])
+                for p_key in (
+                    "title", "subtitle", "theme", "region", "scale", "field", "mode",
+                    "classification", "color_ramp", "category_names", "category_colors",
+                    "legend_title", "note", "data_nature", "dpi", "style_profile",
+                    "label_field", "approval_number", "watermark", "audience",
+                ):
+                    if raw_item.get(p_key) is not None and raw_item.get(p_key) != "":
+                        p_intent[p_key] = raw_item[p_key]
+                periods_payload.append({
+                    "layers": p_layers,
+                    "output_path": str(p_out_file),
+                    "intent": p_intent,
+                    "hints": dict(raw_item.get("hints") or {}),
+                })
+            series_id = str(
+                args.get("series_id") or intent.get("series_id") or intent.get("theme") or "map_series"
+            ).strip() or "map_series"
+            field_name = str(args.get("field") or intent.get("field") or "").strip()
+            classification = str(args.get("classification") or intent.get("classification") or "auto").strip() or "auto"
+            zero_centered = (
+                str(intent.get("data_nature") or "").strip().upper() == "DIVERGING"
+                or intent.get("diverging_center") is not None
+            )
+            try:
+                k_classes = int(args.get("class_count") or 5)
+            except (TypeError, ValueError):
+                k_classes = 5
+            py_series_code = (
+                "from gis_cli.cartography import render_series_py\n"
+                f"_r = render_series_py({periods_payload!r}, series_id={series_id!r}, "
+                f"field={field_name!r}, classification={classification!r}, "
+                f"k={k_classes!r}, zero_centered={zero_centered!r})\n"
+                "set_result(_r)\n"
+            )
+            timeout = float(args.get("timeout_seconds") or 900)
+            s_res = fast_channel.run(py_series_code, timeout=timeout, workspace=str(ctx.workspace))
+            if not s_res.ok:
+                detail = ""
+                if isinstance(s_res.error, dict):
+                    detail = str(s_res.error.get("message") or s_res.error.get("type") or "")
+                return Observation(
+                    ok=False,
+                    summary=f"多期共享分级出图失败: {detail[:300]}",
+                    error=s_res.error,
+                    data={"stdout": s_res.stdout[-2000:], "stderr": s_res.stderr[-1500:]},
+                )
+            s_payload = dict(s_res.result) if isinstance(s_res.result, dict) else {}
+            maps_list = [m for m in (s_payload.get("maps") or []) if isinstance(m, dict)]
+            out_paths = [str(m.get("output") or "") for m in maps_list if m.get("output")]
+            spec_paths = [str(m.get("spec_path") or "") for m in maps_list if m.get("spec_path")]
+            artifacts = extract_outputs([*out_paths, *spec_paths], ctx.workspace)
+            if ctx.state is not None:
+                for p_art in artifacts:
+                    ctx.state.add_artifact(p_art)
+            shared_bounds = list(s_payload.get("shared_bounds") or [])
+            s_payload["outputs"] = out_paths
+            s_payload["spec_paths"] = spec_paths
+            return Observation(
+                ok=True,
+                summary=(
+                    f"多期共享分级出图完成（{len(out_paths)} 期，series_id={series_id}，"
+                    f"shared_bounds={shared_bounds}）：" + "；".join(out_paths)
+                ),
+                data=s_payload,
+                artifacts=artifacts,
+            )
 
         backend = str(args.get("backend") or "auto").strip().lower()
         if backend not in ("auto", "arcpy", "python"):
@@ -2474,10 +2641,7 @@ def build_default_registry() -> EngineToolRegistry:
     registry.register(
         EngineTool(
             name="create_map",
-            description=(
-                "出地图：传 layers/output_path/title/field（可选 mode/explicit_bounds/color_ramp/backend），"
-                "自动版面与体检并产出图件；完整参数与规范见 run_skill create-map。"
-            ),
+            description="出地图：传 layers/output_path/title/field（可选 backend/series 多期共享分级），详规见 run_skill create-map。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -2510,6 +2674,7 @@ def build_default_registry() -> EngineToolRegistry:
                     "backend": {"type": "string", "enum": ["auto", "arcpy", "python"]},
                     "table_summary": {"type": "object"},
                     "peer_specs": {"type": "array", "items": {"type": "object"}},
+                    "series": {"type": "array", "items": {"type": "object"}},
                 },
                 "required": ["layers", "output_path"],
             },
@@ -2651,14 +2816,49 @@ def build_default_registry() -> EngineToolRegistry:
                 ok=False, summary=f"不是图片文件: {path.name}", error={"type": "NotImage"}
             )
         size_kb = path.stat().st_size / 1024
+        audit_data: dict[str, Any] | None = None
+        audit_note = ""
+        try:
+            from ..cartography.defect_audit import audit_map_defects
+
+            audit_data = audit_map_defects(path)
+            dpi_val = audit_data.get("dpi")
+            dpi_str = f"{dpi_val[0]:g}x{dpi_val[1]:g}" if dpi_val else "缺失"
+            de_val = audit_data.get("palette_min_delta_e00")
+            de_str = f"{de_val:.1f}" if de_val is not None else "N/A"
+            defects = audit_data.get("defects") or []
+            blocking = [d for d in defects if d.get("severity") == "blocking"]
+            if defects:
+                codes = ", ".join(
+                    f"{d['code']}({'阻断' if d.get('severity') == 'blocking' else '提示'})"
+                    for d in defects[:5]
+                )
+                audit_note = (
+                    f"\n[客观图面体检] {audit_data['width_px']}×{audit_data['height_px']}px | DPI={dpi_str} | "
+                    f"墨量={audit_data['ink_ratio']:.1%} | CVD最小ΔE00={de_str} | "
+                    f"缺陷 {len(defects)} 项（阻断 {len(blocking)}）：{codes}；"
+                    "详查可调 from gis_cli.cartography import audit_map_defects。"
+                )
+            else:
+                audit_note = (
+                    f"\n[客观图面体检] {audit_data['width_px']}×{audit_data['height_px']}px | DPI={dpi_str} | "
+                    f"墨量={audit_data['ink_ratio']:.1%} | CVD最小ΔE00={de_str} | 0 项缺陷"
+                    "（详查可调 from gis_cli.cartography import audit_map_defects）。"
+                )
+        except Exception as exc:
+            logger.debug("view_image map audit skipped: %s", exc)
+        data_out: dict[str, Any] = {"path": str(path)}
+        if audit_data is not None:
+            data_out["map_audit"] = audit_data
         return Observation(
             ok=True,
             summary=(
                 f"已加载图片供你查看（{path.name}，{size_kb:.0f} KB）。"
                 "请核对图面：图名/图例/比例尺/指北针是否齐全且可读，中文有无方框乱码，"
                 "图幅有无被裁切或大面积空白；有问题则修正后重新导出。"
+                + audit_note
             ),
-            data={"path": str(path)},
+            data=data_out,
             images=[str(path)],
         )
 

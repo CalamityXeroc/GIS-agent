@@ -18,12 +18,12 @@ import shutil
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from ..trace.recorder import RunRecorder, new_run_id
 from .cheap_facts import run_workspace_conservation_checks, verify_decisions_fast, workspace_fact
 from .llm_client import LLMError, LLMTimeoutError
-from .progress import ProgressLedger, is_noise_artifact
+from .progress import STALL_ROUNDS, ProgressLedger, is_noise_artifact
 from .repair import CodeRepairer
 from .state import Observation, Requirement, TaskState
 from .task_graph import TaskGraph
@@ -42,7 +42,7 @@ class LoopConfig:
     """Runtime knobs for the agent loop."""
 
     max_turns: int = 60
-    max_repairs: int = 1
+    max_repairs: int = 0
     #: 单次失败允许的总修复时长（墙钟秒）。修不好就该回主循环换思路。
     max_repair_seconds: float = 120.0
     #: 成功后要不要把这次运行沉淀成配方：
@@ -54,10 +54,10 @@ class LoopConfig:
     max_exec_timeout: float = 120.0
     #: 连续无新证据达到该轮数即触发熔断终止（DAIR-562 F3：stalled_rounds >= 3）；<=0 表示关闭。
     stall_abort_rounds: int = 3
-    #: 无 wedge 时，每个「有真实进展」的周期内最多把多少次「新代码 + 成功执行 + 无产物」
-    #: 的只读侦查计为证据（DAIR-569 P0/复验：预算耗尽后仍按连续 stalled_rounds 严格熔断）。
-    #: 设为 0 表示只读侦查一律不算证据；任何新产物/断言检查/清单变化/finish 都会重置预算。
-    stall_novel_exec_grace: int = 8
+    #: 无 wedge 时，每个「有真实进展」的周期内最多把多少次「新代码/新只读探索 + 成功执行 + 无产物」
+    #: 的探索计为证据（W6-2：默认 20，预算耗尽后仍按连续 stalled_rounds 严格熔断）。
+    #: 设为 0 表示只读侦查一律不算证据；任何新产物/覆写更新/断言检查/清单变化/finish 都会重置预算。
+    stall_novel_exec_grace: int = 20
     #: system prompt 里最多列多少个技能（每个约 120 字符）。P1-0 默认 8，full 模式恢复 40。
     skills_max: int = 8
     #: 是否扫描宿主机全局技能目录（~/.agents/skills 等）；默认 False 避免无关技能噪音。
@@ -334,6 +334,32 @@ def _tool_call_fingerprint(action: Action) -> str:
     return f"{tool}:args:{digest}"
 
 
+def _snapshot_output_signatures(
+    workspace: str | Path,
+) -> dict[str, tuple[str, int, int]]:
+    """返回 ``output/`` 下正式文件的 ``{norm_key: (resolved_path, mtime_ns, size)}`` 快照。"""
+    return snapshot_output_artifacts(workspace)
+
+
+def _diff_updated_output_artifacts(
+    before: Mapping[str, tuple[str, int, int]],
+    after: Mapping[str, tuple[str, int, int]],
+    ignore_patterns: Sequence[str] = (),
+) -> list[str]:
+    """返回已存在且 ``(mtime_ns, size)`` 发生真实变化的非噪音正式交付物路径。"""
+    updated: list[str] = []
+    for key, (path, mtime_ns, size) in after.items():
+        if key not in before:
+            continue
+        _prev_path, prev_mtime_ns, prev_size = before[key]
+        if (mtime_ns, size) == (prev_mtime_ns, prev_size):
+            continue
+        if is_noise_artifact(path, ignore_patterns):
+            continue
+        updated.append(path)
+    return updated
+
+
 class AgentLoop:
     """Bounded agent loop with tool calling and code repair."""
 
@@ -410,7 +436,7 @@ class AgentLoop:
                 max_attempts=self.config.max_repairs,
                 max_repair_seconds=self.config.max_repair_seconds,
             )
-            if code_runner is not None
+            if (code_runner is not None and int(self.config.max_repairs or 0) > 0)
             else None
         )
         self.state: TaskState | None = None
@@ -450,7 +476,7 @@ class AgentLoop:
             extra_ignore_patterns=self.config.progress_ignore_patterns,
             use_default_patterns=self.config.progress_ignore_defaults,
             exploration_budget=int(
-                8
+                20
                 if getattr(self.config, "stall_novel_exec_grace", None) is None
                 else self.config.stall_novel_exec_grace
             ),
@@ -474,10 +500,18 @@ class AgentLoop:
         self._has_executed_code: bool = False
         #: 已成功执行过的 execute_code 代码指纹集合（区分「新代码探索分析」与「重复空转」）。
         self._seen_exec_fingerprints: set[str] = set()
+        #: 所有已调用过的工具/代码指纹集合（用于识别连续重复同调用死循环）。
+        self._seen_any_call_fingerprints: set[str] = set()
+        #: 连续仅重复先前相同调用的轮数（防死循环绕过熔断）。
+        self._consecutive_repeat_turns: int = 0
+        #: 本次 run 是否实际产出或更新过正式交付物。
+        self._has_run_deliverables: bool = False
+        #: output/ 已有正式产物时的收口宽限是否已触发（发生真实新产物进展时重置）。
+        self._final_delivery_nudge_used: bool = False
         #: 本周期是否已发过「探索预算耗尽、连续 1/N 轮无产物」提前收敛提示。
         self._budget_exhausted_prompted: bool = False
-        #: output/ 磁盘正式产物快照（用于每轮识别「未调 set_result 但新写盘」的产出，DAIR-569 P0）。
-        self._disk_output_snapshot: dict[str, tuple[str, int, int]] = snapshot_output_artifacts(
+        #: output/ 磁盘正式产物快照（用于每轮识别「未调 set_result 但新写盘/更新」的产出）。
+        self._disk_output_snapshot: dict[str, tuple[str, int, int]] = _snapshot_output_signatures(
             self.workspace
         )
         #: 上一次看到的 output/decisions.json mtime（用于写完决策立即触发前置校验，DAIR-562 F7）。
@@ -521,7 +555,7 @@ class AgentLoop:
             extra_ignore_patterns=self.config.progress_ignore_patterns,
             use_default_patterns=self.config.progress_ignore_defaults,
             exploration_budget=int(
-                8
+                20
                 if getattr(self.config, "stall_novel_exec_grace", None) is None
                 else self.config.stall_novel_exec_grace
             ),
@@ -536,8 +570,12 @@ class AgentLoop:
         self._kernel_wedged_count = 0
         self._has_executed_code = False
         self._seen_exec_fingerprints = set()
+        self._seen_any_call_fingerprints = set()
+        self._consecutive_repeat_turns = 0
+        self._has_run_deliverables = False
+        self._final_delivery_nudge_used = False
         self._budget_exhausted_prompted = False
-        self._disk_output_snapshot = snapshot_output_artifacts(self.workspace)
+        self._disk_output_snapshot = _snapshot_output_signatures(self.workspace)
         self._decisions_mtime = self._current_decisions_mtime()
         self._deadline = None
         self.context.state = self.state
@@ -983,27 +1021,124 @@ class AgentLoop:
             "不要再重复出图/重算——继续打磨会直接撞轮次上限，反而交不出结论。"
         )
 
+    def _list_formal_output_paths(self, *, limit: int = 8) -> list[str]:
+        """列出工作区 ``output/`` 下过滤噪音后的正式产物相对路径。"""
+        existing_outputs: list[str] = []
+        for raw_path in discover_output_artifacts(self.workspace, limit=40):
+            if is_noise_artifact(raw_path, self._progress._ignore):
+                continue
+            try:
+                rel = (
+                    Path(raw_path)
+                    .resolve()
+                    .relative_to(self.workspace.resolve())
+                    .as_posix()
+                )
+            except (OSError, ValueError):
+                rel = str(raw_path).replace("\\", "/")
+            existing_outputs.append(rel)
+            if len(existing_outputs) >= limit:
+                break
+        return existing_outputs
+
     def _track_progress(
         self, observations: list[Observation], actions: list[Action]
     ) -> bool:
-        """每轮记一次新证据并写 trace；连续 2 轮空转提示，连续 ≥3 轮触发熔断（DAIR-562 F3 / DAIR-569 P0）。
+        """每轮记一次新证据并写 trace；连续 2 轮空转提示，连续 ≥3 轮触发熔断（DAIR-562 F3 / DAIR-569 P0 / W6-2）。
 
         返回 True 表示触发了熔断，主循环应立即退出。
         """
-        # DAIR-569 P0：每轮同步扫描 output/ 磁盘新增的正式产出，兜底补登记「仅 print 未调 set_result」
-        # 的新文件；仅计本次新创建且非过程件的路径（临时件与重复覆写不计进展）。
+        # 每轮同步扫描 output/ 磁盘正式产物的 (mtime_ns, size) 快照：
+        # 1) 新增非噪音文件 → 兜底登记「仅 print 未调 set_result」的产出；
+        # 2) 已存在非噪音文件且 (mtime_ns, size) 变化 → 仅当本轮对应执行工具 ok=True 且代码指纹为新指纹时，
+        #    记为 updated_deliverables，防止同代码重复覆写刷预算。
         prev_disk = getattr(self, "_disk_output_snapshot", None)
         if prev_disk is None:
             prev_disk = {}
-        current_disk = snapshot_output_artifacts(self.workspace)
+        current_disk = _snapshot_output_signatures(self.workspace)
         disk_created = diff_created_output_artifacts(prev_disk, current_disk)
+        disk_updated_raw = _diff_updated_output_artifacts(
+            prev_disk, current_disk, self._progress._ignore
+        )
         self._disk_output_snapshot = current_disk
         disk_deliverables = [
             path for path in disk_created if not is_noise_artifact(path, self._progress._ignore)
         ]
-        if disk_deliverables and self.state is not None:
+
+        novel_ok_exec = False
+        novel_write_exec = False
+        seen_fps = getattr(self, "_seen_exec_fingerprints", None)
+        if seen_fps is None:
+            seen_fps = set()
+            self._seen_exec_fingerprints = seen_fps
+        seen_any_fps = getattr(self, "_seen_any_call_fingerprints", None)
+        if seen_any_fps is None:
+            seen_any_fps = set()
+            self._seen_any_call_fingerprints = seen_any_fps
+
+        turn_call_fps: list[str] = []
+        for act, obs in zip(actions, observations):
+            if getattr(act, "kind", "") != "tool":
+                continue
+            tool_name = str(getattr(act, "tool", "") or "")
+            if tool_name == "execute_code":
+                code_fps_all = {fp for fp in _action_wedge_fingerprints(act) if ":code:" in fp}
+                call_fp = next(iter(sorted(code_fps_all)), "") or _tool_call_fingerprint(act)
+            else:
+                call_fp = _tool_call_fingerprint(act)
+            if call_fp:
+                turn_call_fps.append(call_fp)
+
+            if not getattr(obs, "ok", False):
+                continue
+            if tool_name in ("execute_code", "run_recipe", "run_primitive", "create_map"):
+                if self.state is not None and getattr(self.state, "kernel_wedged", False):
+                    self.state.kernel_wedged = False
+                    payload = {
+                        "turn": int(self.state.turn or 0),
+                        "wedged_count": int(self._kernel_wedged_count),
+                    }
+                    if self.recorder is not None:
+                        self.recorder.record("kernel_recovered", payload)
+                    self._emit("kernel_recovered", payload)
+                if tool_name == "execute_code":
+                    code_fps = {fp for fp in _action_wedge_fingerprints(act) if ":code:" in fp}
+                    if code_fps and not (code_fps <= seen_fps):
+                        novel_ok_exec = True
+                        novel_write_exec = True
+                        seen_fps.update(code_fps)
+                    continue
+                if tool_name == "run_recipe":
+                    tool_fp = _tool_call_fingerprint(act)
+                    if tool_fp and tool_fp not in seen_fps:
+                        novel_write_exec = True
+                        seen_fps.add(tool_fp)
+                    continue
+            if tool_name in (
+                "run_primitive",
+                "create_map",
+                "view_image",
+                "read_file",
+                "catalog_query",
+                "verify_outputs",
+            ):
+                tool_fp = _tool_call_fingerprint(act)
+                if tool_fp and tool_fp not in seen_fps:
+                    novel_ok_exec = True
+                    if tool_name in ("run_primitive", "create_map"):
+                        novel_write_exec = True
+                    seen_fps.add(tool_fp)
+
+        turn_all_repeated = bool(turn_call_fps) and all(fp in seen_any_fps for fp in turn_call_fps)
+        seen_any_fps.update(turn_call_fps)
+
+        updated_deliverables = list(disk_updated_raw) if novel_write_exec else []
+        if (disk_deliverables or updated_deliverables) and self.state is not None:
             for path in disk_deliverables:
                 self.state.add_artifact(path)
+            for path in updated_deliverables:
+                self.state.add_artifact(path)
+        if disk_deliverables and self.state is not None:
             for act, obs in zip(actions, observations):
                 if (
                     getattr(act, "kind", "") == "tool"
@@ -1029,54 +1164,21 @@ class AgentLoop:
                             existing_obs.add(norm_p)
                     break
 
-        # DAIR-569 复验 P0：先算「本轮有没有首次出现的代码 + 执行成功」，再记账。
-        # 只读侦查（CRS 反推、范围核对）没有产物，光看 Observation 认不出来；
-        # 把预算内的新代码执行计为证据，熔断才回到「连续 stalled_rounds 轮无进展」
-        # 的本义，而不是「侦查链后的第一次重复代码」就杀。
-        # DAIR-576 F2：wedge 只是「这一次执行挂了」，不是「余下所有执行都不算证据」。
-        # 原先整段被 `if not kernel_wedged` 跳过，而 kernel_wedged 在 run 内没有清除点，
-        # 于是换通道后的成功执行也不计证据、stalled_rounds 照常累加，3 轮即熔断
-        # （B2 实测 0/10 blocked）。现在成功执行照常计入证据，并把 wedge 标记清零
-        # （执行通道已被证明可用）；两道防重复挂死的闸不受影响：_wedged_actions 仍拉黑
-        # 同一动作、_kernel_wedged_count >= 2 仍立即熔断、单步预算仍收紧到 45s。
-        novel_ok_exec = False
-        seen_fps = getattr(self, "_seen_exec_fingerprints", None)
-        if seen_fps is None:
-            seen_fps = set()
-            self._seen_exec_fingerprints = seen_fps
-        for act, obs in zip(actions, observations):
-            if getattr(act, "kind", "") != "tool" or not getattr(obs, "ok", False):
-                continue
-            tool_name = str(getattr(act, "tool", "") or "")
-            if tool_name in ("execute_code", "run_recipe", "run_primitive", "create_map"):
-                if self.state is not None and getattr(self.state, "kernel_wedged", False):
-                    self.state.kernel_wedged = False
-                    payload = {
-                        "turn": int(self.state.turn or 0),
-                        "wedged_count": int(self._kernel_wedged_count),
-                    }
-                    if self.recorder is not None:
-                        self.recorder.record("kernel_recovered", payload)
-                    self._emit("kernel_recovered", payload)
-                if tool_name == "execute_code":
-                    code_fps = {fp for fp in _action_wedge_fingerprints(act) if ":code:" in fp}
-                    if code_fps and not (code_fps <= seen_fps):
-                        novel_ok_exec = True
-                        seen_fps.update(code_fps)
-                    continue
-            if tool_name in ("run_primitive", "create_map", "view_image"):
-                tool_fp = _tool_call_fingerprint(act)
-                if tool_fp and tool_fp not in seen_fps:
-                    novel_ok_exec = True
-                    seen_fps.add(tool_fp)
         finish_called = any(a.kind == "tool" and a.tool == "finish" for a in actions)
-        self._progress.observe(
+        record = self._progress.observe(
             int(self.state.turn or 0),
             observations,
             self.state,
             finish_called=finish_called,
             novel_executions=1 if novel_ok_exec else 0,
+            updated_artifacts=len(updated_deliverables),
         )
+        if record.new_artifacts > 0 or record.updated_artifacts > 0:
+            self._has_run_deliverables = True
+            self._final_delivery_nudge_used = False
+        elif record.ok_executions > 0:
+            self._has_run_deliverables = True
+
         # 被用户停止 / ask_user 暂停 / finish 已收尾的这一轮不算「完整的一轮」：
         # 不再发账本事件（收尾顺序是 stop_requested → run_end，后面不该再插事件）。
         if self.state.status != "running":
@@ -1084,17 +1186,18 @@ class AgentLoop:
         summary = self._progress.summary()
         if self._progress.stalled_rounds == 0:
             self._budget_exhausted_prompted = False
+            self._consecutive_repeat_turns = 0
+        elif turn_all_repeated:
+            self._consecutive_repeat_turns = int(getattr(self, "_consecutive_repeat_turns", 0)) + 1
+        else:
+            self._consecutive_repeat_turns = 0
         if self.recorder is not None:
             self.recorder.record("progress_ledger", summary)
         self._emit("progress_ledger", summary)
 
-        # DAIR-562 F3 / DAIR-569 P0：连续 stalled_rounds >= stall_abort_rounds（默认 3）触发熔断。
-        # 保留两条既有边界：
-        # 1) 本轮已经到达 max_turns → 仍由外层按 max_turns 收口（不覆写既有语义）；
-        # 2) 纯初期只读侦查刚触发探索预算提醒的那一轮（未发生 wedge、未执行代码）→ 放一轮让模型响应提醒。
-        # 只读侦查的证据认定已前移到记账（见上）：预算内（stall_novel_exec_grace，默认 8 次，
-        # 每次真实进展后重置）的新代码成功执行会清零 stalled_rounds；预算耗尽后，
-        # 失败、重复代码、只读空转或 wedge 后空转一律在连续 stalled_rounds >= abort_at 严格熔断。
+        # DAIR-562 F3 / DAIR-569 P0 / W6-2：连续 stalled_rounds >= stall_abort_rounds（默认 3）触发熔断。
+        # 保留既有边界，并在「非 wedge + 本次运行已产齐 output/ 正式产物 + 非连续重复同调用死循环 + 尚未触发过宽限」时
+        # 给予一次最多 2 轮的收口宽限，催促立刻 verify_outputs / finish，避免 9/9 已过却被 stalled 强杀。
         abort_at = int(getattr(self.config, "stall_abort_rounds", 3) or 0)
         limit = int(getattr(self.config, "max_turns", 0) or 0)
         in_initial_diag_grace = (
@@ -1110,6 +1213,44 @@ class AgentLoop:
             and not in_initial_diag_grace
         ):
             wedged = bool(getattr(self.state, "kernel_wedged", False))
+            has_run_deliverables = bool(getattr(self, "_has_run_deliverables", False)) or any(
+                not is_noise_artifact(p, self._progress._ignore)
+                for p in (getattr(self.state, "artifacts", None) or [])
+            )
+            formal_outputs = (
+                self._list_formal_output_paths(limit=8)
+                if (not wedged and has_run_deliverables)
+                else []
+            )
+            if (
+                not wedged
+                and formal_outputs
+                and not getattr(self, "_final_delivery_nudge_used", False)
+                and int(getattr(self, "_consecutive_repeat_turns", 0)) < abort_at
+            ):
+                self._final_delivery_nudge_used = True
+                self._progress.stalled_rounds = max(0, abort_at - 2)
+                self._progress.stalled = self._progress.stalled_rounds >= STALL_ROUNDS
+                if not self._progress.stalled:
+                    self._progress.reason = ""
+                    self._progress._prompted = False
+                listing = "、".join(formal_outputs)
+                self._append_user(
+                    f"[系统提示] 检测到 output/ 已有正式产物（{listing}），已进入最终收口宽限。"
+                    "请立刻调用 verify_outputs 核验或直接调用 finish 完成交付；"
+                    "若继续空转无新进展且未调用 finish，将在宽限轮次后触发熔断终止（status=stalled）。"
+                )
+                nudge_payload = {
+                    "turn": int(self.state.turn or 0),
+                    "formal_outputs": formal_outputs,
+                    "stalled_rounds_after": int(self._progress.stalled_rounds),
+                    "threshold": abort_at,
+                }
+                if self.recorder is not None:
+                    self.recorder.record("final_delivery_nudge", nudge_payload)
+                self._emit("final_delivery_nudge", nudge_payload)
+                return False
+
             self.state.status = "blocked" if wedged else "stalled"
             self.state.error = (
                 f"连续 {self._progress.stalled_rounds} 轮无新进展"
@@ -1148,22 +1289,7 @@ class AgentLoop:
         used = f"已用 {self.state.turn}/{limit} 轮" if limit > 0 else f"已用 {self.state.turn} 轮"
         warning_block = ""
         if abort_at > 0 and self._progress.stalled_rounds == abort_at - 1:
-            existing_outputs: list[str] = []
-            for raw_path in discover_output_artifacts(self.workspace, limit=40):
-                if is_noise_artifact(raw_path, self._progress._ignore):
-                    continue
-                try:
-                    rel = (
-                        Path(raw_path)
-                        .resolve()
-                        .relative_to(self.workspace.resolve())
-                        .as_posix()
-                    )
-                except (OSError, ValueError):
-                    rel = str(raw_path).replace("\\", "/")
-                existing_outputs.append(rel)
-                if len(existing_outputs) >= 8:
-                    break
+            existing_outputs = self._list_formal_output_paths(limit=8)
             listing = ""
             if existing_outputs:
                 listing = "\n当前 output/ 已有正式产物：" + "、".join(existing_outputs)
@@ -3258,8 +3384,7 @@ class AgentLoop:
             "- **数字要守恒**：交付前用独立途径核对总量（如分摊前后合计、分区合计 vs 全体合计），差异超 1% 必须查清或说明。\n"
             "- **方法可复现**：结论里写清公式、数据源、筛选条件与统计范围。\n"
             "- **按规范命名**：分类编码的类别名一律用任务给定的代码表，报告与图例都不能只给编码或自创名称。\n"
-            "- **输出防锁（write-once）**：`output/` 下正式交付产物默认 write-once，禁止运行中用 `os.remove` 删写同名 shapefile；"
-            "确需覆盖时在 `execute_code` 显式传 `overwrite=true`。下划线开头的临时目录（如 `output/_work/`）留待收尾自动清理。\n"
+            "- **输出与临时件**：正式产出写 `output/`，迭代修正可直接覆盖；过程临时件放 `output/_work/`，收尾自动清理。\n"
             "- **坑要记下**：踩到的工具/API/数据坑写进 finish 说明，系统会记入项目日志。\n\n"
             + self._task_contract_hint()
             + f"## 数据目录摘要\n{self._catalog_digest()}\n\n"
@@ -4706,11 +4831,12 @@ class AgentLoop:
             sheet,
         ]
 
-        # 数据触发增量提示（纯按文件后缀与模块 A 体检信号，零题名硬编码）
+        # 数据触发增量提示（纯按文件后缀与模块 A 体检信号，零题名硬编码；空工作区增量=0 字符）
         triggers: list[str] = []
         in_dir = self.workspace / "input"
+        exts: set[str] = set()
+        tif_names: list[str] = []
         if in_dir.is_dir():
-            exts: set[str] = set()
             try:
                 for root_s, dirs, files in os.walk(in_dir):
                     rel_depth = len(Path(root_s).relative_to(in_dir).parts)
@@ -4718,7 +4844,10 @@ class AgentLoop:
                         if d.lower().endswith(".gdb"):
                             exts.add(".gdb")
                     for fn in files:
-                        exts.add(Path(fn).suffix.lower())
+                        suf = Path(fn).suffix.lower()
+                        exts.add(suf)
+                        if suf in {".tif", ".tiff"}:
+                            tif_names.append(fn.lower())
                     if rel_depth >= 2:
                         dirs[:] = []
             except OSError:
@@ -4730,6 +4859,7 @@ class AgentLoop:
                 )
 
         report = self._get_forensics_report(run_if_missing=False)
+        raster_natures: list[str] = []
         if report is not None and isinstance(getattr(report, "datasets", None), dict):
             has_crs_issue = False
             has_cat_or_misaligned = False
@@ -4741,8 +4871,12 @@ class AgentLoop:
                 ):
                     has_crs_issue = True
                 ras_f = getattr(ds, "raster", None)
-                if ras_f is not None and getattr(ras_f, "data_nature", "") in ("CATEGORICAL", "BINARY_MASK"):
-                    has_cat_or_misaligned = True
+                if ras_f is not None:
+                    nature = str(getattr(ras_f, "data_nature", "") or "")
+                    if nature:
+                        raster_natures.append(nature)
+                    if nature in ("CATEGORICAL", "BINARY_MASK"):
+                        has_cat_or_misaligned = True
             for alert in getattr(report, "cross_layer_alerts", None) or ():
                 code = str(alert.get("code") or "") if isinstance(alert, dict) else ""
                 if "ORIGIN" in code or "ALIGN" in code or "GRID" in code:
@@ -4757,6 +4891,27 @@ class AgentLoop:
                     "c4.align_and_resample_raster（整型/分类一律 NEAREST），禁止用 execute_code 直接重采样；"
                     "其余 C4 原语按需调用。"
                 )
+
+        # 按 input/ 数据形态按需附 1 行核心原语签名，减少 help: 往返税（空工作区零增量）
+        has_tif = bool(exts & {".tif", ".tiff"})
+        has_dem_hint = any(
+            any(tok in fn for tok in ("dem", "elev", "dtm", "dsm", "terrain", "srtm", "alos", "aster"))
+            for fn in tif_names
+        )
+        pure_categorical_rasters = bool(raster_natures) and all(
+            n in ("CATEGORICAL", "BINARY_MASK") for n in raster_natures
+        )
+        if has_tif and (has_dem_hint or not pure_categorical_rasters):
+            triggers.append(
+                "C1核心签名：dem_hydro_preprocess(dem_path, out_dir, target_crs, target_resolution_m, depression_method='breach_fill')；"
+                "snap_pour_and_watershed(flow_dir_raster, flow_acc_raster, pour_points, out_watersheds, id_field, lon_col, lat_col, pour_points_crs, snap_dist_m)。"
+            )
+        if exts & {".shp", ".gpkg", ".geojson"}:
+            triggers.append(
+                "C2/C3核心签名：build_clean_road_network(roads_path, id_field, f_zlev_field, t_zlev_field, oneway_field, speed_field, out_graph_path)；"
+                "isochrone_service_area(network_or_roads, facilities_path, cutoffs, demands_path, demand_id_field, demand_weight_field, out_demands_vector)；"
+                "moran_gi_fdr(vector_path, value_field, id_field, alpha, fdr_method, out_vector, out_diag_json)。"
+            )
 
         if triggers:
             lines.append("数据触发提示：" + " ".join(triggers))

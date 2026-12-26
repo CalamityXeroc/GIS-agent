@@ -38,6 +38,7 @@ MIN_PYTHON = (3, 10)
 GEO_VENV_DIRNAME = ".venv-geo"
 GEO_PROFILES = {
     "minimal": ".[gdal,cartography]",
+    "geo": ".[geo]",
     "full": ".[primitives,cartography]",
 }
 
@@ -352,7 +353,7 @@ def main(argv=None) -> int:
         "--geo-profile",
         choices=tuple(GEO_PROFILES),
         default="minimal",
-        help="零授权地理栈规格：minimal=.[gdal,cartography]（默认），full=.[primitives,cartography]",
+        help="零授权地理栈规格：minimal=.[gdal,cartography]（默认），geo=.[geo]，full=.[primitives,cartography]",
     )
     parser.add_argument(
         "--pip-index-url",

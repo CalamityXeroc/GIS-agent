@@ -185,6 +185,13 @@ _BATCH_COL_CANDIDATES = (
 _VALUE_COL_CANDIDATES = (
     "area_value", "area", "area_val", "val", "value", "面积", "面积值",
 )
+_SUBTOTAL_TOKENS = frozenset(
+    {"小计", "合计", "总计", "汇总", "全省", "全国", "total", "subtotal", "grand total", "summary"}
+)
+_SUBTOTAL_SUFFIXES = ("小计", "合计", "总计", "汇总")
+_ROW_ID_COLS = frozenset(
+    {"record_id", "row_id", "id", "index", "fid", "objectid", "oid", "序号"}
+)
 _FIELD_UNIT_FACTORS_M2: tuple[tuple[str, float], ...] = (
     ("_km2", 1_000_000.0),
     ("km2", 1_000_000.0),
@@ -602,8 +609,15 @@ def read_csv_batch_ledger(
     if not val_col:
         return None
 
+    raw_uncleaned_sums: dict[str, float] = collections.defaultdict(float)
+    raw_uncleaned_counts: dict[str, int] = collections.Counter()
     batch_sums: dict[str, float] = collections.defaultdict(float)
     batch_counts: dict[str, int] = collections.Counter()
+    subtotal_rows_skipped = 0
+    duplicate_rows_skipped = 0
+    seen_rows: set[tuple[tuple[str, str], ...]] = set()
+    dedup_cols = [c for c in cols if c.lower() not in _ROW_ID_COLS]
+
     for row in rows:
         b = str(row.get(grp_col) or "").strip()
         raw = str(row.get(val_col) or "").strip().replace(",", "")
@@ -613,18 +627,60 @@ def read_csv_batch_ledger(
             v = float(raw)
         except ValueError:
             continue
-        if math.isfinite(v):
-            batch_sums[b] += v
-            batch_counts[b] += 1
-    if len(batch_sums) < 2:
+        if not math.isfinite(v):
+            continue
+        raw_uncleaned_sums[b] += v
+        raw_uncleaned_counts[b] += 1
+
+        # 1) 小计/汇总行过滤：任一非数值字段值命中通用汇总词或以汇总后缀结尾则跳过
+        is_subtotal = False
+        for c in cols:
+            if c == val_col:
+                continue
+            cell = str(row.get(c) or "").strip()
+            if not cell:
+                continue
+            low_cell = cell.lower()
+            try:
+                float(low_cell.replace(",", ""))
+                continue
+            except ValueError:
+                pass
+            if low_cell in _SUBTOTAL_TOKENS or any(cell.endswith(suf) for suf in _SUBTOTAL_SUFFIXES):
+                is_subtotal = True
+                break
+        if is_subtotal:
+            subtotal_rows_skipped += 1
+            continue
+
+        # 2) 完全重复行去重（剔除序号列后按规范行键值去重）
+        row_key = tuple((c, str(row.get(c) or "").strip()) for c in dedup_cols)
+        if row_key in seen_rows:
+            duplicate_rows_skipped += 1
+            continue
+        seen_rows.add(row_key)
+
+        batch_sums[b] += v
+        batch_counts[b] += 1
+
+    if len(batch_sums) >= 2:
+        final_sums = dict(batch_sums)
+        final_counts = dict(batch_counts)
+    elif len(raw_uncleaned_sums) >= 2:
+        final_sums = dict(raw_uncleaned_sums)
+        final_counts = dict(raw_uncleaned_counts)
+    else:
         return None
     return {
         "path": str(path),
         "group_field": grp_col,
         "value_field": val_col,
         "row_count": len(rows),
-        "batch_raw_sums": dict(batch_sums),
-        "batch_counts": dict(batch_counts),
+        "batch_raw_sums": final_sums,
+        "batch_counts": final_counts,
+        "raw_uncleaned_sums": dict(raw_uncleaned_sums),
+        "subtotal_rows_skipped": subtotal_rows_skipped,
+        "duplicate_rows_skipped": duplicate_rows_skipped,
     }
 
 

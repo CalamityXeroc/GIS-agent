@@ -640,6 +640,8 @@ def moran_gi_fdr(
 
     ws = resolve_workspace(workspace)
     vp = Path(vector_path)
+    if not vp.is_file() and not vp.is_absolute() and ws is not None and (ws / vp).is_file():
+        vp = ws / vp
     out_p = Path(out_vector)
     if not vp.is_file():
         return PrimitiveResult(
@@ -673,6 +675,8 @@ def moran_gi_fdr(
     # 1) 解析或自动构建无孤岛空间权重
     if weights_result is None:
         w_kw = dict(weights_kwargs or {})
+        for dup_k in ("vector_path", "id_field", "value_field"):
+            w_kw.pop(dup_k, None)
         w_kw.setdefault("workspace", None)
         w_res = optimal_spatial_weights(vp, id_field=id_field, value_field=value_field, **w_kw)
         if not w_res.ok:

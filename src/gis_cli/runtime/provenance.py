@@ -93,20 +93,67 @@ def _parse_epsg(value: Any) -> int | None:
         return None
 
 
+_GDAL_RESAMPLING_CODE_MAP: dict[int, str] = {
+    0: "NEAREST",
+    1: "BILINEAR",
+    2: "CUBIC",
+    3: "CUBIC",
+    4: "LANCZOS",
+    5: "AVERAGE",
+    6: "MAJORITY",
+    7: "GAUSS",
+    8: "MAX",
+    9: "MIN",
+    10: "MED",
+    11: "Q1",
+    12: "Q3",
+    13: "SUM",
+    14: "RMS",
+}
+
+
 def _norm_resampling(value: Any) -> str:
-    raw = str(value or "").strip().upper()
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return _GDAL_RESAMPLING_CODE_MAP.get(value, str(value))
+    raw = str(value).strip().upper()
+    if not raw:
+        return ""
+    if raw.startswith("RESAMPLING."):
+        raw = raw.split(".", 1)[1].strip()
+    if raw.isdigit():
+        code = int(raw)
+        if code in _GDAL_RESAMPLING_CODE_MAP:
+            return _GDAL_RESAMPLING_CODE_MAP[code]
     if raw in {"NEAREST", "NEAREST_NEIGHBOR", "NN"}:
         return "NEAREST"
     if raw in {"BILINEAR", "LINEAR"}:
         return "BILINEAR"
     if raw in {"CUBIC", "CUBIC_SPLINE", "CUBICSPLINE"}:
         return "CUBIC"
+    if raw in {"LANCZOS"}:
+        return "LANCZOS"
     if raw in {"MAJORITY", "MODE"}:
         return "MAJORITY"
     if raw in {"AVERAGE", "AVG"}:
         return "AVERAGE"
+    if raw in {"GAUSS"}:
+        return "GAUSS"
+    if raw in {"MAX"}:
+        return "MAX"
+    if raw in {"MIN"}:
+        return "MIN"
+    if raw in {"MED", "MEDIAN"}:
+        return "MED"
+    if raw in {"Q1"}:
+        return "Q1"
+    if raw in {"Q3"}:
+        return "Q3"
     if raw in {"SUM", "EXACT_SUBPIXEL_SUM"}:
         return "SUM"
+    if raw in {"RMS"}:
+        return "RMS"
     if raw in {"AREA_WEIGHTED_SUM"}:
         return "AREA_WEIGHTED_SUM"
     if raw in {"MASS_CONSERVING"}:
@@ -583,14 +630,16 @@ def _extract_code_provenance(code: str) -> tuple[list[dict[str, Any]], list[dict
                 out_str = str(out_p or "")
                 role = "computation" if (out_str and _is_temp_or_memory_path(out_str)) else "delivery"
                 crs_ops.append({"op": "ProjectRaster", "path": str(in_p or ""), "out_path": out_str, "epsg": epsg, "role": role})
-            if resamp:
-                resampling_ops.append({"path": str(in_p or ""), "out_path": str(out_p or ""), "method": _norm_resampling(resamp)})
+            norm_r = _norm_resampling(resamp)
+            if norm_r:
+                resampling_ops.append({"path": str(in_p or ""), "out_path": str(out_p or ""), "method": norm_r})
         elif leaf == "Resample":
             in_p = _kw_or_pos(node, 0, ("in_raster",), env)
             out_p = _kw_or_pos(node, 1, ("out_raster",), env)
             resamp = _kw_or_pos(node, 3, ("resampling_type",), env)
-            if resamp:
-                resampling_ops.append({"path": str(in_p or ""), "out_path": str(out_p or ""), "method": _norm_resampling(resamp)})
+            norm_r = _norm_resampling(resamp)
+            if norm_r:
+                resampling_ops.append({"path": str(in_p or ""), "out_path": str(out_p or ""), "method": norm_r})
         elif leaf == "set_crs":
             epsg = _parse_epsg(_kw_or_pos(node, 0, ("crs", "epsg"), env))
             if epsg is not None:
@@ -621,8 +670,9 @@ def _extract_code_provenance(code: str) -> tuple[list[dict[str, Any]], list[dict
                 crs_ops.append({"op": "Transformer.from_crs_dst", "path": "", "epsg": dst_epsg, "role": "computation"})
         elif leaf in {"reproject", "read"}:
             resamp = _kw_or_pos(node, -1, ("resampling",), env)
-            if resamp:
-                resampling_ops.append({"path": "", "method": _norm_resampling(resamp)})
+            norm_r = _norm_resampling(resamp)
+            if norm_r:
+                resampling_ops.append({"path": "", "method": norm_r})
         elif leaf in {"read_file", "read_dataframe", "open"}:
             p_val = _kw_or_pos(node, 0, ("filename", "path"), env)
             if isinstance(p_val, str) and any(p_val.lower().endswith(ext) for ext in (".shp", ".gpkg", ".geojson", ".tif", ".csv", ".xlsx")):
@@ -805,13 +855,16 @@ def _primitive_record_to_event(
             t_epsg = _parse_epsg(op.get(tgt_k))
             if t_epsg is not None:
                 crs_ops.append({"op": "to_crs", "path": str(op.get("dst_path") or ""), "epsg": t_epsg, "role": "delivery"})
-        resamp = op.get("resampling_method") or (op.get("domain_facts") or {}).get("resampling_method")
-        if resamp:
+        resamp = op.get("resampling_method")
+        if resamp is None or resamp == "":
+            resamp = (op.get("domain_facts") or {}).get("resampling_method")
+        norm_r = _norm_resampling(resamp)
+        if norm_r:
             resampling_ops.append(
                 {
                     "path": str(op.get("src_path") or ""),
                     "out_path": str(op.get("dst_path") or ""),
-                    "method": _norm_resampling(resamp),
+                    "method": norm_r,
                 }
             )
         if isinstance(op.get("unit_factors"), Mapping):
@@ -1156,8 +1209,8 @@ def _derive_empirical_facts(
 
     # 3) resampling_method & 领域原语事实
     domain_facts = snapshot.merged_domain_facts()
-    resampling_method = str(resamp_ops[-1].get("method") or "") if resamp_ops else ""
-    if not resampling_method and domain_facts.get("resampling_method"):
+    resampling_method = _norm_resampling(resamp_ops[-1].get("method")) if resamp_ops else ""
+    if not resampling_method and domain_facts.get("resampling_method") is not None:
         resampling_method = _norm_resampling(domain_facts.get("resampling_method"))
 
     # 4) unit_factors

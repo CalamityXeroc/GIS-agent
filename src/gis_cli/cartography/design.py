@@ -63,6 +63,7 @@ def normalize_intent(intent: dict[str, Any] | None) -> dict[str, Any]:
             "legend_labels": str(data.get("legend_labels", "") or "").strip(),  # range / semantic / both
             "style_profile": str(data.get("style_profile", "") or "").strip(),
             "title": str(data.get("title", "") or "").strip(),
+            "subtitle": str(data.get("subtitle", "") or "").strip(),
             "region": str(data.get("region", "") or "").strip(),
             "scale": str(data.get("scale", "") or "").strip(),
             "map_kind": str(data.get("map_kind", "") or "").strip(),
@@ -191,7 +192,8 @@ def design_layout(
     legend_needed, legend_reason = _consume_legend_overrides(legend_needed, legend_reason, overrides)
     legend = _plan_legend(facts, intent, profile, renderer, legend_needed, legend_reason, occupancy, hints, decisions)
 
-    geometry = _solve_geometry(page, profile, title_text, legend, occupancy, decisions, hints)
+    subtitle_text = str(hints.get("subtitle") or intent.get("subtitle") or "").strip()
+    geometry = _solve_geometry(page, profile, title_text, legend, occupancy, decisions, hints, subtitle_text=subtitle_text)
     title_box = _plan_title(title_text, page, geometry, profile, decisions, hints)
 
     scale_bar = _plan_scale_bar(geometry, extent, profile, intent, decisions, hints, facts)
@@ -204,7 +206,11 @@ def design_layout(
     if hints.get("graticule") is not None:
         graticule_wanted = bool(hints.get("graticule"))
     if graticule_wanted is None:
-        graticule_wanted = abs(float(north_arrow.get("convergence_deg") or 0.0)) > 1.5
+        has_crs = bool(
+            primary_crs
+            and any(primary_crs.get(k) for k in ("wkid", "epsg", "proj4", "wkt", "name", "is_projected", "is_geographic"))
+        )
+        graticule_wanted = has_crs or abs(float(north_arrow.get("convergence_deg") or 0.0)) > 1.5
     inset_cfg = hints.get("inset") or intent.get("inset") or None
 
     spec: dict[str, Any] = {
@@ -212,7 +218,7 @@ def design_layout(
         "intent": intent,
         "page": page,
         "neatline": geometry["neatline"],
-        "title": {**title_box, "text": title_text},
+        "title": {**title_box, "text": title_text, **({"subtitle": subtitle_text} if subtitle_text else {})},
         "map_frame": geometry["map_frame"],
         "legend": {**legend, **geometry["legend_box"]},
         "scale_bar": {**scale_bar, **{**geometry["scale_bar_box"],
@@ -233,6 +239,7 @@ def design_layout(
         "inset": dict(inset_cfg) if isinstance(inset_cfg, dict) else inset_cfg,
         "publication": bool(intent.get("publication", False)),
         "approval_number": str(intent.get("approval_number") or ""),
+        "note": str(intent.get("note") or ""),
         "decisions": decisions,
     }
     spec["design_note"] = _design_note(spec)
@@ -364,12 +371,13 @@ def _neatline_box(page: dict[str, Any], profile: dict[str, Any]) -> dict[str, fl
     }
 
 
-def _title_band_height(title_text: str, page: dict[str, Any], profile: dict[str, Any]) -> float:
+def _title_band_height(title_text: str, page: dict[str, Any], profile: dict[str, Any], *, subtitle_text: str = "") -> float:
     cfg = profile.get("title", {})
     pt = _title_font_pt(title_text, page, profile)
     lines = _title_lines(title_text, page, profile, pt)
     factor = float(cfg.get("two_line_factor", 1.25)) if lines > 1 else 1.0
-    return pt * _MM_PER_PT * factor + float(cfg.get("band_gap_mm", 3.0)) * 2
+    sub_h = 5.5 if str(subtitle_text or "").strip() else 0.0
+    return pt * _MM_PER_PT * factor + float(cfg.get("band_gap_mm", 3.0)) * 2 + sub_h
 
 
 def _title_box_width(page: dict[str, Any], profile: dict[str, Any]) -> float:
@@ -885,11 +893,13 @@ def _solve_geometry(
     occupancy: dict[str, float],
     decisions: list[dict[str, Any]],
     hints: dict[str, Any],
+    *,
+    subtitle_text: str = "",
 ) -> dict[str, Any]:
     """先定标题带与图例占位，再给地图框取最大可用矩形，最后摆比例尺/指北针（不重叠）。"""
     neat = _neatline_box(page, profile)
     inner = float(profile.get("inner_margin_mm", 6.0))
-    title_band = _title_band_height(title_text, page, profile)
+    title_band = _title_band_height(title_text, page, profile, subtitle_text=subtitle_text)
     # 地图框直接占满图廓（外层细框由地图框自带边框承担）：
     # 这样"只有一层边框"，且边框同时存在于导出的 JPG 与 .aprx 里
     content = {
@@ -905,6 +915,7 @@ def _solve_geometry(
 
     legend_box: dict[str, float] = {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0, "visible": bool(legend.get("needed"))}
     map_box = dict(content)
+    north_box: dict[str, float] | None = None
     if legend.get("needed") and legend.get("outside"):
         outside_side = str(legend.get("outside_side") or "right").lower()
         if outside_side == "bottom":
@@ -928,14 +939,32 @@ def _solve_geometry(
                 "h": float(legend["height_mm"]),
             })
         else:
-            col_w = float(legend["width_mm"]) + 4.0
+            # 右侧外置信息栏：图例紧贴主图框右缘（间距 3.0 mm），指北针紧凑编排于图例正上方居中对齐
+            side_gap_mm = 3.0
+            na_gap_mm = 5.0
+            lg_w = float(legend["width_mm"])
+            side_w = max(lg_w, na_size)
+            col_w = side_w + side_gap_mm
             map_box["w"] = max(40.0, content["w"] - col_w)
+            col_x = map_box["x"] + map_box["w"] + side_gap_mm
+            lg_x = col_x + max(0.0, (side_w - lg_w) / 2.0)
+            lg_h = min(float(legend["height_mm"]), max(24.0, content["h"] - na_size - na_gap_mm))
+            stack_h = lg_h + na_gap_mm + na_size
+            lg_y = content["y"] + max(0.0, (content["h"] - stack_h) / 2.0)
+            na_y = lg_y + lg_h + na_gap_mm
+            max_top = content["y"] + content["h"]
+            if na_y + na_size > max_top:
+                na_y = max(content["y"] + lg_h + 4.0, max_top - na_size)
+                lg_y = max(content["y"], na_y - na_gap_mm - lg_h)
+            na_x = lg_x + (lg_w - na_size) / 2.0
+            na_x = min(max(na_x, col_x), neat["x"] + neat["w"] - na_size)
             legend_box.update({
-                "x": map_box["x"] + map_box["w"] + 4.0,
-                "y": content["y"] + max(0.0, (content["h"] - float(legend["height_mm"])) / 2.0),
-                "w": float(legend["width_mm"]),
-                "h": float(legend["height_mm"]),
+                "x": lg_x,
+                "y": lg_y,
+                "w": lg_w,
+                "h": lg_h,
             })
+            north_box = {"x": na_x, "y": na_y, "w": na_size, "h": na_size, "visible": True}
     elif legend.get("needed"):
         corner = str(legend.get("corner") or "bottom_right")
         # 图例必须完全落在图框**内部**，且与图框线留出安全边距（用户反馈：不能压图框）
@@ -963,12 +992,13 @@ def _solve_geometry(
         sb_x = map_box["x"] + (map_box["w"] - sb_w) / 2.0
     scale_bar_box = {"x": sb_x, "y": sb_y, "w": sb_w, "h": sb_h, "visible": True}
 
-    # 指北针：默认右上；被图例占了就左上
-    na_x = map_box["x"] + map_box["w"] - na_size - 3.0
-    na_y = map_box["y"] + map_box["h"] - na_size - 3.0
-    if legend.get("needed") and not legend.get("outside") and str(legend.get("corner", "")).startswith("top_right"):
-        na_x = map_box["x"] + 3.0
-    north_box = {"x": na_x, "y": na_y, "w": na_size, "h": na_size, "visible": True}
+    # 指北针：右侧外置图例已在信息栏排在图例正上方；其余场景保持角位防碰撞
+    if north_box is None:
+        na_x = map_box["x"] + map_box["w"] - na_size - 3.0
+        na_y = map_box["y"] + map_box["h"] - na_size - 3.0
+        if legend.get("needed") and not legend.get("outside") and str(legend.get("corner", "")).startswith("top_right"):
+            na_x = map_box["x"] + 3.0
+        north_box = {"x": na_x, "y": na_y, "w": na_size, "h": na_size, "visible": True}
     return {"neatline": neat, "content": content, "map_frame": map_box,
             "legend_box": legend_box, "scale_bar_box": scale_bar_box, "north_arrow_box": north_box}
 

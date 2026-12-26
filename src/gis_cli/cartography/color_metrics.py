@@ -253,13 +253,13 @@ COLORBREWER_QUALITATIVE: dict[str, tuple[str, ...]] = {
     ),
 }
 
-#: 感知均匀且经 ΔE00 验证的顺序色带锚点（3–7 级可直接插值采样）
+#: 感知均匀且经 ΔE00 验证的顺序色带锚点（3–7 级可直接插值采样；无纯黑顶格）
 COLORBREWER_SEQUENTIAL: dict[str, tuple[str, ...]] = {
-    "Cividis": ("#FFFDE6", "#F2D04B", "#8FA7BC", "#3B6EA5", "#103466", "#030A18"),
+    "YlGnBu": ("#FFFFD9", "#6BC2AD", "#3093BF", "#225EA8", "#081D58"),
+    "Cividis": ("#FFFDE6", "#F2D04B", "#8FA7BC", "#3B6EA5", "#103466"),
     "Purples": ("#FCFBFD", "#BCBDDC", "#807DBA", "#54278F", "#22004A"),
     "YlOrRd": ("#FFFFCC", "#FED976", "#FD8D3C", "#E31A1C", "#800026"),
     "Blues": ("#F7FBFF", "#C6DBEF", "#6BAED6", "#2171B5", "#08306B"),
-    "YlGnBu": ("#FFFFD9", "#C7E9B4", "#41B6C4", "#225EA8", "#081D58"),
     "Greens": ("#F7FCF5", "#C7E9C0", "#74C476", "#238B45", "#00441B"),
     "Oranges": ("#FFF5EB", "#FDD0A2", "#FD8D3C", "#D94801", "#7F2704"),
     "Viridis": ("#FDE725", "#5EC962", "#21918C", "#3B528B", "#440154"),

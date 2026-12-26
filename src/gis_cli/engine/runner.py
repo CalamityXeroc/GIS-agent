@@ -429,7 +429,7 @@ def build_engine(
     _recipes_timer.done(count=len(recipes.all()))
     # 模板库只是 manifest 的加载器（几十 KiB YAML），启动时同步读完即可；
     # 真正执行发生在 run_template 里，按模板自己的 backend 声明门禁。
-    templates = TemplateLibrary(recipes=recipes, code_runner=code_runner)
+    templates = TemplateLibrary(user_dir=ws / "templates", recipes=recipes, code_runner=code_runner)
     templates.load()
     # DAIR-564 §3.1/3.2：确定性空间物理与守恒硬门禁默认开启（<2s，0 LLM token），
     # 与高算力 LLM 双复核 review_enabled（默认 False）彻底解耦。
@@ -486,10 +486,9 @@ def build_engine(
         elif engine_cfg.get("slim_max_repairs") is not None:
             max_repairs = int(engine_cfg["slim_max_repairs"])
         else:
-            raw_repairs = engine_cfg.get("max_repairs")
-            # 旧本地 config/llm_config.json 默认写 max_repairs=4；slim 模式下默认封顶为 1
-            # （0 仍尊重为 0），如需放大可通过 engine_overrides 或 slim_max_repairs 显式开启。
-            max_repairs = min(int(raw_repairs), 1) if raw_repairs is not None else 1
+            # W6-1：slim 模式默认关闭 execute_code 内部隐式 auto_repair（traceback 直接回主循环），
+            # 仅当 engine_overrides["max_repairs"] 或 engine_cfg["slim_max_repairs"] 显式提供时开启。
+            max_repairs = 0
 
     # 子代理默认关：它是真金白银的 token，不该偷偷开。关掉时把工具从表里
     # **剔除**而不是留着报错——留着模型会白花一轮去调一个不可用的工具。
@@ -573,6 +572,8 @@ def build_engine(
         skills_include_global=skills_include_global,
         provenance=provenance_tracker,
         provenance_autofill_missing=provenance_autofill_missing,
+        write_once_guard=bool(engine_cfg.get("write_once_guard", False)),
+        provenance_append_only_guard=bool(engine_cfg.get("provenance_append_only_guard", False)),
         permission_mode=permission_mode,
         workspace_jail=workspace_jail,
         permission_gate=permission_gate,
@@ -593,7 +594,7 @@ def build_engine(
         max_exec_timeout=max_exec_timeout,
         stall_abort_rounds=int(engine_cfg.get("stall_abort_rounds", 3) or 3),
         stall_novel_exec_grace=int(
-            8 if engine_cfg.get("stall_novel_exec_grace") is None else engine_cfg.get("stall_novel_exec_grace")
+            20 if engine_cfg.get("stall_novel_exec_grace") is None else engine_cfg.get("stall_novel_exec_grace")
         ),
         skills_max=max(1, skills_max),
         skills_include_global=skills_include_global,

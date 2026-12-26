@@ -46,8 +46,9 @@ src/gis_cli/
 ├── trace/               # 每次 run 的 JSONL + Markdown 报告
 ├── requirements/        # 需求抽取（任务书 → 可验收清单，slim 下自适应触发）
 ├── skills/              # SKILL.md 技能（渐进披露，run_skill 读全文）
+├── packs/               # 统一扩展包格式（gispack：配方 + 模板 + SKILL.md 静态门禁与安装卸载）
 ├── mcp/                 # 纯标准库 stdio MCP Server（6 个受控工具）与外部只读 MCP Client
-└── agent/               # CLI 入口（chat / loop / mcp / doctor / web / init / resume-run / distill / reload-skills / benchmark-models）
+└── agent/               # CLI 入口（chat / loop / mcp / pack / doctor / web / init / resume-run / distill / reload-skills / benchmark-models）
 ```
 
 Web 控制台前端是独立的 `web/` 工程（Vite + React + MapLibre）：
@@ -326,6 +327,14 @@ giscli web --workspace ./data --stop
 
 # 配方沉淀（把最近一次 completed 运行泛化为可复用配方）
 giscli distill --workspace ./data --replay --adopt
+
+# 统一扩展包管理（gispack：配方 + 模板 + SKILL.md，静态门禁校验后安装即生效）
+giscli pack init ./my_pack --name my-gis-pack
+giscli pack validate ./my_pack --json
+giscli pack build ./my_pack --out ./my-gis-pack.gispack.zip
+giscli pack install ./my-gis-pack.gispack.zip --workspace ./data --json
+giscli pack list --workspace ./data --json
+giscli pack remove my-gis-pack --workspace ./data
 ```
 
 查看可用工具和技能：在交互会话里用斜杠命令
@@ -390,17 +399,26 @@ cp config/llm_config.example.json config/llm_config.json
 
 ## 可选依赖组（`pyproject.toml` extras）与零授权地理栈
 
-不同场景按需安装对应 extra，全部地理与制图重依赖均在代码内延迟导入，未安装不影响核心引擎启动：
+支持 PyPI 标准包与源码可编辑两种安装方式（如 `pip install "gis-task-cli[geo,web,mcp,cloud]"` 或 `pip install "gis-task-cli[all]"`）；不同场景按需安装对应 extra，全部地理与制图重依赖均在代码内延迟导入，未安装不影响核心引擎启动：
 
 | Extra | 覆盖能力 | 安装命令示例 |
 |---|---|---|
+| `[geo]` | 聚合零授权地理栈（开源矢量/栅格 + 出版级制图 + scipy/pandas/networkx/duckdb，不含源码版 GDAL） | `pip install "gis-task-cli[geo]"` |
 | `[gdal]` | 轻量开源矢量/栅格栈（geopandas / shapely / pyproj / pyogrio / rasterio / matplotlib，wheel 自带 GDAL/PROJ 二进制，无需 OSGeo4W） | `pip install -e ".[gdal]"` |
 | `[primitives]` | 模块 C 6 族 19 个专家原语全套依赖（含 scipy / whitebox / networkx / libpysal / esda / statsmodels / pykrige / xarray / netCDF4 / ezdxf / openpyxl / duckdb 等） | `pip install -e ".[primitives]"` |
 | `[cartography]` | 模块 D 无头出版级制图依赖（matplotlib / pyproj / cartopy / adjustText；缺失 cartopy/adjustText 时平滑回退纯 matplotlib + 内置避让求解器） | `pip install -e ".[cartography]"` |
 | `[cloud]` | 云原生与企业级数据接入（duckdb / pyarrow / httpx / pystac-client / psycopg[binary] / psycopg2-binary；全部按需延迟导入） | `pip install -e ".[cloud]"` |
 | `[web]` | 本地 Web 控制台后端（fastapi / uvicorn / pyproj / starlette） | `pip install -e ".[web]"` |
+| `[mcp]` | MCP 协议生态可选增强（核心 `giscli mcp` 为纯标准库零依赖） | `pip install "gis-task-cli[mcp]"` |
 | `[office]` | Word / PDF 文档读取（python-docx / pypdf） | `pip install -e ".[office]"` |
+| `[all]` | 一键聚合 `geo` + `web` + `mcp` + `cloud` + `office` + `extras` | `pip install "gis-task-cli[all]"` |
 | `[dev]` | 单元与回归测试（pytest；Python <3.11 附加 tomli） | `pip install -e ".[dev]"` |
+
+组合安装示例：
+
+```bash
+pip install "gis-task-cli[geo,web,mcp,cloud]"
+```
 
 ### 独立零授权环境与 GDAL 后端（`.venv-geo` / `.venv-gdal`）
 
@@ -465,4 +483,5 @@ giscli loop "制图并导出广西专题图" --workspace .\workspace --yes
 - `workspace/.gis_agent/project_log.md`：跨任务的项目日志（注入下次提示词）
 - `workspace/AGENTS.md`（可选）：工作区级项目指令（严禁向上读取父目录，超 4000 字符截断；不存在时 0 字节开销）
 - `workspace/.gis_agent/hooks.json`（可选）：轻量声明式生命周期 Hooks（`pre_tool` / `post_tool` / `on_verify` / `on_finish`；command 钩子超时上限 10s）
+- `workspace/.gis_agent/packs/registry.json`（可选）：工作区已安装 `gispack` 扩展包登记表（配方/模板/技能安装后分别落入 `recipes/`、`templates/`、`skills/` 即刻生效）
 - `config/mcp_servers.example.json`：外部只读 MCP server 配置示例（复制为 `config/mcp_servers.json` 启用，缺失时零开销）

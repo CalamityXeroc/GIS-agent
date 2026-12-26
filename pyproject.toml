@@ -8,7 +8,20 @@ version = "0.8.0"
 description = "General-purpose GIS task solving CLI for ArcGIS Pro workflows"
 readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 authors = [{ name = "GIS CLI Team" }]
+keywords = ["gis", "geospatial", "agent", "gdal", "mcp", "cartography"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: GIS",
+]
 dependencies = [
   "typer>=0.12.3",
   "rich>=13.0.0",
@@ -158,6 +171,55 @@ cloud = [
   "psycopg[binary]>=3.2",
   "psycopg2-binary>=2.9",
 ]
+#: 零授权完整地理与出版级出图聚合栈（P5-2a）：覆盖 gdal + cartography + 常用轻量空间分析依赖，
+#: 支持 `pip install "gis-task-cli[geo,web]"` 一条命令开箱即用。
+geo = [
+  "geopandas>=1.0",
+  "shapely>=2.0",
+  "pyproj>=3.6",
+  "pyogrio>=0.9",
+  "rasterio>=1.4",
+  "matplotlib>=3.8",
+  "cartopy>=0.23",
+  "adjustText>=1.2",
+  "scipy>=1.14",
+  "pandas>=2.2",
+  "networkx>=3.3",
+  "duckdb>=1.1",
+]
+#: 全量可选能力聚合栈（P5-2a）：聚合 geo + web + mcp + cloud + office + extras。
+#: 纯标准 PEP 508 依赖列表，兼容所有 pip 版本（不依赖自引用语法）。
+all = [
+  "geopandas>=1.0",
+  "shapely>=2.0",
+  "pyproj>=3.6",
+  "pyogrio>=0.9",
+  "rasterio>=1.4",
+  "matplotlib>=3.8",
+  "cartopy>=0.23",
+  "adjustText>=1.2",
+  "scipy>=1.14",
+  "pandas>=2.2",
+  "networkx>=3.3",
+  "duckdb>=1.1",
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
+  "starlette>=0.40",
+  "mcp>=1.2",
+  "pyarrow>=16.0",
+  "httpx>=0.27",
+  "pystac-client>=0.8",
+  "psycopg[binary]>=3.2",
+  "psycopg2-binary>=2.9",
+  "python-docx>=1.1.2",
+  "pypdf>=5.1.0",
+  "psutil>=5.9.0",
+  "json5>=0.9.25",
+]
+
+[project.urls]
+Homepage = "https://github.com/CalamityXeroc/GIS-agent"
+Repository = "https://github.com/CalamityXeroc/GIS-agent"
 
 [project.scripts]
 # 只保留新引擎入口。旧引擎（plan-then-execute）已下线，其命令
@@ -175,9 +237,11 @@ package-dir = {"" = "src"}
 # 合规规则库是 YAML 数据文件：不声明就不会进 wheel，装好的用户会直接撞
 # “读不到规则库”。内置那份必须随包走（用户覆盖走 config/compliance_rules.yaml）。
 "gis_cli.compliance" = ["*.yaml"]
+# 内置 47 个空间分析配方 YAML：不声明就不会进 wheel。
+"gis_cli.recipes" = ["builtin/*.yaml"]
 # 控制台占位页/构建产物：不声明就不会进 wheel，装好的用户 ``gis-agent web``
-# 只能看到 404。S2 起这里会换成 Vite 构建产物（仍在 static/ 下）。
-"gis_cli.web" = ["static/*"]
+# 只能看到 404。包含 Vite 构建产物（static/* 与 static/assets/*）。
+"gis_cli.web" = ["static/*", "static/assets/*"]
 
 [tool.pytest.ini_options]
 # CI 只跑不需要 ArcGIS 的部分（``pytest -m "not arcpy"``）。
